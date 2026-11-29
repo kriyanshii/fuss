@@ -34,7 +34,8 @@ nemesis:
   warmup: 350ms
   duration: 400ms
   interval: 400ms
-  quiet_period: 450ms
+  # Same window as repkv-http.yaml. 450ms left zero ok calls under go test load.
+  quiet_period: 2s
   actions:
     - type: isolate_node
       target: "0"

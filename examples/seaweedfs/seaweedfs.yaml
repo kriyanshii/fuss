@@ -1,0 +1,107 @@
+# client-proxy + kill/pause only (weed -master.port is bind and advertise)
+# Three weed server processes. Each is a master and a volume server.
+# Only node 0 runs a filer. Its metadata is that process's local leveldb2.
+# Master Raft dials 127.0.0.1:${port_master} and the gRPC port in -master.peers.
+# That is the bind, not a Fuss proxy. Filer HTTP is node 0's ${client_port}.
+# kill_node and pause_node target nodes 1 and 2, not the filer process.
+# Not run in CI.
+name: seaweedfs
+binary:
+  default: weed
+  extra: ["./examples/seaweedfs/weed"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [master, master_grpc, volume, volume_grpc, filer_grpc]
+  start:
+    - /bin/sh
+    - examples/seaweedfs/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_master}"
+    - "${port_master_grpc}"
+    - "${port_volume}"
+    - "${port_volume_grpc}"
+    - "${port_filer_grpc}"
+    - "${client_port}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/seaweedfs/ready.sh
+      - "${i}"
+      - "${dir}"
+      - "${port_master}"
+      - "${client_port}"
+    contains: READY
+    timeout: 30s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 5s
+  actions:
+    - type: isolate_client
+      target: "0"
+      mode: blackhole
+      weight: 3
+    - type: isolate_client
+      target: "0"
+      mode: reset
+      weight: 2
+    - type: kill_node
+      target: "1"
+      restart_delay: 2s
+      weight: 1
+    - type: kill_node
+      target: "2"
+      restart_delay: 2s
+      weight: 1
+    - type: pause_node
+      target: "1"
+      pause_duration: 2s
+      weight: 1
+    - type: pause_node
+      target: "2"
+      pause_duration: 2s
+      weight: 1
+    - type: heal_all
+      weight: 2
+workload:
+  driver: http_kv
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${client_addr_0}"
+  put:
+    method: PUT
+    url: "http://${target}/kv/${key}"
+    headers:
+      Content-Type: text/plain
+    body: "${value}"
+  get:
+    method: GET
+    url: "http://${target}/kv/${key}"
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - info_ops_observed: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: kill_node
+      min_hits: 1

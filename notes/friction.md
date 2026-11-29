@@ -65,3 +65,43 @@ Source inspected: `github.com/databendlabs/openraft` commit `0b464b9da0e53fdd887
 Every admin, write, and read handler returns HTTP 200 with a serde `Result` (`{"Ok":...}` or `{"Err":...}`). `http_kv` `error_from` only matches a non-empty scalar. The YAML points it at `Err.ForwardToLeader.reason`. `Err.QuorumNotEnough` (the `cluster` string) and `Err.LogEntryDiscarded` do not match that path, so those 200 bodies stay `ok`. A missing `Ok.value.value` on a get is an absent read, which is the right mapping for `{"Ok":{"value":null}}`.
 
 The log and the map are in memory. `kill_node` restarts an empty process. `ready.sh` writes `$dir/bootstrapped` after the first `/change-membership` and does not call `/init` again.
+
+## SeaweedFS `weed` `4ff3147`, `http_kv`
+
+Binary: `examples/seaweedfs/weed`, `CGO_ENABLED=0` build of commit `4ff3147ee58c50f8e53122390e1572bfec7624cd` (`weed version` prints `version 30GB 4.55`). Config: `examples/seaweedfs/seaweedfs.yaml`. Machine: darwin arm64. `fuss: seaweedfs = /Users/kriyanshi/fuss/examples/seaweedfs/weed (from ./examples/seaweedfs/weed)`.
+
+`go install github.com/seaweedfs/seaweedfs/weed@4ff3147ee58c50f8e53122390e1572bfec7624cd` failed: the module `go.mod` contains `replace` directives, so it cannot be installed as a dependency. The binary was built from a checkout of that commit.
+
+`-master.port` and `-master.port.grpc` are each the listen port and the port other masters dial. `-ip` and `-ip.bind` only split the host. On `127.0.0.1` that does not put Raft on a Fuss proxy. Filer `PUT`/`GET /kv/${key}` is the file API, not S3. A missing path is HTTP 404.
+
+The first file started a filer in every `weed server` and sent `http_kv` to `${client_addrs}`. Five seeds, seed 1, `-save-failed-bundle /tmp/seaweedfs-runs`. Exit 1.
+
+| Seed | Verdict | Evidence `acks` |
+| --- | --- | --- |
+| 1 | `NONLINEARIZABLE` | 150 |
+| 2 | `LOST WRITE` | 36 |
+| 3 | `LOST WRITE` | 38 |
+| 4 | `PASS` | 1 |
+| 5 | `NONLINEARIZABLE` | 311 |
+
+Summary: `acks` 536, `fail` 4, `pass` 1, `failed_bundles` seed-1, seed-2, seed-3, seed-5. Every trial label is `before-start`. `porcupine` hits 2, `passed` false. `set` hits 3, `passed` false. `eventually_available` hits 2, `passed` false. `fault_during_inflight` hits 5, `passed` true. `info_ops_observed` hits 5, `passed` true. `fault_action_fired_kill_node` hits 4, `passed` true.
+
+`porcupine.html` is in `/tmp/seaweedfs-runs/seed-1`, `seed-2`, and `seed-5`. Seed 3 is `LOST WRITE` and has no `porcupine.html`. Seed 4 was not kept.
+
+Seed 4's evidence `acks` is 1. That is the placeholder `finishCheck` returns when every property passes. The same trials list restarted nodes `ready: false`. `killNode` clears `Ready`, and a passing probe does not set it back. Every node object in the five trials has `stop` `SIGKILL`. **Reading:** seed 1's `target.log` also contains `Shutting down filer`.
+
+`notes/seaweedfs-prediction.md` expected no all-`UNKNOWN` run, a mix rather than five `PASS`, no majority `UNAVAILABLE`, and hits for the three `sometimes` properties. That matches. It did not name `LOST WRITE`. **Reading:** seed 1 `history.jsonl` has an `ok` get of `k2` with an empty value after an `ok` put of `v1-11`. Seeds 2 and 3 have `ok` gets that return an older value after a later `ok` put.
+
+There is no `filer.toml`. **Reading:** seed 2's `target.log` creates three stores, `node0/master/filerldb2`, `node1/master/filerldb2`, and `node2/master/filerldb2`, and each filer subscribes to the others (`meta_aggregator`). `history.jsonl` does not record which filer served a call. Seed 2's only `ok` put of `k0` is `v3-7`, return 12.2s. `kill_node` of node 0 is at 19.0s. `v4-2` was a put with status `info` that returned at 2.4s. Every `ok` get of `k0` after the kill, including the three process-0 read-backs, returned `v4-2`, not an empty value. Seed 1's nine read-backs matched the latest `ok` puts. Its `porcupine.html` mid-history gets are `<absent>`.
+
+The example now starts the filer only on node 0, points `http_kv` at `${client_addr_0}`, and aims `kill_node` and `pause_node` at nodes 1 and 2. Five seeds, seed 1, `-save-failed-bundle /tmp/seaweedfs-runs-2`. Exit 1.
+
+| Seed | Verdict | Evidence `acks` |
+| --- | --- | --- |
+| 1 | `PASS` | 1 |
+| 2 | `UNKNOWN` | 121 |
+| 3 | `PASS` | 1 |
+| 4 | `PASS` | 1 |
+| 5 | `PASS` | 1 |
+
+Summary: `acks` 125, `fail` 1, `pass` 4, `failed_bundles` seed-2. `porcupine` hits 4, `passed` false. `set` hits 5, `passed` true. `eventually_available` hits 5, `passed` true. `fault_during_inflight` hits 5, `info_ops_observed` hits 5, and `fault_action_fired_kill_node` hits 4, all `passed` true. `porcupine.html` is `/tmp/seaweedfs-runs-2/seed-2/porcupine.html`. The trial JSON has no `reason`. An illegal history is `NONLINEARIZABLE`; this seed is `UNKNOWN`, and that is the verdict the checker uses when Porcupine times out. Seed 2's history has 235 operations (50 `ok` puts, 71 `ok` gets). The `PASS` seeds' evidence `acks` of 1 is the placeholder. `notes/seaweedfs-1filer-prediction.md` expected a majority `PASS` and fewer than three `NONLINEARIZABLE` or `LOST WRITE` seeds. That matches. It allowed `UNAVAILABLE` and did not name this `UNKNOWN`.

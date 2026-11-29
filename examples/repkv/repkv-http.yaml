@@ -34,7 +34,10 @@ nemesis:
   warmup: 350ms
   duration: 400ms
   interval: 400ms
-  quiet_period: 450ms
+  # Longer than the 500ms client timeout so a worker blocked on one call can
+  # still record an ok call in this window. 450ms left the window empty under
+  # go test load, and the pass seeds came back UNAVAILABLE.
+  quiet_period: 2s
   actions:
     - type: isolate_node
       target: "0"

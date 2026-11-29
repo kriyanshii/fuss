@@ -91,17 +91,18 @@ type bundleRead struct {
 }
 
 type replayFacts struct {
-	Verdict       string
-	Ack           bundleAck
-	Cut           bundleCut
-	Read          bundleRead
-	Version       string
-	Checksum      string
-	Nemesis       []NemesisEvent
-	HasNemesis    bool
-	History       []history.OpRecord
-	HasHistory    bool
-	PorcupineHTML []byte
+	Verdict        string
+	Ack            bundleAck
+	Cut            bundleCut
+	Read           bundleRead
+	Version        string
+	Checksum       string
+	Nemesis        []NemesisEvent
+	HasNemesis     bool
+	History        []history.OpRecord
+	HasHistory     bool
+	PorcupineHTML  []byte
+	FailureSummary string
 }
 
 func fileSHA256(path string) (string, error) {
@@ -248,19 +249,24 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 		hasHistory = result.hasHistory
 		porcupineHTML = result.porcupineHTML
 	}
+	summary := ""
+	if result != nil {
+		summary = result.summary
+	}
 	sum, _ := fileSHA256(binaryPath)
 	return replayFacts{
-		Verdict:       verdict,
-		Ack:           ack,
-		Cut:           cut,
-		Read:          read,
-		Version:       probeVersion(binaryPath),
-		Checksum:      sum,
-		Nemesis:       nemesis,
-		HasNemesis:    hasNemesis,
-		History:       hist,
-		HasHistory:    hasHistory,
-		PorcupineHTML: porcupineHTML,
+		Verdict:        verdict,
+		Ack:            ack,
+		Cut:            cut,
+		Read:           read,
+		Version:        probeVersion(binaryPath),
+		Checksum:       sum,
+		Nemesis:        nemesis,
+		HasNemesis:     hasNemesis,
+		History:        hist,
+		HasHistory:     hasHistory,
+		PorcupineHTML:  porcupineHTML,
+		FailureSummary: summary,
 	}
 }
 
@@ -335,6 +341,15 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 	}
 	if len(facts.PorcupineHTML) > 0 {
 		if err := os.WriteFile(filepath.Join(dir, "porcupine.html"), facts.PorcupineHTML, 0o644); err != nil {
+			return err
+		}
+	}
+	if facts.FailureSummary != "" {
+		body := facts.FailureSummary
+		if !strings.HasSuffix(body, "\n") {
+			body += "\n"
+		}
+		if err := os.WriteFile(filepath.Join(dir, "summary.txt"), []byte(body), 0o644); err != nil {
 			return err
 		}
 	}

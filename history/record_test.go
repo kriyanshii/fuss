@@ -52,6 +52,37 @@ func TestJSONLRoundTrip(t *testing.T) {
 	}
 }
 
+func TestOpRecordTargetJSONL(t *testing.T) {
+	ops := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "k", Value: "v1", Target: "127.0.0.1:23791", CallNS: 10, ReturnNS: 20, Status: StatusOK},
+		{Process: 2, Op: OpGet, Key: "k", Value: "v1", Target: "node0", CallNS: 30, ReturnNS: 40, Status: StatusOK},
+	}
+	body, err := WriteJSONL(ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(body, []byte(`"target":"127.0.0.1:23791"`)) || !bytes.Contains(body, []byte(`"target":"node0"`)) {
+		t.Fatalf("history.jsonl missing target:\n%s", body)
+	}
+	got, err := ReadJSONL(bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].Target != "127.0.0.1:23791" || got[1].Target != "node0" {
+		t.Fatalf("%+v", got)
+	}
+
+	// Older history.jsonl lines have no target field.
+	legacy := []byte("{\"process\":1,\"op\":\"put\",\"key\":\"k\",\"value\":\"v\",\"call_ns\":1,\"return_ns\":2,\"status\":\"ok\"}\n")
+	old, err := ReadJSONL(bytes.NewReader(legacy))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(old) != 1 || old[0].Target != "" || old[0].Key != "k" || old[0].Status != StatusOK {
+		t.Fatalf("legacy line: %+v", old)
+	}
+}
+
 func TestLogClockUsesOrigin(t *testing.T) {
 	origin := time.Now()
 	log := NewLog(origin)

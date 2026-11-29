@@ -103,6 +103,9 @@ type CheckResult struct {
 	Reason   string
 	Problems []error
 	Evidence int
+	// Summary is the nonlinearizable slice printed on failure and saved
+	// as summary.txt. Empty unless the verdict is NONLINEARIZABLE.
+	Summary string
 }
 
 func (c CheckResult) named() string {

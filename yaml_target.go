@@ -1206,6 +1206,10 @@ type topologyRuntime struct {
 	log        io.Writer
 	AllReady   bool
 	Stopped    bool
+	// restarts are pending kill_node restart timers. stopTopology stops them
+	// under mu before it snapshots node processes, so a delayed restart cannot
+	// spawn a node after teardown begins.
+	restarts []*time.Timer
 }
 
 // nemesisRun is the schedule for one trial: the event log and the recovery clock.
@@ -2284,6 +2288,15 @@ func (y *YAMLAdapter) topologyReadyOnce(vars map[string]string) bool {
 	return true
 }
 
+// topologyStop is a node's process as published before teardown. Later
+// restarts see Stopped and do not replace these fields.
+type topologyStop struct {
+	n        *topologyNode
+	cmd      *exec.Cmd
+	waitDone chan struct{}
+	skipTerm bool
+}
+
 func (y *YAMLAdapter) stopTopology(rt *topologyRuntime) {
 	if rt == nil {
 		return
@@ -2294,6 +2307,12 @@ func (y *YAMLAdapter) stopTopology(rt *topologyRuntime) {
 		return
 	}
 	rt.Stopped = true
+	for _, timer := range rt.restarts {
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+	rt.restarts = nil
 	nodes := append([]*topologyNode(nil), rt.Nodes...)
 	links := append([]*topologyLink(nil), rt.Links...)
 	links = append(links, rt.ClientLinks...)
@@ -2315,6 +2334,20 @@ func (y *YAMLAdapter) stopTopology(rt *topologyRuntime) {
 			pausedIdx = idx
 		}
 	}
+	snaps := make([]topologyStop, len(nodes))
+	for i, n := range nodes {
+		if n == nil {
+			continue
+		}
+		snaps[i] = topologyStop{n: n, cmd: n.cmd, waitDone: n.waitDone}
+		if paused && resume == "never" && i == pausedIdx {
+			snaps[i].skipTerm = true
+		}
+	}
+	var endCont *exec.Cmd
+	if paused && resume == "end" && pausedIdx >= 0 && pausedIdx < len(snaps) {
+		endCont = snaps[pausedIdx].cmd
+	}
 	rt.mu.Unlock()
 
 	for _, l := range links {
@@ -2330,26 +2363,20 @@ func (y *YAMLAdapter) stopTopology(rt *topologyRuntime) {
 	}
 	// A SIGSTOP'd process ignores SIGTERM until continued. resume:end sends
 	// SIGCONT first; resume:never leaves it stopped and relies on SIGKILL.
-	if paused && resume == "end" && pausedIdx >= 0 && pausedIdx < len(nodes) {
-		if n := nodes[pausedIdx]; n != nil && n.cmd != nil && n.cmd.Process != nil {
-			_ = n.cmd.Process.Signal(syscall.SIGCONT)
-		}
+	if endCont != nil && endCont.Process != nil {
+		_ = endCont.Process.Signal(syscall.SIGCONT)
 	}
 
 	grace := parseYAMLDuration(y.cfg.Topology.StopGrace, 2*time.Second)
-	for i, n := range nodes {
-		if n == nil || n.cmd == nil || n.cmd.Process == nil {
+	for _, snap := range snaps {
+		if snap.skipTerm || snap.cmd == nil || snap.cmd.Process == nil {
 			continue
 		}
-		// Still-stopped nodes (resume:never) skip SIGTERM; SIGKILL reaps them.
-		if paused && resume == "never" && i == pausedIdx {
-			continue
-		}
-		_ = n.cmd.Process.Signal(syscall.SIGTERM)
+		_ = snap.cmd.Process.Signal(syscall.SIGTERM)
 	}
 	deadline := time.Now().Add(grace)
-	for _, n := range nodes {
-		if n == nil || n.waitDone == nil {
+	for _, snap := range snaps {
+		if snap.n == nil || snap.waitDone == nil {
 			continue
 		}
 		remaining := time.Until(deadline)
@@ -2357,29 +2384,35 @@ func (y *YAMLAdapter) stopTopology(rt *topologyRuntime) {
 			remaining = 0
 		}
 		select {
-		case <-n.waitDone:
+		case <-snap.waitDone:
 			rt.mu.Lock()
-			if n.StopHow == "" {
-				n.StopHow = "SIGTERM"
+			if snap.n.StopHow == "" {
+				snap.n.StopHow = "SIGTERM"
 			}
 			rt.mu.Unlock()
 		case <-time.After(remaining):
 		}
 	}
-	for _, n := range nodes {
-		if n == nil || n.cmd == nil || n.cmd.Process == nil {
+	for _, snap := range snaps {
+		if snap.cmd == nil || snap.cmd.Process == nil {
 			continue
 		}
-		select {
-		case <-n.waitDone:
-			continue
-		default:
+		if snap.waitDone != nil {
+			select {
+			case <-snap.waitDone:
+				continue
+			default:
+			}
 		}
-		_ = n.cmd.Process.Kill()
-		<-n.waitDone
-		rt.mu.Lock()
-		n.StopHow = "SIGKILL"
-		rt.mu.Unlock()
+		_ = snap.cmd.Process.Kill()
+		if snap.waitDone != nil {
+			<-snap.waitDone
+		}
+		if snap.n != nil {
+			rt.mu.Lock()
+			snap.n.StopHow = "SIGKILL"
+			rt.mu.Unlock()
+		}
 	}
 }
 
@@ -3767,9 +3800,23 @@ func (y *YAMLAdapter) killNodeLater(t *BaseTrial, rt *topologyRuntime, idx int, 
 		}
 		return "restarted"
 	}
-	time.AfterFunc(delay, func() {
+	timer := time.AfterFunc(delay, func() {
+		rt.mu.Lock()
+		stopped := rt.Stopped
+		rt.mu.Unlock()
+		if stopped {
+			return
+		}
 		_ = y.restartNode(rt, idx, gen, false)
 	})
+	rt.mu.Lock()
+	if rt.Stopped {
+		rt.mu.Unlock()
+		timer.Stop()
+		return "restart_in=" + delay.String()
+	}
+	rt.restarts = append(rt.restarts, timer)
+	rt.mu.Unlock()
 	return "restart_in=" + delay.String()
 }
 
@@ -3859,27 +3906,24 @@ func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []str
 	}
 	if err := cmd.Start(); err != nil {
 		rt.mu.Lock()
-		if rt.Nodes[idx] != nil {
+		if idx >= 0 && idx < len(rt.Nodes) && rt.Nodes[idx] != nil {
 			rt.Nodes[idx].dead = true
 			rt.Nodes[idx].restarting = false
 		}
 		rt.mu.Unlock()
 		return err
 	}
-	rt.mu.Lock()
-	stopped := rt.Stopped
-	rt.mu.Unlock()
-	if stopped {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-		noteProcWaited(cmd.Process.Pid)
-		clearRestarting()
-		return nil
-	}
-	noteRestartedProc(cmd)
 	pid := cmd.Process.Pid
 	done := make(chan struct{})
 	rt.mu.Lock()
+	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
+		rt.mu.Unlock()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		noteProcWaited(pid)
+		clearRestarting()
+		return nil
+	}
 	n := rt.Nodes[idx]
 	n.cmd = cmd
 	n.PID = pid
@@ -3895,8 +3939,11 @@ func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []str
 	n.args = args
 	n.env = env
 	n.restarting = false
-	rt.mu.Unlock()
+	// Start the waiter before releasing mu so stopTopology cannot wait on
+	// done before watchCmd exists.
+	noteRestartedProc(cmd)
 	go y.watchCmd(rt, n, cmd, done, pid)
+	rt.mu.Unlock()
 	return nil
 }
 

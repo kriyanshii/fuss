@@ -34,6 +34,8 @@ func TestFaultDuringInflight(t *testing.T) {
 		{TimestampNS: 15, Action: "heal_all", Details: "recovery"},
 		{TimestampNS: 15, Action: "kill_node", Details: "error=dead"},
 		{TimestampNS: 15, Action: "isolate_node", Details: "no peer links"},
+		{TimestampNS: 15, Action: "isolate_client", Details: "no client link"},
+		{TimestampNS: 15, Action: "partition_halves", Details: "skipped single node"},
 	}
 	for _, ev := range outside {
 		if faultDuringInflight(ops, []NemesisEvent{ev}) {
@@ -90,6 +92,57 @@ func TestFaultActionFired(t *testing.T) {
 	}
 	if faultActionFired(events, "partition_halves") {
 		t.Fatal("absent")
+	}
+	if faultActionFired([]NemesisEvent{{Action: "isolate_client", Details: "no client link"}}, "isolate_client") {
+		t.Fatal("no client link")
+	}
+	if faultActionFired([]NemesisEvent{{Action: "partition_halves", Details: "skipped single node"}}, "partition_halves") {
+		t.Fatal("skipped single node")
+	}
+}
+
+func TestNemesisActionFiredNoops(t *testing.T) {
+	if nemesisActionFired(NemesisEvent{Action: "isolate_client", Details: "no client link"}) {
+		t.Fatal("no client link")
+	}
+	if nemesisActionFired(NemesisEvent{Action: "partition_halves", Details: "skipped single node"}) {
+		t.Fatal("skipped single node")
+	}
+	if nemesisActionFired(NemesisEvent{Action: "isolate_node", Details: "no peer links"}) {
+		t.Fatal("no peer links")
+	}
+	if nemesisActionFired(NemesisEvent{Action: "kill_node", Details: "error=dead"}) {
+		t.Fatal("error")
+	}
+	if !nemesisActionFired(NemesisEvent{Action: "pause_node", Details: "pause_duration=10ms"}) {
+		t.Fatal("pause")
+	}
+	if !nemesisActionFired(NemesisEvent{Action: "heal_all", Details: "recovery"}) {
+		t.Fatal("heal")
+	}
+}
+
+func TestOverlappingNemesisEqualTimestamp(t *testing.T) {
+	ops := []history.OpRecord{{CallNS: 100, ReturnNS: 200, Status: history.StatusOK}}
+	// Same timestamp. Recorded order is isolate then heal. Alphabetical
+	// tie-break would run heal_all first and leave the isolate active.
+	events := []NemesisEvent{
+		{TimestampNS: 50, Action: "isolate_node", Targets: []string{"node_0"}},
+		{TimestampNS: 50, Action: "heal_all"},
+	}
+	for _, ev := range overlappingNemesis(events, ops) {
+		if ev.Action == "isolate_node" {
+			t.Fatal("isolate stayed active")
+		}
+	}
+	noop := []NemesisEvent{
+		{TimestampNS: 40, Action: "isolate_client", Details: "no client link"},
+		{TimestampNS: 40, Action: "partition_halves", Details: "skipped single node"},
+		{TimestampNS: 30, Action: "pause_node", Details: "pause_duration=10ms"},
+	}
+	got := overlappingNemesis(noop, ops)
+	if len(got) != 1 || got[0].Action != "pause_node" {
+		t.Fatalf("active %+v", got)
 	}
 }
 

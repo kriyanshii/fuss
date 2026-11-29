@@ -26,7 +26,17 @@ type PorcupineReport struct {
 	Kind      string
 	HTML      []byte
 	Err       error
+	info      porcupine.LinearizationInfo
 	visualize func(path string) error
+}
+
+// FailureWindow is the short slice of a nonlinearizable history.
+// Illegal is the index in Ops of the completed operation that cannot
+// extend the longest partial linearization.
+type FailureWindow struct {
+	Key     string
+	Ops     []OpRecord
+	Illegal int
 }
 
 // WriteHTML saves the trace. A pass, or a report with nothing to draw,
@@ -75,7 +85,7 @@ func CheckPorcupine(ops []OpRecord, timeout time.Duration) PorcupineReport {
 	}
 	model := kvModel()
 	res, info := porcupine.CheckOperationsVerbose(model, pop, timeout)
-	report := PorcupineReport{}
+	report := PorcupineReport{info: info}
 	switch res {
 	case porcupine.Ok:
 		return PorcupineReport{Kind: PorcupinePass}
@@ -96,7 +106,18 @@ func CheckPorcupine(ops []OpRecord, timeout time.Duration) PorcupineReport {
 	return report
 }
 
+type timedOp struct {
+	rec  OpRecord
+	call int64
+	ret  int64
+}
+
 func porcupineOps(ops []OpRecord) []porcupine.Operation {
+	out, _ := expandPorcupine(ops)
+	return out
+}
+
+func expandPorcupine(ops []OpRecord) ([]porcupine.Operation, []timedOp) {
 	var end int64
 	for _, op := range ops {
 		if op.CallNS > end {
@@ -107,6 +128,7 @@ func porcupineOps(ops []OpRecord) []porcupine.Operation {
 		}
 	}
 	out := make([]porcupine.Operation, 0, len(ops))
+	kept := make([]timedOp, 0, len(ops))
 	for _, op := range ops {
 		if op.Status != StatusOK && op.Status != StatusInfo {
 			continue
@@ -132,8 +154,9 @@ func porcupineOps(ops []OpRecord) []porcupine.Operation {
 			Return:   ret,
 			Metadata: op.Status,
 		})
+		kept = append(kept, timedOp{rec: op, call: op.CallNS, ret: ret})
 	}
-	return out
+	return out, kept
 }
 
 func kvModel() porcupine.Model {
@@ -381,4 +404,352 @@ func CheckEventually(ops []OpRecord, quietStart, quietEnd int64, n int) (kind, r
 		return "pass", ""
 	}
 	return "fail", fmt.Sprintf("quiet streak %d, want %d", best, n)
+}
+
+// FailureWindow uses the checker's partial linearizations to name the key
+// that is not linearizable and the completed operation that cannot extend
+// the longest partial linearization. When several keys are illegal, the
+// window is the one whose first illegal operation has the earliest return_ns.
+// Ops is that operation plus the immediately preceding and overlapping put
+// and get operations on the key, at most six.
+func (p PorcupineReport) FailureWindow(ops []OpRecord) (FailureWindow, bool) {
+	if p.Kind != PorcupineIllegal {
+		return FailureWindow{}, false
+	}
+	_, kept := expandPorcupine(ops)
+	keys, groups := groupTimed(kept)
+	partials := p.info.PartialLinearizations()
+	if len(keys) == 0 || len(partials) == 0 {
+		return FailureWindow{}, false
+	}
+	fail := -1
+	var bestReturn, bestCall int64
+	var bestProc int
+	for i := range keys {
+		if i >= len(partials) {
+			break
+		}
+		if !partitionIllegal(partials[i], len(groups[i])) {
+			continue
+		}
+		group := groups[i]
+		idx := firstIllegalIndex(group, bestPartial(partials[i], group))
+		if idx < 0 && len(group) > 0 {
+			idx = len(group) - 1
+		}
+		if idx < 0 {
+			continue
+		}
+		op := group[idx].rec
+		if fail < 0 || earlierIllegal(op.ReturnNS, op.CallNS, op.Process, i, bestReturn, bestCall, bestProc, fail) {
+			fail = i
+			bestReturn = op.ReturnNS
+			bestCall = op.CallNS
+			bestProc = op.Process
+		}
+	}
+	if fail < 0 || fail >= len(partials) {
+		return FailureWindow{}, false
+	}
+	group := groups[fail]
+	best := bestPartial(partials[fail], group)
+	idx := firstIllegalIndex(group, best)
+	if idx < 0 && len(group) > 0 {
+		idx = len(group) - 1
+	}
+	if idx < 0 {
+		return FailureWindow{}, false
+	}
+	window, illegalPos := selectFailureOps(group, best, idx)
+	if len(window) == 0 || illegalPos < 0 || illegalPos >= len(window) {
+		return FailureWindow{}, false
+	}
+	return FailureWindow{Key: keys[fail], Ops: window, Illegal: illegalPos}, true
+}
+
+func partitionIllegal(partials [][]int, n int) bool {
+	longest := 0
+	for _, lin := range partials {
+		if len(lin) > longest {
+			longest = len(lin)
+		}
+	}
+	return longest < n
+}
+
+// earlierIllegal reports whether the candidate's first illegal operation
+// happened before the current best. return_ns decides; call_ns, process,
+// then partition index break ties.
+func earlierIllegal(ret, call int64, proc, idx int, bestRet, bestCall int64, bestProc, bestIdx int) bool {
+	if ret != bestRet {
+		return ret < bestRet
+	}
+	if call != bestCall {
+		return call < bestCall
+	}
+	if proc != bestProc {
+		return proc < bestProc
+	}
+	return idx < bestIdx
+}
+
+func groupTimed(ops []timedOp) (keys []string, groups [][]timedOp) {
+	buckets := map[string][]timedOp{}
+	for _, op := range ops {
+		key := op.rec.Key
+		if _, ok := buckets[key]; !ok {
+			keys = append(keys, key)
+		}
+		buckets[key] = append(buckets[key], op)
+	}
+	sort.Strings(keys)
+	groups = make([][]timedOp, len(keys))
+	for i, k := range keys {
+		groups[i] = buckets[k]
+	}
+	return keys, groups
+}
+
+func bestPartial(partials [][]int, group []timedOp) []int {
+	var best []int
+	have := false
+	for _, lin := range partials {
+		if !validLin(lin, len(group)) {
+			continue
+		}
+		if !have || partialBetter(lin, best, group) {
+			cp := append([]int(nil), lin...)
+			best = cp
+			have = true
+		}
+	}
+	return best
+}
+
+func validLin(lin []int, n int) bool {
+	seen := make([]bool, n)
+	for _, id := range lin {
+		if id < 0 || id >= n || seen[id] {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
+}
+
+// partialBetter prefers a longer linearization, then the one that starts
+// earlier, so a tied length keeps the prefix of the history rather than a
+// later operation linearized alone.
+func partialBetter(a, b []int, group []timedOp) bool {
+	if len(a) != len(b) {
+		return len(a) > len(b)
+	}
+	for i := 0; i < len(a); i++ {
+		ao, bo := group[a[i]], group[b[i]]
+		if ao.call != bo.call {
+			return ao.call < bo.call
+		}
+		if ao.ret != bo.ret {
+			return ao.ret < bo.ret
+		}
+		if ao.rec.Process != bo.rec.Process {
+			return ao.rec.Process < bo.rec.Process
+		}
+	}
+	return false
+}
+
+// firstIllegalIndex is the completed operation that could come next after
+// lin (its call is before every other excluded return) but is not in lin.
+// Status ok is preferred over info. The earliest return wins.
+func firstIllegalIndex(group []timedOp, lin []int) int {
+	included := make([]bool, len(group))
+	for _, id := range lin {
+		if id >= 0 && id < len(group) {
+			included[id] = true
+		}
+	}
+	minEnd := int64(0)
+	found := false
+	for i, op := range group {
+		if included[i] {
+			continue
+		}
+		if !found || op.ret < minEnd {
+			minEnd = op.ret
+			found = true
+		}
+	}
+	if !found {
+		return -1
+	}
+	best := -1
+	consider := func(i int) {
+		if best < 0 || illegalEarlier(group[i], group[best]) {
+			best = i
+		}
+	}
+	for i, op := range group {
+		if included[i] || op.call >= minEnd {
+			continue
+		}
+		consider(i)
+	}
+	if best >= 0 {
+		return best
+	}
+	for i := range group {
+		if !included[i] {
+			consider(i)
+		}
+	}
+	return best
+}
+
+func illegalEarlier(a, b timedOp) bool {
+	aOK := a.rec.Status == StatusOK
+	bOK := b.rec.Status == StatusOK
+	if aOK != bOK {
+		return aOK
+	}
+	if a.ret != b.ret {
+		return a.ret < b.ret
+	}
+	if a.call != b.call {
+		return a.call < b.call
+	}
+	return a.rec.Process < b.rec.Process
+}
+
+func selectFailureOps(group []timedOp, lin []int, illegal int) ([]OpRecord, int) {
+	if illegal < 0 || illegal >= len(group) {
+		return nil, 0
+	}
+	chosen := map[int]int{illegal: 0}
+	tail := lin
+	if len(tail) > 4 {
+		tail = tail[len(tail)-4:]
+	}
+	for _, id := range tail {
+		if id < 0 || id >= len(group) || id == illegal {
+			continue
+		}
+		if _, ok := chosen[id]; !ok {
+			chosen[id] = 1
+		}
+	}
+	ill := group[illegal].rec
+	for i, op := range group {
+		if _, ok := chosen[i]; ok {
+			continue
+		}
+		if rangesOverlap(op.rec.CallNS, op.rec.ReturnNS, ill.CallNS, ill.ReturnNS) {
+			chosen[i] = 2
+		}
+	}
+	if len(chosen) < 6 {
+		type pair struct {
+			i    int
+			ret  int64
+			call int64
+		}
+		var prev []pair
+		for i, op := range group {
+			if _, ok := chosen[i]; ok {
+				continue
+			}
+			if op.rec.ReturnNS <= ill.CallNS {
+				prev = append(prev, pair{i, op.rec.ReturnNS, op.rec.CallNS})
+			}
+		}
+		sort.Slice(prev, func(a, b int) bool {
+			if prev[a].ret != prev[b].ret {
+				return prev[a].ret > prev[b].ret
+			}
+			if prev[a].call != prev[b].call {
+				return prev[a].call > prev[b].call
+			}
+			return prev[a].i > prev[b].i
+		})
+		for _, p := range prev {
+			chosen[p.i] = 3
+			if len(chosen) >= 6 {
+				break
+			}
+		}
+	}
+	if len(chosen) > 6 {
+		type item struct {
+			i    int
+			pri  int
+			dist int64
+		}
+		var items []item
+		for i, pri := range chosen {
+			if i == illegal {
+				continue
+			}
+			items = append(items, item{i, pri, abs64(group[i].rec.CallNS - ill.CallNS)})
+		}
+		sort.Slice(items, func(a, b int) bool {
+			if items[a].pri != items[b].pri {
+				return items[a].pri < items[b].pri
+			}
+			if items[a].dist != items[b].dist {
+				return items[a].dist < items[b].dist
+			}
+			return items[a].i < items[b].i
+		})
+		next := map[int]int{illegal: 0}
+		for _, it := range items {
+			if len(next) >= 6 {
+				break
+			}
+			next[it.i] = it.pri
+		}
+		chosen = next
+	}
+	idxs := make([]int, 0, len(chosen))
+	for i := range chosen {
+		idxs = append(idxs, i)
+	}
+	sort.Slice(idxs, func(a, b int) bool {
+		oa, ob := group[idxs[a]].rec, group[idxs[b]].rec
+		if oa.CallNS != ob.CallNS {
+			return oa.CallNS < ob.CallNS
+		}
+		if oa.ReturnNS != ob.ReturnNS {
+			return oa.ReturnNS < ob.ReturnNS
+		}
+		if oa.Process != ob.Process {
+			return oa.Process < ob.Process
+		}
+		return idxs[a] < idxs[b]
+	})
+	out := make([]OpRecord, len(idxs))
+	illegalPos := 0
+	for i, id := range idxs {
+		out[i] = group[id].rec
+		if id == illegal {
+			illegalPos = i
+		}
+	}
+	return out, illegalPos
+}
+
+func rangesOverlap(a0, a1, b0, b1 int64) bool {
+	if a1 < a0 {
+		a1 = a0
+	}
+	if b1 < b0 {
+		b1 = b0
+	}
+	return a0 <= b1 && b0 <= a1
+}
+
+func abs64(n int64) int64 {
+	if n < 0 {
+		return -n
+	}
+	return n
 }

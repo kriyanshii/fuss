@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"fuss/history"
@@ -382,6 +383,7 @@ func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
 		Op:       op,
 		Key:      key,
 		Value:    recVal,
+		Target:   target,
 		CallNS:   call,
 		ReturnNS: ret,
 		Status:   status,
@@ -463,7 +465,9 @@ func (y *YAMLAdapter) execArgs(op string, vars map[string]string) []string {
 
 // httpCall is one http_kv request. ValueFrom is a dotted JSON path
 // (kvs.0.value). ValueEncoding base64 decodes that string. ErrorFrom is a
-// path that makes a 2xx body a refusal when it is a non-empty string.
+// dotted path. On a 2xx body, a present value at that path is a refusal
+// (fail): a non-empty string, any finite number, true, a non-empty array,
+// or a non-empty object. A missing path, null, "", or false is not an error.
 // Redirects are followed with the original method and body, including 301.
 type httpCall struct {
 	Method        string
@@ -509,10 +513,8 @@ func applyHTTPCall(ctx context.Context, client *http.Client, call httpCall, op s
 			return history.StatusInfo, "", false
 		}
 		parsed = true
-		if call.ErrorFrom != "" {
-			if msg, ok := lookupJSON(doc, call.ErrorFrom); ok && msg != "" {
-				return history.StatusFail, "", false
-			}
+		if call.ErrorFrom != "" && jsonPathIsError(doc, call.ErrorFrom) {
+			return history.StatusFail, "", false
 		}
 	}
 	if op != history.OpGet || status != history.StatusOK {
@@ -607,30 +609,66 @@ func resolveRedirect(current, location string) (string, error) {
 }
 
 func lookupJSON(v any, path string) (string, bool) {
+	cur, ok := walkJSON(v, path)
+	if !ok {
+		return "", false
+	}
+	return jsonScalar(cur)
+}
+
+// walkJSON returns the value at a dotted path. A missing path or a null
+// along the path returns false. Array indexes are decimal segments.
+func walkJSON(v any, path string) (any, bool) {
 	cur := v
 	for _, p := range strings.Split(path, ".") {
 		if p == "" {
-			return "", false
+			return nil, false
 		}
 		if i, err := strconv.Atoi(p); err == nil {
 			arr, ok := cur.([]any)
 			if !ok || i < 0 || i >= len(arr) {
-				return "", false
+				return nil, false
 			}
 			cur = arr[i]
 			continue
 		}
 		obj, ok := cur.(map[string]any)
 		if !ok {
-			return "", false
+			return nil, false
 		}
 		next, ok := obj[p]
 		if !ok || next == nil {
-			return "", false
+			return nil, false
 		}
 		cur = next
 	}
-	return jsonScalar(cur)
+	return cur, true
+}
+
+// jsonPathIsError reports whether path holds a value that means the call
+// was refused. null, "", false, an empty array, and an empty object do not.
+func jsonPathIsError(v any, path string) bool {
+	cur, ok := walkJSON(v, path)
+	if !ok || cur == nil {
+		return false
+	}
+	switch x := cur.(type) {
+	case string:
+		return x != ""
+	case bool:
+		return x
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return false
+		}
+		return true
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	default:
+		return false
+	}
 }
 
 func jsonScalar(v any) (string, bool) {
@@ -657,6 +695,16 @@ func applyExecOp(ctx context.Context, args []string, op string) (status, value s
 		return history.StatusFail, "", false
 	}
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	// The shell is not the whole command. A cancelled op has to signal the
+	// process group so a child such as nats does not outlive /bin/sh.
+	// Cancel runs before Wait, while the pid is still this process.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = io.Discard
@@ -711,6 +759,7 @@ func (y *YAMLAdapter) checkHistory(t *BaseTrial) CheckResult {
 		eventually:       y.cfg.Check.Eventually != nil,
 		eventuallyN:      1,
 		htmlPath:         bundleRun.saveDir,
+		nemesis:          trialNemesisEvents(t),
 	}
 	if y.cfg.Check.Eventually != nil && y.cfg.Check.Eventually.N > 0 {
 		spec.eventuallyN = y.cfg.Check.Eventually.N
@@ -754,6 +803,7 @@ func (y *YAMLAdapter) readBack(t *BaseTrial, log *history.Log, targets []string)
 				Op:       history.OpGet,
 				Key:      key,
 				Value:    val,
+				Target:   target,
 				CallNS:   call,
 				ReturnNS: ret,
 				Status:   status,

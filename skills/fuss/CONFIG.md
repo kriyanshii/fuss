@@ -171,8 +171,10 @@ string map, expanded the same way as `body`. `value_from` and `error_from`
 are expanded the same way, then read as a dotted JSON path (`kvs.0.value`
 indexes an array, `${key}` is that op's key). On a 2xx get, a missing path
 is an absent value, not a failed call. `value_encoding: base64` decodes the
-string at that path and requires `value_from`. A non-empty string at
-`error_from` is a refusal (`fail`) even when the status is 2xx.
+string at that path and requires `value_from`. A present value at
+`error_from` is a refusal (`fail`) even when the status is 2xx: a non-empty
+string, any finite number, true, a non-empty array, or a non-empty object.
+A missing path, null, `""`, or false is not an error.
 
 Example:
 

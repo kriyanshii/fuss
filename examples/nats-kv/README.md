@@ -54,6 +54,29 @@ Ready creates the bucket once: node 0 runs `nats kv add fuss_kv --replicas=3`, a
 
 `nats kv add` in CLI 0.5.2 has no allow-direct flag. `nats stream edit KV_fuss_kv --no-allow-direct --force` is the stream flag, and it still asks "Really operate on the KV stream?" and exits with `cannot ask for confirmation without a terminal`. `nats-kv.yaml` leaves the server default, which sets `AllowDirect` on the `KV_fuss_kv` stream. `nats-kv-no-direct.yaml` is the same topology, workload, nemesis, and properties, and passes `no-direct` to `ready.sh`. Node 0 reads `nats stream info KV_fuss_kv --json` and publishes that config with `allow_direct` false to `$JS.API.STREAM.UPDATE.KV_fuss_kv`. **Reading:** `nats.go` v1.56.0 sets `useDirect` from `info.Config.AllowDirect` when `kv get` opens the bucket, so a false flag uses `GetLastMsg` without `DirectGet`. Five seeds from seed 1 of `nats-kv-no-direct.yaml`: seeds 1, 3, 4, and 5 `PASS`; seed 2 `UNAVAILABLE`. Summary `pass` 4, `fail` 1. `porcupine` hits 5, `passed` true. `eventually_available` hits 4, `passed` false. `set` and the three `sometimes` properties each hit 5.
 
+`nats-kv-no-direct-isolate.yaml` is that no-direct cluster with the nemesis limited to `isolate_node` blackhole and `heal_all`. Ten seeds from seed 1, `nats-server` v2.15.3 from PATH:
+
+```sh
+./fuss -target-config=examples/nats-kv/nats-kv-no-direct-isolate.yaml -n=10 -seed=1 -save-failed-bundle /tmp/nats-runs-no-direct-isolate -json
+```
+
+Exit 1. Summary `pass` 5, `fail` 5, `acks` 3025. `porcupine` hits 8, `passed` false. `eventually_available` hits 5, `passed` false. `set`, `fault_during_inflight`, `info_ops_observed`, and `fault_action_fired_isolate_node` each hit 10.
+
+| Seed | Verdict |
+| --- | --- |
+| 1 | `NONLINEARIZABLE` |
+| 2 | `PASS` |
+| 3 | `UNAVAILABLE` |
+| 4 | `PASS` |
+| 5 | `PASS` |
+| 6 | `UNAVAILABLE` |
+| 7 | `PASS` |
+| 8 | `UNAVAILABLE` |
+| 9 | `NONLINEARIZABLE` |
+| 10 | `PASS` |
+
+Seed 1 `summary.txt` names the first illegal operation as `get` `k2` `v4-13` `target=127.0.0.1:52990` `call_ns=8457374125` `return_ns=8521950416` `status=ok`. The newer `put` `k2` `v4-24` to `127.0.0.1:52988` had already returned `ok` at `return_ns=8382879000`. **Reading:** that trial's `node2/nats.conf` sets `client_advertise` to `127.0.0.1:52990`, and `isolate_node` of `node_2` covers that get. Node 2 logged the first `new stream leader` for `KV_fuss_kv`; node 0 logged the next one, and the history clock starts only after ready, so the get is at or after that later line.
+
 `eventually_available` takes `n`, not `consecutive_ok`. `n: 5` is the quiet-window streak of `ok` operations. The workload `rate` is 20, the same as the hraftd scenario.
 
 ## Limits

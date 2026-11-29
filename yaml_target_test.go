@@ -287,6 +287,77 @@ func TestConsulYAMLLoads(t *testing.T) {
 	}
 }
 
+func TestSeaweedfsYAMLLoads(t *testing.T) {
+	a, err := LoadYAMLTarget("examples/seaweedfs/seaweedfs.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	topo := a.cfg.Topology
+	if topo.Nodes != 3 || !topo.ClientViaProxy || topo.Peers.ViaProxy {
+		t.Fatalf("topology %+v", topo)
+	}
+	if topo.ProxyMode != "per_pair" {
+		t.Fatalf("proxy_mode %s", topo.ProxyMode)
+	}
+	if topo.Ports.ClientBase != 0 || len(topo.Ports.Names) != 5 ||
+		topo.Ports.Names[0] != "master" || topo.Ports.Names[1] != "master_grpc" ||
+		topo.Ports.Names[2] != "volume" || topo.Ports.Names[3] != "volume_grpc" ||
+		topo.Ports.Names[4] != "filer_grpc" {
+		t.Fatalf("ports %+v", topo.Ports)
+	}
+	if !strings.Contains(strings.Join(topo.Start, " "), "examples/seaweedfs/start-node.sh") {
+		t.Fatalf("start %v", topo.Start)
+	}
+	w := a.cfg.Workload
+	if w.Driver != "http_kv" || w.Workers != 4 || w.Keyspace != 3 || w.Rate != 20 || w.timeout != 2000*time.Millisecond {
+		t.Fatalf("workload %+v timeout %s", w, w.timeout)
+	}
+	if w.Targets != "${client_addr_0}" || w.Put.Method != "PUT" || w.Get.Method != "GET" || w.Get.ValueFrom != "" {
+		t.Fatalf("calls put=%+v get=%+v", w.Put, w.Get)
+	}
+	if w.Put.URL != "http://${target}/kv/${key}" || w.Get.URL != "http://${target}/kv/${key}" {
+		t.Fatalf("urls put=%s get=%s", w.Put.URL, w.Get.URL)
+	}
+	n := a.cfg.Nemesis
+	if n.warmup != 4*time.Second || n.duration != 25*time.Second || n.interval != 3*time.Second || n.quiet != 5*time.Second {
+		t.Fatalf("nemesis warmup %s duration %s interval %s quiet %s", n.warmup, n.duration, n.interval, n.quiet)
+	}
+	if len(n.Actions) != 7 {
+		t.Fatalf("actions %+v", n.Actions)
+	}
+	got := make([]string, len(n.Actions))
+	for i, act := range n.Actions {
+		got[i] = fmt.Sprintf("%s target=%s mode=%s weight=%d restart=%s pause=%s", act.Type, act.Target, act.Mode, act.Weight, act.RestartDelay, act.PauseDuration)
+	}
+	want := []string{
+		"isolate_client target=0 mode=blackhole weight=3 restart= pause=",
+		"isolate_client target=0 mode=reset weight=2 restart= pause=",
+		"kill_node target=1 mode= weight=1 restart=2s pause=",
+		"kill_node target=2 mode= weight=1 restart=2s pause=",
+		"pause_node target=1 mode= weight=1 restart= pause=2s",
+		"pause_node target=2 mode= weight=1 restart= pause=2s",
+		"heal_all target= mode= weight=2 restart= pause=",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("actions\n%s", strings.Join(got, "\n"))
+	}
+	for _, act := range n.Actions {
+		if act.Type == "isolate_node" || act.Type == "partition_halves" {
+			t.Fatalf("peer action %s", act.Type)
+		}
+	}
+	p := a.cfg.Properties
+	if len(p.Always) != 2 || p.Always[0].Name != "porcupine" || p.Always[0].Porcupine.timeout != 10*time.Second || p.Always[1].Name != "set" {
+		t.Fatalf("always %+v", p.Always)
+	}
+	if len(p.Eventually) != 1 || p.Eventually[0].Eventually == nil || p.Eventually[0].Eventually.N != 5 {
+		t.Fatalf("eventually %+v", p.Eventually)
+	}
+	if len(p.Sometimes) != 3 || p.Sometimes[0].Name != "fault_during_inflight" || p.Sometimes[1].Name != "info_ops_observed" || p.Sometimes[2].Name != "fault_action_fired_kill_node" || p.Sometimes[2].FaultActionFired.Action != "kill_node" {
+		t.Fatalf("sometimes %+v", p.Sometimes)
+	}
+}
+
 func TestNatsKVYAMLLoads(t *testing.T) {
 	a, err := LoadYAMLTarget("examples/nats-kv/nats-kv.yaml")
 	if err != nil {

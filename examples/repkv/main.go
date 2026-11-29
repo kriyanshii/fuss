@@ -172,8 +172,17 @@ func runNode(id int, dataDir, peerListen, peerAddrs, client, mode, gate string) 
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
-	_ = os.WriteFile(filepath.Join(dataDir, "client"), []byte(cln.Addr().String()+"\n"), 0o644)
-	_ = os.WriteFile(filepath.Join(dataDir, "ready"), []byte("READY\n"), 0o644)
+	// Publish the address before ready. A reader must not observe an empty
+	// client file: the driver used to treat that as "no client" and release
+	// the trial before cut_now existed.
+	if err := publishFile(filepath.Join(dataDir, "client"), cln.Addr().String()+"\n"); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := publishFile(filepath.Join(dataDir, "ready"), "READY\n"); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 
 	go n.electionLoop()
 	go n.heartbeatLoop()
@@ -680,6 +689,16 @@ func runInflight(dir string, n int, key, cut, gate string) int {
 	return 0
 }
 
+// publishFile replaces path atomically so a concurrent reader sees either
+// the previous file or the full new contents, never a truncated empty file.
+func publishFile(path, content string) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(content), 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
 func waitClients(dir string, n int, timeout time.Duration) ([]string, bool) {
 	clients := make([]string, n)
 	deadline := time.Now().Add(timeout)
@@ -687,11 +706,12 @@ func waitClients(dir string, n int, timeout time.Duration) ([]string, bool) {
 		ok := true
 		for i := 0; i < n; i++ {
 			b, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("node%d", i), "client"))
-			if err != nil {
+			addr := strings.TrimSpace(string(b))
+			if err != nil || addr == "" {
 				ok = false
 				break
 			}
-			clients[i] = strings.TrimSpace(string(b))
+			clients[i] = addr
 		}
 		if ok {
 			return clients, true
@@ -768,32 +788,15 @@ func runDrive(dir string, n int, key, record, cut, gate, mode string) int {
 	}()
 	poll := &http.Client{Timeout: 300 * time.Millisecond}
 	put := &http.Client{Timeout: 3 * time.Second}
-	// Wait for every node's client addr file.
-	clients := make([]string, n)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		ok := true
-		for i := 0; i < n; i++ {
-			b, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("node%d", i), "client"))
-			if err != nil {
-				ok = false
-				break
-			}
-			clients[i] = strings.TrimSpace(string(b))
-		}
-		if ok {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	for i, c := range clients {
-		if c == "" {
-			fmt.Fprintf(os.Stderr, "drive: no client for node %d\n", i)
-			return 1
-		}
+	// An empty client file is the node still publishing its address. Giving
+	// up on that read writes drive_done with no cut_now, and the trial ends
+	// UNKNOWN.
+	clients, ok := waitClients(dir, n, 5*time.Second)
+	if !ok {
+		return 1
 	}
 	// Wait until node 0 is leader and accepting.
-	deadline = time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(3 * time.Second)
 	for {
 		resp, err := poll.Get("http://" + clients[0] + "/leader")
 		if err == nil {

@@ -432,14 +432,26 @@ func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *
 		headers[k] = expandWorkload(v, vars)
 	}
 	return applyHTTPCall(ctx, client, httpCall{
-		Method:        method,
-		URL:           expandWorkload(spec.URL, vars),
-		Body:          expandWorkload(spec.Body, vars),
-		Headers:       headers,
-		ValueFrom:     expandWorkload(spec.ValueFrom, vars),
-		ValueEncoding: spec.ValueEncoding,
-		ErrorFrom:     expandWorkload(spec.ErrorFrom, vars),
+		Method:              method,
+		URL:                 expandWorkload(spec.URL, vars),
+		Body:                expandWorkload(spec.Body, vars),
+		Headers:             headers,
+		ValueFrom:           expandWorkload(spec.ValueFrom, vars),
+		ValueEncoding:       spec.ValueEncoding,
+		ErrorFrom:           expandStringList(spec.ErrorFrom, vars),
+		InfoOnErrorContains: expandStringList(spec.InfoOnErrorContains, vars),
 	}, op)
+}
+
+func expandStringList(in []string, vars map[string]string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = expandWorkload(s, vars)
+	}
+	return out
 }
 
 func (y *YAMLAdapter) execArgs(op string, vars map[string]string) []string {
@@ -464,19 +476,22 @@ func (y *YAMLAdapter) execArgs(op string, vars map[string]string) []string {
 }
 
 // httpCall is one http_kv request. ValueFrom is a dotted JSON path
-// (kvs.0.value). ValueEncoding base64 decodes that string. ErrorFrom is a
-// dotted path. On a 2xx body, a present value at that path is a refusal
-// (fail): a non-empty string, any finite number, true, a non-empty array,
-// or a non-empty object. A missing path, null, "", or false is not an error.
-// Redirects are followed with the original method and body, including 301.
+// (kvs.0.value). ValueEncoding base64 decodes that string. ErrorFrom is one
+// or more dotted paths. On a 2xx body, a present value at any path is a
+// refusal (fail): a non-empty string, any finite number, true, a non-empty
+// array, or a non-empty object. A missing path, null, "", or false is not
+// an error. InfoOnErrorContains, when it matches that error text, records
+// info instead of fail. Redirects are followed with the original method and
+// body, including 301.
 type httpCall struct {
-	Method        string
-	URL           string
-	Body          string
-	Headers       map[string]string
-	ValueFrom     string
-	ValueEncoding string
-	ErrorFrom     string
+	Method              string
+	URL                 string
+	Body                string
+	Headers             map[string]string
+	ValueFrom           string
+	ValueEncoding       string
+	ErrorFrom           []string
+	InfoOnErrorContains []string
 }
 
 const httpRedirectHops = 5
@@ -502,7 +517,7 @@ func applyHTTPCall(ctx context.Context, client *http.Client, call httpCall, op s
 	defer resp.Body.Close()
 	status, absent = history.ClassifyHTTP(op, resp.StatusCode)
 	buf, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	needJSON := call.ErrorFrom != "" || (op == history.OpGet && call.ValueFrom != "")
+	needJSON := len(call.ErrorFrom) > 0 || (op == history.OpGet && call.ValueFrom != "")
 	var doc any
 	parsed := false
 	if status == history.StatusOK && !absent && needJSON {
@@ -513,8 +528,8 @@ func applyHTTPCall(ctx context.Context, client *http.Client, call httpCall, op s
 			return history.StatusInfo, "", false
 		}
 		parsed = true
-		if call.ErrorFrom != "" && jsonPathIsError(doc, call.ErrorFrom) {
-			return history.StatusFail, "", false
+		if errStatus, ok := httpErrorStatus(doc, call.ErrorFrom, call.InfoOnErrorContains); ok {
+			return errStatus, "", false
 		}
 	}
 	if op != history.OpGet || status != history.StatusOK {
@@ -643,6 +658,50 @@ func walkJSON(v any, path string) (any, bool) {
 		cur = next
 	}
 	return cur, true
+}
+
+// httpErrorStatus classifies a 2xx JSON body. Any error_from path that holds
+// a present error value makes the call fail. If that value's text contains
+// one of infoSubstrs, the call is info instead.
+func httpErrorStatus(doc any, paths, infoSubstrs []string) (string, bool) {
+	matched := false
+	info := false
+	for _, path := range paths {
+		path = strings.TrimSpace(path)
+		if path == "" || !jsonPathIsError(doc, path) {
+			continue
+		}
+		matched = true
+		text := jsonErrorText(doc, path)
+		for _, sub := range infoSubstrs {
+			sub = strings.TrimSpace(sub)
+			if sub != "" && strings.Contains(text, sub) {
+				info = true
+			}
+		}
+	}
+	if !matched {
+		return "", false
+	}
+	if info {
+		return history.StatusInfo, true
+	}
+	return history.StatusFail, true
+}
+
+func jsonErrorText(doc any, path string) string {
+	cur, ok := walkJSON(doc, path)
+	if !ok || cur == nil {
+		return ""
+	}
+	if s, ok := cur.(string); ok {
+		return s
+	}
+	b, err := json.Marshal(cur)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 // jsonPathIsError reports whether path holds a value that means the call

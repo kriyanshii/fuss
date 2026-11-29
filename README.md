@@ -2,6 +2,8 @@
 
 Test a real distributed system against a documented guarantee. Define the cluster, fault, and check in one scenario file, then replay the run.
 
+Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md).
+
 ## Zero-root, CI-native fault injection
 
 fuss tests unmodified distributed system binaries under reproducible network and process faults on a laptop or in standard CI—with no root, no iptables, no Docker-in-Docker, and no JVM/Clojure setup.

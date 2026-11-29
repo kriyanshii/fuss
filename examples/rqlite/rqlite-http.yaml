@@ -78,12 +78,13 @@ workload:
     headers:
       Content-Type: application/json
     body: '[["INSERT OR REPLACE INTO kv(k,v) VALUES(?,?)","${key}","${value}"]]'
-    error_from: results.0.error
+    error_from: [error, results.0.error]
+    info_on_error_contains: ["leadership lost"]
   get:
     method: GET
     url: "http://${target}/db/query?level=strong&redirect&q=SELECT%20v%20FROM%20kv%20WHERE%20k%3D%27${key}%27"
     value_from: results.0.values.0.0
-    error_from: results.0.error
+    error_from: [error, results.0.error]
 check:
   porcupine:
     timeout: 20s

@@ -286,13 +286,43 @@ type yamlWorkload struct {
 }
 
 type yamlKVCall struct {
-	Method        string            `yaml:"method"`
-	URL           string            `yaml:"url"`
-	Body          string            `yaml:"body"`
-	Headers       map[string]string `yaml:"headers"`
-	ValueFrom     string            `yaml:"value_from"`
-	ValueEncoding string            `yaml:"value_encoding"`
-	ErrorFrom     string            `yaml:"error_from"`
+	Method              string            `yaml:"method"`
+	URL                 string            `yaml:"url"`
+	Body                string            `yaml:"body"`
+	Headers             map[string]string `yaml:"headers"`
+	ValueFrom           string            `yaml:"value_from"`
+	ValueEncoding       string            `yaml:"value_encoding"`
+	ErrorFrom           stringOrSlice     `yaml:"error_from"`
+	InfoOnErrorContains []string          `yaml:"info_on_error_contains"`
+}
+
+// stringOrSlice accepts a YAML string or a list of strings.
+type stringOrSlice []string
+
+func (s *stringOrSlice) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.ScalarNode:
+		var one string
+		if err := value.Decode(&one); err != nil {
+			return err
+		}
+		*s = stringOrSlice{one}
+		return nil
+	case yaml.SequenceNode:
+		var many []string
+		if err := value.Decode(&many); err != nil {
+			return err
+		}
+		*s = many
+		return nil
+	case yaml.AliasNode:
+		if value.Alias == nil {
+			return fmt.Errorf("string or list: empty alias")
+		}
+		return s.UnmarshalYAML(value.Alias)
+	default:
+		return fmt.Errorf("string or list: want a string or a sequence")
+	}
 }
 
 type yamlExecWorkload struct {

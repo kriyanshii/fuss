@@ -6,11 +6,14 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestExpandTemplates(t *testing.T) {
@@ -452,6 +455,97 @@ func TestNatsKVNoDirectYAMLLoads(t *testing.T) {
 	}
 }
 
+func TestRqliteStressYAMLLoads(t *testing.T) {
+	base, err := LoadYAMLTarget("examples/rqlite/rqlite-http.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := LoadYAMLTarget("examples/rqlite/rqlite-stress.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.cfg.Name != "rqlite-stress" {
+		t.Fatalf("name %s", a.cfg.Name)
+	}
+	if strings.Join(a.cfg.Topology.Start, "\n") != strings.Join(base.cfg.Topology.Start, "\n") {
+		t.Fatalf("start drifted from rqlite-http:\n%s", strings.Join(a.cfg.Topology.Start, "\n"))
+	}
+	if strings.Join(a.cfg.Topology.Ready.Command, "\n") != strings.Join(base.cfg.Topology.Ready.Command, "\n") || a.cfg.Topology.Ready.Contains != base.cfg.Topology.Ready.Contains || a.cfg.Topology.Ready.Timeout != base.cfg.Topology.Ready.Timeout {
+		t.Fatalf("ready %+v", a.cfg.Topology.Ready)
+	}
+	topo := a.cfg.Topology
+	if topo.Nodes != 3 || !topo.ClientViaProxy || !topo.Peers.ViaProxy || topo.Peers.PortName != "raft" || topo.ProxyMode != "per_node_owned" {
+		t.Fatalf("topology %+v", topo)
+	}
+	w := a.cfg.Workload
+	if w.Driver != "http_kv" || w.Workers != 4 || w.Keyspace != 3 || w.Rate != 20 || w.timeout != 2000*time.Millisecond || w.Targets != "${client_addrs}" {
+		t.Fatalf("workload %+v timeout %s", w, w.timeout)
+	}
+	if w.Put.URL != base.cfg.Workload.Put.URL || w.Put.Body != base.cfg.Workload.Put.Body || strings.Join(w.Put.ErrorFrom, ",") != "error,results.0.error" || strings.Join(w.Put.InfoOnErrorContains, ",") != "leadership lost" {
+		t.Fatalf("put %+v", w.Put)
+	}
+	if w.Get.URL != base.cfg.Workload.Get.URL || !strings.Contains(w.Get.URL, "level=strong") || w.Get.ValueFrom != "results.0.values.0.0" || strings.Join(w.Get.ErrorFrom, ",") != "error,results.0.error" || len(w.Get.InfoOnErrorContains) != 0 {
+		t.Fatalf("get %+v", w.Get)
+	}
+	n := a.cfg.Nemesis
+	if n.warmup != 3*time.Second || n.duration != 25*time.Second || n.interval != 3*time.Second || n.quiet != 6*time.Second {
+		t.Fatalf("nemesis warmup %s duration %s interval %s quiet %s", n.warmup, n.duration, n.interval, n.quiet)
+	}
+	if len(n.Actions) != 6 {
+		t.Fatalf("actions %d", len(n.Actions))
+	}
+	got := make([]string, len(n.Actions))
+	for i, act := range n.Actions {
+		got[i] = fmt.Sprintf("%s target=%s mode=%s dir=%s weight=%d latency=%s jitter=%s drop=%g restart=%s pause=%s", act.Type, act.Target, act.Mode, act.Direction, act.Weight, act.Latency, act.Jitter, act.DropRate, act.RestartDelay, act.PauseDuration)
+		if act.Type == "isolate_node" || act.Type == "partition_halves" {
+			if act.Direction != "both" || act.Flow != "both" {
+				t.Fatalf("action %d direction %s flow %s", i, act.Direction, act.Flow)
+			}
+		}
+		if act.Type == "isolate_node" && act.Mode == "degraded" {
+			if act.latency != 80*time.Millisecond || act.jitter != 40*time.Millisecond || act.DropRate != 0.05 {
+				t.Fatalf("degraded latency %s jitter %s drop %g", act.latency, act.jitter, act.DropRate)
+			}
+		}
+	}
+	want := []string{
+		"isolate_node target=random mode=blackhole dir=both weight=3 latency= jitter= drop=0 restart= pause=",
+		"isolate_node target=random mode=degraded dir=both weight=2 latency=80ms jitter=40ms drop=0.05 restart= pause=",
+		"partition_halves target= mode=reset dir=both weight=2 latency= jitter= drop=0 restart= pause=",
+		"pause_node target=random mode= dir= weight=2 latency= jitter= drop=0 restart= pause=2s",
+		"kill_node target=random mode= dir= weight=2 latency= jitter= drop=0 restart=2s pause=",
+		"heal_all target= mode= dir= weight=2 latency= jitter= drop=0 restart= pause=",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("actions\n%s", strings.Join(got, "\n"))
+	}
+	p := a.cfg.Properties
+	if len(p.Always) != 2 || p.Always[0].Name != "porcupine" || p.Always[0].Porcupine.timeout != 10*time.Second || p.Always[1].Name != "set" {
+		t.Fatalf("always %+v", p.Always)
+	}
+	if len(p.Eventually) != 1 || p.Eventually[0].Name != "eventually_available" || p.Eventually[0].Eventually.N != 5 {
+		t.Fatalf("eventually %+v", p.Eventually)
+	}
+	if len(p.Sometimes) != 5 {
+		t.Fatalf("sometimes %d", len(p.Sometimes))
+	}
+	wantSometimes := []string{
+		"fault_during_inflight",
+		"info_ops_observed",
+		"fault_action_fired_isolate_node",
+		"fault_action_fired_pause_node",
+		"fault_action_fired_kill_node",
+	}
+	for i, name := range wantSometimes {
+		if p.Sometimes[i].Name != name || p.Sometimes[i].MinHits != 1 {
+			t.Fatalf("sometimes[%d] %+v", i, p.Sometimes[i])
+		}
+	}
+	if p.Sometimes[2].FaultActionFired.Action != "isolate_node" || p.Sometimes[3].FaultActionFired.Action != "pause_node" || p.Sometimes[4].FaultActionFired.Action != "kill_node" {
+		t.Fatalf("fault actions %+v", p.Sometimes)
+	}
+}
+
 func TestRqliteResultControls(t *testing.T) {
 	a, err := LoadYAMLTarget("examples/rqlite/rqlite.yaml")
 	if err != nil {
@@ -825,4 +919,199 @@ func stopCancelsRestart(t *testing.T, delay time.Duration) {
 			t.Fatalf("restart pid %d alive=%v zombie=%v", p, alive, zombie)
 		}
 	}
+}
+
+func TestQuickstartYAML(t *testing.T) {
+	raw := quickstartExample(t)
+	var doc yaml.Node
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkYAMLKeys(reflect.TypeOf(yamlTarget{}), &doc, "fuss.yaml"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "fuss.yaml")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a, err := LoadYAMLTarget(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	topo := a.cfg.Topology
+	if topo.Nodes != 3 || !topo.ClientViaProxy || !topo.Peers.ViaProxy || topo.ProxyMode != "per_node_owned" {
+		t.Fatalf("topology %+v", topo)
+	}
+	if a.cfg.Nemesis.duration != 8*time.Second || a.cfg.Nemesis.interval != 2*time.Second || a.cfg.Nemesis.quiet != 2*time.Second {
+		t.Fatalf("nemesis %+v", a.cfg.Nemesis)
+	}
+	got := make([]string, len(a.cfg.Nemesis.Actions))
+	for i, act := range a.cfg.Nemesis.Actions {
+		got[i] = fmt.Sprintf("%s target=%s mode=%s restart=%s", act.Type, act.Target, act.Mode, act.RestartDelay)
+	}
+	want := []string{
+		"isolate_node target=random mode=blackhole restart=",
+		"kill_node target=random mode= restart=1s",
+		"heal_all target= mode= restart=",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("actions:\n%s", strings.Join(got, "\n"))
+	}
+	w := a.cfg.Workload
+	if w.Driver != "http_kv" || w.Workers != 3 || w.Targets != "${client_addrs}" || w.timeout != 500*time.Millisecond {
+		t.Fatalf("workload %+v timeout %s", w, w.timeout)
+	}
+	if w.Get.ValueFrom != "value" || strings.Join(w.Get.ErrorFrom, ",") != "error" || w.Put.Method != "PUT" {
+		t.Fatalf("calls put=%+v get=%+v", w.Put, w.Get)
+	}
+	p := a.cfg.Properties
+	if len(p.Always) != 2 || p.Always[0].Name != "porcupine" || p.Always[0].Porcupine.timeout != 8*time.Second || p.Always[1].Name != "set" {
+		t.Fatalf("always %+v", p.Always)
+	}
+	if len(p.Eventually) != 1 || p.Eventually[0].Name != "eventually_available" || p.Eventually[0].Eventually.N != 1 {
+		t.Fatalf("eventually %+v", p.Eventually)
+	}
+	if len(p.Sometimes) != 1 || p.Sometimes[0].Name != "fault_during_inflight" || !p.Sometimes[0].FaultDuringInflight.enabled() || p.Sometimes[0].MinHits != 1 {
+		t.Fatalf("sometimes %+v", p.Sometimes)
+	}
+
+	bad := strings.Replace(string(raw), "n: 1", "n: 1, consecutive_ok: 5", 1)
+	var badDoc yaml.Node
+	if err := yaml.Unmarshal([]byte(bad), &badDoc); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkYAMLKeys(reflect.TypeOf(yamlTarget{}), &badDoc, "fuss.yaml"); err == nil || !strings.Contains(err.Error(), "consecutive_ok") {
+		t.Fatalf("unknown key: %v", err)
+	}
+}
+
+func quickstartExample(t *testing.T) []byte {
+	t.Helper()
+	body, err := os.ReadFile("docs/quickstart.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const fence = "```yaml\n"
+	rest := string(body)
+	for {
+		i := strings.Index(rest, fence)
+		if i < 0 {
+			t.Fatal("docs/quickstart.md has no fuss.yaml example")
+		}
+		rest = rest[i+len(fence):]
+		j := strings.Index(rest, "\n```")
+		if j < 0 {
+			t.Fatal("docs/quickstart.md yaml fence is unclosed")
+		}
+		block := rest[:j]
+		rest = rest[j:]
+		if strings.Contains(block, "client_via_proxy:") {
+			return []byte(block + "\n")
+		}
+	}
+}
+
+func checkYAMLKeys(t reflect.Type, n *yaml.Node, path string) error {
+	if n == nil {
+		return nil
+	}
+	if n.Kind == yaml.DocumentNode {
+		if len(n.Content) != 1 {
+			return fmt.Errorf("%s: document has %d roots", path, len(n.Content))
+		}
+		return checkYAMLKeys(t, n.Content[0], path)
+	}
+	if n.Kind == yaml.AliasNode {
+		return checkYAMLKeys(t, n.Alias, path)
+	}
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if n.Kind == yaml.ScalarNode && yamlUnmarshaler(t) {
+		return nil
+	}
+	switch t.Kind() {
+	case reflect.Struct:
+		if n.Kind == yaml.ScalarNode && yamlUnmarshaler(t) {
+			return nil
+		}
+		if n.Kind != yaml.MappingNode {
+			return fmt.Errorf("%s: want a mapping for %s, got kind %d", path, t.Name(), n.Kind)
+		}
+		fields := yamlFieldTypes(t)
+		for i := 0; i < len(n.Content); i += 2 {
+			key := n.Content[i].Value
+			ft, ok := fields[key]
+			if !ok {
+				return fmt.Errorf("%s: unknown key %q", path, key)
+			}
+			if err := checkYAMLKeys(ft, n.Content[i+1], path+"."+key); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Slice, reflect.Array:
+		if n.Kind != yaml.SequenceNode {
+			return fmt.Errorf("%s: want a sequence, got kind %d", path, n.Kind)
+		}
+		for i, c := range n.Content {
+			if err := checkYAMLKeys(t.Elem(), c, fmt.Sprintf("%s[%d]", path, i)); err != nil {
+				return err
+			}
+		}
+		return nil
+	case reflect.Map:
+		if n.Kind != yaml.MappingNode {
+			return fmt.Errorf("%s: want a mapping, got kind %d", path, n.Kind)
+		}
+		for i := 0; i < len(n.Content); i += 2 {
+			if err := checkYAMLKeys(t.Elem(), n.Content[i+1], path+"."+n.Content[i].Value); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		if n.Kind != yaml.ScalarNode {
+			return fmt.Errorf("%s: want a scalar, got kind %d", path, n.Kind)
+		}
+		return nil
+	}
+}
+
+func yamlFieldTypes(t reflect.Type) map[string]reflect.Type {
+	out := map[string]reflect.Type{}
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		if f.PkgPath != "" && !f.Anonymous {
+			continue
+		}
+		tag := f.Tag.Get("yaml")
+		if tag == "" || tag == "-" {
+			continue
+		}
+		name, opt, _ := strings.Cut(tag, ",")
+		if name == "" && strings.Contains(opt, "inline") {
+			for k, v := range yamlFieldTypes(derefType(f.Type)) {
+				out[k] = v
+			}
+			continue
+		}
+		if name == "" || name == "-" {
+			continue
+		}
+		out[name] = f.Type
+	}
+	return out
+}
+
+func derefType(t reflect.Type) reflect.Type {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	return t
+}
+
+func yamlUnmarshaler(t reflect.Type) bool {
+	u := reflect.TypeOf((*yaml.Unmarshaler)(nil)).Elem()
+	return t.Implements(u) || reflect.PointerTo(t).Implements(u)
 }

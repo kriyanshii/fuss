@@ -4,8 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -687,5 +690,139 @@ func TestWriteIsolateApplied(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, ".isolate_applied.json.tmp")); !os.IsNotExist(err) {
 		t.Fatalf("temp file left behind: %v", err)
+	}
+}
+
+func TestWaitBeforeKillErrorReapsProcess(t *testing.T) {
+	dir := t.TempDir()
+	pidPath := filepath.Join(dir, "pid")
+	missing := filepath.Join(dir, "never")
+	body := fmt.Sprintf(`
+name: reap
+binary:
+  default: sh
+  extra: ["/bin/sh"]
+args: ["-c", "echo $$ > '%s'; exec sleep 30"]
+kill:
+  at: file
+  file:
+    glob: %q
+    contains: NEVER
+    poll: 5ms
+    timeout: 200ms
+`, pidPath, missing)
+	path := filepath.Join(dir, "target.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a, err := LoadYAMLTarget(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		b, err := os.ReadFile(pidPath)
+		if err != nil {
+			return
+		}
+		pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil {
+			return
+		}
+		if pidLive(pid) {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+		}
+	})
+	if _, err := runAdapterTrial(a, 1, "/bin/sh", true); err == nil {
+		t.Fatal("expected wait kill error")
+	}
+	b, err := os.ReadFile(pidPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	alive, zombie := inspectProc(pid)
+	if alive || zombie {
+		t.Fatalf("pid %d alive=%v zombie=%v", pid, alive, zombie)
+	}
+}
+
+func TestStopTopologyCancelsPendingRestart(t *testing.T) {
+	for i := 0; i < 8; i++ {
+		stopCancelsRestart(t, time.Millisecond)
+	}
+	stopCancelsRestart(t, 300*time.Millisecond)
+}
+
+func stopCancelsRestart(t *testing.T, delay time.Duration) {
+	t.Helper()
+	y := &YAMLAdapter{}
+	marker := filepath.Join(t.TempDir(), "restart.pid")
+	cmd := exec.Command("/bin/sleep", "30")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	pid := cmd.Process.Pid
+	done := make(chan struct{})
+	node := &topologyNode{
+		cmd:      cmd,
+		PID:      pid,
+		waitDone: done,
+		args:     []string{"/bin/sh", "-c", fmt.Sprintf("echo $$ > %q; exec sleep 30", marker)},
+	}
+	rt := &topologyRuntime{Nodes: []*topologyNode{node}}
+	go y.watchCmd(rt, node, cmd, done, pid)
+	t.Cleanup(func() {
+		rt.mu.Lock()
+		c := node.cmd
+		d := node.waitDone
+		rt.mu.Unlock()
+		if c != nil && c.Process != nil {
+			_ = c.Process.Kill()
+		}
+		if d != nil {
+			select {
+			case <-d:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		if b, err := os.ReadFile(marker); err == nil {
+			if p, err := strconv.Atoi(strings.TrimSpace(string(b))); err == nil {
+				_ = syscall.Kill(p, syscall.SIGKILL)
+			}
+		}
+	})
+	if got := y.killNodeLater(nil, rt, 0, delay); strings.HasPrefix(got, "error=") {
+		t.Fatal(got)
+	}
+	y.stopTopology(rt)
+	rt.mu.Lock()
+	stoppedPID := node.PID
+	pending := len(rt.restarts)
+	rt.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("pending restarts %d", pending)
+	}
+	time.Sleep(delay + 200*time.Millisecond)
+	rt.mu.Lock()
+	laterPID := node.PID
+	rt.mu.Unlock()
+	if laterPID != stoppedPID {
+		t.Fatalf("restart published after stop: pid %d -> %d", stoppedPID, laterPID)
+	}
+	if pidLive(laterPID) {
+		t.Fatalf("pid %d still live", laterPID)
+	}
+	if b, err := os.ReadFile(marker); err == nil {
+		p, err := strconv.Atoi(strings.TrimSpace(string(b)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		alive, zombie := inspectProc(p)
+		if alive || zombie {
+			t.Fatalf("restart pid %d alive=%v zombie=%v", p, alive, zombie)
+		}
 	}
 }

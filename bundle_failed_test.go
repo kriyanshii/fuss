@@ -97,6 +97,9 @@ func TestSaveFailedBundleSkipsPassWritesFail(t *testing.T) {
 	if code != exitFail {
 		t.Fatalf("failing seeds exit %d\n%s\n%s", code, stdout, stderr)
 	}
+	if !strings.Contains(stderr, "first illegal:") {
+		t.Fatalf("stderr missing failure slice:\n%s", stderr)
+	}
 	summary := summaryObject(t, stdout)
 	raw, ok := summary["failed_bundles"].([]any)
 	if !ok || len(raw) != 2 {
@@ -104,7 +107,7 @@ func TestSaveFailedBundleSkipsPassWritesFail(t *testing.T) {
 	}
 	for _, seed := range []int64{1, 2} {
 		dir := filepath.Join(bugDir, fmt.Sprintf("seed-%d", seed))
-		for _, name := range []string{"porcupine.html", "history.jsonl", "nemesis_events.json", "history.edn", "scenario.yaml", "bundle.json", "target.log"} {
+		for _, name := range []string{"porcupine.html", "summary.txt", "history.jsonl", "nemesis_events.json", "history.edn", "scenario.yaml", "bundle.json", "target.log"} {
 			st, err := os.Stat(filepath.Join(dir, name))
 			if err != nil {
 				t.Fatalf("%s/%s: %v", dir, name, err)
@@ -119,6 +122,13 @@ func TestSaveFailedBundleSkipsPassWritesFail(t *testing.T) {
 		}
 		if b.Seed != seed || b.Verdict != "NONLINEARIZABLE" {
 			t.Fatalf("seed %d bundle seed %d verdict %s", seed, b.Seed, b.Verdict)
+		}
+		sum, err := os.ReadFile(filepath.Join(dir, "summary.txt"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(sum), "NONLINEARIZABLE") || !strings.Contains(string(sum), "first illegal:") || !strings.Contains(string(sum), "nemesis:") {
+			t.Fatalf("seed %d summary.txt:\n%s", seed, sum)
 		}
 		found := false
 		for _, p := range raw {
@@ -144,6 +154,9 @@ func TestSaveFailedBundleSkipsPassWritesFail(t *testing.T) {
 	if !strings.Contains(stdout, "failed bundle: "+humanPath) {
 		t.Fatalf("stdout missing bundle path:\n%s", stdout)
 	}
+	if !strings.Contains(stdout, "first illegal:") {
+		t.Fatalf("stdout missing failure slice:\n%s", stdout)
+	}
 
 	bin := buildFuss(t)
 	replay := exec.Command(bin, "-replay-bundle", filepath.Join(bugDir, "seed-1"))
@@ -157,6 +170,31 @@ func TestSaveFailedBundleSkipsPassWritesFail(t *testing.T) {
 	}
 	if !strings.Contains(string(replayOut), "verdict:") {
 		t.Fatalf("replay output:\n%s", replayOut)
+	}
+}
+
+func TestSaveBundleKeepsTargetLogOnPass(t *testing.T) {
+	old := bundleRun
+	t.Cleanup(func() { bundleRun = old })
+	dir := t.TempDir()
+	bundleRun = bundleCLI{saveDir: dir}
+	a, err := LoadYAMLTarget("testdata/yaml/steps/target.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := runAdapter(a, "", 1, 1, true, ""); code != exitPass {
+		t.Fatalf("exit %d", code)
+	}
+	logPath := filepath.Join(dir, "target.log")
+	st, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.IsDir() {
+		t.Fatal("target.log is a directory")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "scenario.yaml")); err != nil {
+		t.Fatal(err)
 	}
 }
 

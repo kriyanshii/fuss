@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -399,6 +400,17 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 			for _, p := range result.problems {
 				sayln("  -", p)
 			}
+			if result.summary != "" {
+				text := result.summary
+				if !strings.HasSuffix(text, "\n") {
+					text += "\n"
+				}
+				if jsonOut {
+					fmt.Fprint(os.Stderr, text)
+				} else {
+					fmt.Fprint(os.Stdout, text)
+				}
+			}
 			say("  dir=%s\n", result.dir)
 		}
 
@@ -433,14 +445,15 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 			"evidence": ev,
 		})
 
-		if result.verdict == "PASS" {
-			os.RemoveAll(result.dir)
-		}
 		if bundleRun.saveDir != "" {
 			if err := missingReplayAck(facts); err != nil {
 				fatal(err)
 			}
 			if err := writeReplayBundle(bundleRun.saveDir, scenarioPath, bin, adapter.Name(), s, facts); err != nil {
+				fatal(err)
+			}
+			// target.log is removed with the trial dir on PASS, so copy it first.
+			if err := copyTrialLog(bundleRun.saveDir, result.dir); err != nil {
 				fatal(err)
 			}
 		}
@@ -455,6 +468,9 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 				fatal(err)
 			}
 			failedBundles = append(failedBundles, failedDest)
+		}
+		if result.verdict == "PASS" {
+			os.RemoveAll(result.dir)
 		}
 	}
 
@@ -532,6 +548,7 @@ type adapterTrialResult struct {
 	hasHistory    bool
 	porcupineHTML []byte
 	properties    []PropertyOutcome
+	summary       string
 }
 
 // trialRecord is one -json trial line. reason sits next to verdict.
@@ -574,6 +591,29 @@ func trialRecord(mode string, seed int64, result *adapterTrialResult) map[string
 		rec["properties"] = result.properties
 	}
 	return rec
+}
+
+// reapStarted stops a topology started by this trial, then kills and reaps cmd.
+// WaitBeforeKill can fail after Start. The hold process (sleep for a topology,
+// or the target itself) is not on the nemesis process list, so an early return
+// has to signal it here or it keeps running.
+func reapStarted(adapter Adapter, at AdapterTrial, cmd *exec.Cmd, done <-chan error) {
+	if y, ok := adapter.(*YAMLAdapter); ok && at != nil {
+		if rt, ok := at.Data()["topology"].(*topologyRuntime); ok {
+			y.stopTopology(rt)
+		}
+	}
+	reapCmd(cmd, done)
+}
+
+// reapCmd signals cmd and waits until the goroutine blocked in Cmd.Wait returns.
+func reapCmd(cmd *exec.Cmd, done <-chan error) {
+	if cmd != nil && cmd.Process != nil {
+		_ = kill(cmd)
+	}
+	if done != nil {
+		<-done
+	}
 }
 
 func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool) (*adapterTrialResult, error) {
@@ -625,6 +665,12 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 	// Wait in background
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
+	reaped := false
+	defer func() {
+		if !reaped {
+			reapStarted(adapter, at, cmd, done)
+		}
+	}()
 
 	fileWaited := false
 	if kw, ok := adapter.(KillWaiter); ok {
@@ -657,6 +703,7 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 
 	// Wait for completion
 	<-done
+	reaped = true
 	result.took = time.Since(start)
 	result.exit = cmd.ProcessState.ExitCode()
 	result.killed = diedOfKill(cmd)
@@ -674,6 +721,7 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 		cr := nc.CheckNamed(at, result.killed, result.phase)
 		result.problems = cr.Problems
 		result.acks = cr.Evidence
+		result.summary = cr.Summary
 		result.verdict = verdictFromCheck(cr)
 		result.reason = cr.Reason
 	} else {

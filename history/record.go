@@ -25,12 +25,14 @@ const (
 
 // OpRecord is one client operation. old_value is set for cas.
 // A get with status ok and an empty value is a completed read of a missing key.
+// Target is the address or node the call used. Older history.jsonl files omit it.
 type OpRecord struct {
 	Process  int    `json:"process"`
 	Op       string `json:"op"`
 	Key      string `json:"key"`
 	Value    string `json:"value"`
 	OldValue string `json:"old_value,omitempty"`
+	Target   string `json:"target,omitempty"`
 	CallNS   int64  `json:"call_ns"`
 	ReturnNS int64  `json:"return_ns"`
 	Status   string `json:"status"`

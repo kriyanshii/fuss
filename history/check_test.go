@@ -49,6 +49,55 @@ func TestPorcupineInfoOpenUntilEnd(t *testing.T) {
 	}
 }
 
+func TestFailureWindowNamesIllegalGet(t *testing.T) {
+	ops := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "k", Value: "a", Target: "node0", CallNS: 0, ReturnNS: 10, Status: StatusOK},
+		{Process: 2, Op: OpGet, Key: "k", Value: "", Target: "node1", CallNS: 20, ReturnNS: 30, Status: StatusOK},
+	}
+	report := CheckPorcupine(ops, time.Second)
+	if report.Kind != PorcupineIllegal {
+		t.Fatalf("kind %s", report.Kind)
+	}
+	w, ok := report.FailureWindow(ops)
+	if !ok {
+		t.Fatal("no failure window")
+	}
+	if w.Key != "k" || w.Illegal < 0 || w.Illegal >= len(w.Ops) {
+		t.Fatalf("%+v", w)
+	}
+	ill := w.Ops[w.Illegal]
+	if ill.Op != OpGet || ill.Value != "" || ill.Target != "node1" {
+		t.Fatalf("illegal %+v window %+v", ill, w.Ops)
+	}
+	if len(w.Ops) < 2 || len(w.Ops) > 6 {
+		t.Fatalf("window len %d", len(w.Ops))
+	}
+}
+
+func TestFailureWindowEarliestIllegalKey(t *testing.T) {
+	ops := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "b", Value: "1", CallNS: 0, ReturnNS: 10, Status: StatusOK},
+		{Process: 2, Op: OpGet, Key: "b", Value: "", CallNS: 20, ReturnNS: 30, Status: StatusOK},
+		{Process: 3, Op: OpPut, Key: "a", Value: "1", CallNS: 1000, ReturnNS: 1010, Status: StatusOK},
+		{Process: 4, Op: OpGet, Key: "a", Value: "", CallNS: 1020, ReturnNS: 1030, Status: StatusOK},
+	}
+	report := CheckPorcupine(ops, time.Second)
+	if report.Kind != PorcupineIllegal {
+		t.Fatalf("kind %s", report.Kind)
+	}
+	w, ok := report.FailureWindow(ops)
+	if !ok {
+		t.Fatal("no failure window")
+	}
+	if w.Key != "b" {
+		t.Fatalf("key %s, want b", w.Key)
+	}
+	ill := w.Ops[w.Illegal]
+	if ill.Op != OpGet || ill.Key != "b" || ill.CallNS != 20 || ill.ReturnNS != 30 {
+		t.Fatalf("illegal %+v", ill)
+	}
+}
+
 func TestPorcupineIllegalWritesHTML(t *testing.T) {
 	ops := []OpRecord{
 		{Process: 1, Op: OpPut, Key: "k", Value: "a", CallNS: 0, ReturnNS: 10, Status: StatusOK},

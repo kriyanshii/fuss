@@ -6,7 +6,9 @@ import (
 	"maps"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"fuss/history"
@@ -117,6 +119,7 @@ type coreSpec struct {
 	eventually       bool
 	eventuallyN      int
 	htmlPath         string
+	nemesis          []NemesisEvent
 }
 
 // runCoreChecks applies porcupine, set, and eventually_available.
@@ -125,6 +128,7 @@ type coreSpec struct {
 func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	var problems []error
 	var html []byte
+	var summary string
 	porcupineKind := ""
 	if spec.porcupine {
 		report := history.CheckPorcupine(spec.ops, spec.porcupineTimeout)
@@ -139,6 +143,9 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 					problems = append(problems, err)
 				}
 			}
+		}
+		if report.Kind == history.PorcupineIllegal {
+			summary = formatFailureSummary(spec.ops, report, spec.nemesis)
 		}
 	}
 	setKind, setReason := "pass", ""
@@ -188,7 +195,101 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	if evidence == 0 {
 		evidence = 1
 	}
-	return CheckResult{Verdict: verdict, Reason: reason, Problems: problems, Evidence: evidence}, html
+	return CheckResult{Verdict: verdict, Reason: reason, Problems: problems, Evidence: evidence, Summary: summary}, html
+}
+
+// formatFailureSummary is the compact nonlinearizable slice: the failing
+// key, the operation that cannot extend the longest partial linearization,
+// the surrounding put and get ops, and nemesis events active in that window.
+func formatFailureSummary(ops []history.OpRecord, report history.PorcupineReport, events []NemesisEvent) string {
+	w, ok := report.FailureWindow(ops)
+	if !ok || len(w.Ops) == 0 || w.Illegal < 0 || w.Illegal >= len(w.Ops) {
+		return ""
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "NONLINEARIZABLE key=%s\n", w.Key)
+	fmt.Fprintf(&b, "first illegal: %s\n", formatOpFields(w.Ops[w.Illegal]))
+	b.WriteString("ops:\n")
+	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(tw, "\tprocess\top\tkey\tvalue\ttarget\tcall_ns\treturn_ns\tstatus")
+	for i, op := range w.Ops {
+		mark := ""
+		if i == w.Illegal {
+			mark = "*"
+		}
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
+			mark, op.Process, op.Op, op.Key, op.Value, op.Target, op.CallNS, op.ReturnNS, op.Status)
+	}
+	_ = tw.Flush()
+	b.WriteString("nemesis:\n")
+	nem := overlappingNemesis(events, w.Ops)
+	if len(nem) == 0 {
+		b.WriteString("(none)\n")
+	} else {
+		for _, ev := range nem {
+			fmt.Fprintf(&b, "timestamp_ns=%d action=%s targets=%s mode=%s direction=%s\n",
+				ev.TimestampNS, ev.Action, strings.Join(ev.Targets, ","), ev.Mode, ev.Direction)
+		}
+	}
+	return b.String()
+}
+
+func formatOpFields(op history.OpRecord) string {
+	return fmt.Sprintf("process=%d op=%s key=%s value=%s target=%s call_ns=%d return_ns=%d status=%s",
+		op.Process, op.Op, op.Key, op.Value, op.Target, op.CallNS, op.ReturnNS, op.Status)
+}
+
+// overlappingNemesis returns events inside the op window and faults that
+// were still active when the window opened. A fault stays active until the
+// next heal_all. Events that did not fire are ignored. Equal timestamps keep
+// the order they were recorded.
+func overlappingNemesis(events []NemesisEvent, ops []history.OpRecord) []NemesisEvent {
+	if len(events) == 0 || len(ops) == 0 {
+		return nil
+	}
+	start, end := ops[0].CallNS, ops[0].ReturnNS
+	for _, op := range ops[1:] {
+		if op.CallNS < start {
+			start = op.CallNS
+		}
+		if op.ReturnNS > end {
+			end = op.ReturnNS
+		}
+	}
+	sorted := append([]NemesisEvent(nil), events...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].TimestampNS < sorted[j].TimestampNS
+	})
+	var active []NemesisEvent
+	var out []NemesisEvent
+	flushed := false
+	for _, ev := range sorted {
+		if !nemesisActionFired(ev) {
+			continue
+		}
+		if ev.TimestampNS < start {
+			if ev.Action == "heal_all" {
+				active = nil
+				continue
+			}
+			if isFaultAction(ev.Action) {
+				active = append(active, ev)
+			}
+			continue
+		}
+		if ev.TimestampNS > end {
+			break
+		}
+		if !flushed {
+			out = append(out, active...)
+			flushed = true
+		}
+		out = append(out, ev)
+	}
+	if !flushed {
+		out = append(out, active...)
+	}
+	return out
 }
 
 // faultDuringInflight reports whether a real fault timestamp fell inside a
@@ -223,12 +324,17 @@ func isFaultAction(action string) bool {
 
 // nemesisActionFired is false when the action was skipped or failed before it
 // changed anything. "error=" covers target and kill failures. "no peer links"
-// is an isolate that cut nothing.
+// and "no client link" are isolates that cut nothing. "skipped single node"
+// is a partition that had no minority to cut.
 func nemesisActionFired(ev NemesisEvent) bool {
 	if ev.Action == "" {
 		return false
 	}
-	if strings.Contains(ev.Details, "error=") || strings.Contains(ev.Details, "no peer links") {
+	d := ev.Details
+	if strings.Contains(d, "error=") ||
+		strings.Contains(d, "no peer links") ||
+		strings.Contains(d, "no client link") ||
+		strings.Contains(d, "skipped single node") {
 		return false
 	}
 	return true
@@ -301,19 +407,58 @@ func (y *YAMLAdapter) finishCheck(t *BaseTrial, base CheckResult) CheckResult {
 	}
 	outcomes, prop := y.evalProperties(t)
 	t.Data()["properties"] = outcomes
-	if base.Verdict != "" && base.Verdict != "PASS" {
-		return base
+	var result CheckResult
+	switch {
+	case base.Verdict != "" && base.Verdict != "PASS":
+		result = base
+	case prop.Verdict != "" && prop.Verdict != "PASS":
+		result = prop
+	default:
+		if base.Verdict == "" {
+			base.Verdict = "PASS"
+		}
+		if base.Evidence < 1 {
+			base.Evidence = 1
+		}
+		result = base
 	}
-	if prop.Verdict != "" && prop.Verdict != "PASS" {
-		return prop
+	return applyWorkloadAcks(t, result)
+}
+
+// applyWorkloadAcks replaces the placeholder evidence on a workload trial
+// with the number of completed ok operations. A PASS with no ok operations
+// keeps its evidence so an empty count does not become UNKNOWN. Rule checks
+// without a history log are left alone.
+func applyWorkloadAcks(t *BaseTrial, cr CheckResult) CheckResult {
+	n, ok := okOpCount(t)
+	if !ok {
+		return cr
 	}
-	if base.Verdict == "" {
-		base.Verdict = "PASS"
+	if n == 0 && (cr.Verdict == "PASS" || cr.Verdict == "") {
+		if cr.Evidence < 1 {
+			cr.Evidence = 1
+		}
+		return cr
 	}
-	if base.Evidence < 1 {
-		base.Evidence = 1
+	cr.Evidence = n
+	return cr
+}
+
+func okOpCount(t *BaseTrial) (int, bool) {
+	if t == nil {
+		return 0, false
 	}
-	return base
+	log, ok := t.Data()["history"].(*history.Log)
+	if !ok || log == nil {
+		return 0, false
+	}
+	n := 0
+	for _, op := range log.Snapshot() {
+		if op.Status == history.StatusOK {
+			n++
+		}
+	}
+	return n, true
 }
 
 func (y *YAMLAdapter) propertiesNeedReadBack() bool {
@@ -459,6 +604,7 @@ func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.O
 		eventually:       p.Eventually != nil,
 		eventuallyN:      n,
 		htmlPath:         bundleRun.saveDir,
+		nemesis:          trialNemesisEvents(t),
 	})
 	if len(html) > 0 {
 		t.Data()["porcupine_html"] = html

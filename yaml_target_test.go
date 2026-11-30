@@ -389,6 +389,57 @@ func TestOpenBaoYAMLLoads(t *testing.T) {
 	}
 }
 
+func TestOpenRaftRocksDBYAMLLoads(t *testing.T) {
+	a, err := LoadYAMLTarget("examples/openraft-rocksdb/openraft-rocksdb.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.cfg.Name != "openraft-rocksdb" {
+		t.Fatalf("name %s", a.cfg.Name)
+	}
+	topo := a.cfg.Topology
+	if topo.Nodes != 3 || !topo.ClientViaProxy || !topo.Peers.ViaProxy || topo.Peers.PortName != "raft" || topo.ProxyMode != "per_node_owned" {
+		t.Fatalf("topology %+v", topo)
+	}
+	if len(topo.Ports.Names) != 1 || topo.Ports.Names[0] != "raft" {
+		t.Fatalf("ports %+v", topo.Ports.Names)
+	}
+	if !strings.Contains(strings.Join(topo.Start, " "), "examples/openraft-rocksdb/start-node.sh") {
+		t.Fatalf("start %v", topo.Start)
+	}
+	ready := strings.Join(topo.Ready.Command, " ")
+	if !strings.Contains(ready, "examples/openraft-rocksdb/ready.sh") || topo.Ready.Contains != "READY" || topo.Ready.Timeout != "60s" {
+		t.Fatalf("ready %v contains %q timeout %s", topo.Ready.Command, topo.Ready.Contains, topo.Ready.Timeout)
+	}
+	w := a.cfg.Workload
+	if w.Driver != "http_kv" || w.Workers != 4 || w.Rate != 15 || w.Keyspace != 3 || w.timeout != 2000*time.Millisecond || w.Targets != "${client_addrs}" {
+		t.Fatalf("workload %+v timeout %s", w, w.timeout)
+	}
+	if w.Put.Method != "POST" || w.Put.URL != "http://${target}/write" || w.Put.Body != `{"Set":{"key":"${key}","value":"${value}"}}` || strings.Join(w.Put.ErrorFrom, ",") != "Err" {
+		t.Fatalf("put %+v", w.Put)
+	}
+	if w.Get.Method != "POST" || w.Get.URL != "http://${target}/linearizable_read" || w.Get.Body != `"${key}"` || w.Get.ValueFrom != "Ok.value.value" || strings.Join(w.Get.ErrorFrom, ",") != "Err" {
+		t.Fatalf("get %+v", w.Get)
+	}
+	n := a.cfg.Nemesis
+	if n.warmup != 4*time.Second || n.duration != 25*time.Second || n.interval != 3*time.Second || n.quiet != 6*time.Second || len(n.Actions) != 6 {
+		t.Fatalf("nemesis %+v", n)
+	}
+	if n.Actions[0].Type != "cut_link" || n.Actions[0].Direction != "both" || n.Actions[0].Weight != 3 || n.Actions[1].Type != "cut_link" || n.Actions[1].Direction != "outbound" || n.Actions[1].Weight != 2 {
+		t.Fatalf("cut_link %+v %+v", n.Actions[0], n.Actions[1])
+	}
+	if n.Actions[2].Type != "isolate_node" || n.Actions[3].Type != "kill_node" || n.Actions[3].RestartDelay != "2s" || n.Actions[4].Type != "pause_node" || n.Actions[4].PauseDuration != "2s" || n.Actions[5].Type != "heal_all" {
+		t.Fatalf("actions %+v", n.Actions)
+	}
+	p := a.cfg.Properties
+	if len(p.Always) != 2 || p.Always[0].Name != "porcupine" || p.Always[0].Porcupine.timeout != 10*time.Second || p.Always[1].Name != "set" {
+		t.Fatalf("always %+v", p.Always)
+	}
+	if len(p.Eventually) != 1 || p.Eventually[0].Eventually.N != 5 || len(p.Sometimes) != 5 {
+		t.Fatalf("properties %+v", p)
+	}
+}
+
 func TestSeaweedfsYAMLLoads(t *testing.T) {
 	a, err := LoadYAMLTarget("examples/seaweedfs/seaweedfs.yaml")
 	if err != nil {

@@ -1,0 +1,119 @@
+# OpenRaft raft-kv-rocksdb v0.10.2. The process binds ${client_port} and
+# ${port_raft}. ready.sh registers ${node_proxy_addr_i} as each node's
+# raft_addr, so Raft RPCs cross the per_node_owned peer proxies. Clients use
+# ${client_addrs}. Not run in CI.
+name: openraft-rocksdb
+binary:
+  default: raft-key-value-rocks
+  extra: ["./examples/openraft-rocksdb/raft-key-value-rocks"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [raft]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: raft
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/openraft-rocksdb/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_raft}"
+    - "${client_port}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/openraft-rocksdb/ready.sh
+      - "${i}"
+      - "${data_dir}"
+      - "${client_port}"
+      - "${client_addr_0}"
+      - "${client_addr_1}"
+      - "${client_addr_2}"
+      - "${node_proxy_addr_0}"
+      - "${node_proxy_addr_1}"
+      - "${node_proxy_addr_2}"
+      - "${client_addr_0}"
+      - "${client_addr_1}"
+      - "${client_addr_2}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 6s
+  actions:
+    - type: cut_link
+      mode: blackhole
+      direction: both
+      weight: 3
+    - type: cut_link
+      mode: blackhole
+      direction: outbound
+      weight: 2
+    - type: isolate_node
+      target: random
+      mode: blackhole
+      weight: 3
+    - type: kill_node
+      target: random
+      restart_delay: 2s
+      weight: 2
+    - type: pause_node
+      target: random
+      pause_duration: 2s
+      weight: 2
+    - type: heal_all
+      weight: 2
+workload:
+  driver: http_kv
+  workers: 4
+  rate: 15
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${client_addrs}"
+  put:
+    method: POST
+    url: "http://${target}/write"
+    headers:
+      Content-Type: application/json
+    body: '{"Set":{"key":"${key}","value":"${value}"}}'
+    error_from: [Err]
+  get:
+    method: POST
+    url: "http://${target}/linearizable_read"
+    headers:
+      Content-Type: application/json
+    body: '"${key}"'
+    value_from: Ok.value.value
+    error_from: [Err]
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - info_ops_observed: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: cut_link
+      min_hits: 1
+    - fault_action_fired:
+        action: isolate_node
+      min_hits: 1
+    - fault_action_fired:
+        action: kill_node
+      min_hits: 1

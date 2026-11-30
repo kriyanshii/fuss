@@ -1,0 +1,1139 @@
+package main
+
+import (
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/kriyanshii/fuss/proxy"
+)
+
+// topologyNode is one peer process in a topology trial.
+type topologyNode struct {
+	Index      int
+	PID        int
+	Port       int
+	DataDir    string
+	StartTime  time.Time
+	ExitStatus *int
+	Ready      bool
+	StopHow    string // "SIGTERM", "SIGKILL", or empty if not stopped by us
+	cmd        *exec.Cmd
+	waitDone   chan struct{}
+	args       []string
+	env        []string
+	gen        int
+	pauseGen   int
+	dead       bool
+	paused     bool
+	restarting bool
+}
+
+// topologyLink is one directed proxy.Link from node From to node To's peer port.
+type topologyLink struct {
+	From        int
+	To          int
+	Link        *proxy.Link
+	Listen      string
+	Upstream    string
+	StatsBefore proxy.Stats
+	StatsAfter  proxy.Stats
+	tagBefore   map[int]proxy.Stats // per source, snapshotted at cut
+	CutTime     time.Time
+	cut         bool
+	cutFrom     map[int]struct{} // per_node_owned: sources cut on this inbound proxy
+	Kind        string           // "client" for a client-port proxy; empty for a peer proxy
+}
+
+// unknownOwner is a connection whose socket owner was not one of the topology PIDs.
+type unknownOwner struct {
+	To     int
+	Listen string
+	Remote string
+	Cut    bool
+}
+
+type isolateState struct {
+	Target       string
+	Direction    string
+	TriggerFired bool
+	CutTime      time.Time
+	Done         bool   // waiter finished (fired or timed out)
+	Fault        string // set when the trigger fired but no node could be cut
+}
+
+type pauseState struct {
+	Target       string
+	Resume       string // "end" or "never"
+	TriggerFired bool
+	PauseTime    time.Time
+	Paused       bool // SIGSTOP was sent
+	Done         bool // waiter finished (fired or timed out)
+}
+
+type topologyRuntime struct {
+	mu        sync.Mutex
+	ProxyMode string
+	Nodes     []*topologyNode
+	Links     []*topologyLink
+	// ClientLinks are proxies in front of each node's client port when
+	// client_via_proxy is set. Peer isolate does not cut them; a nemesis can.
+	ClientLinks   []*topologyLink
+	ClientPorts   []int
+	ClientProxies []string
+	// PeerAddrs and NodeProxies are the addresses start scripts and ready
+	// probes expand. The post-quiet recheck has to see them too.
+	PeerAddrs   [][]string
+	NodeProxies []string
+	// NamedPorts is port_<name> for each node. The quiet recheck expands
+	// ready commands with the same names the start command saw.
+	NamedPorts map[string][]int
+	Unknown    []unknownOwner
+	Isolate    *isolateState
+	Pause      *pauseState
+	Nemesis    *nemesisRun
+	log        io.Writer
+	AllReady   bool
+	Stopped    bool
+	// restarts are pending kill_node restart timers. stopTopology stops them
+	// under mu before it snapshots node processes, so a delayed restart cannot
+	// spawn a node after teardown begins.
+	restarts []*time.Timer
+}
+
+func (rt *topologyRuntime) evidence() []map[string]any {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make([]map[string]any, 0, len(rt.Nodes))
+	for _, n := range rt.Nodes {
+		if n == nil {
+			continue
+		}
+		m := map[string]any{
+			"i":          n.Index,
+			"pid":        n.PID,
+			"port":       n.Port,
+			"data_dir":   n.DataDir,
+			"start_time": n.StartTime.UTC().Format(time.RFC3339Nano),
+			"ready":      n.Ready,
+			"stop":       n.StopHow,
+		}
+		if n.ExitStatus != nil {
+			m["exit_status"] = *n.ExitStatus
+		} else {
+			m["exit_status"] = nil
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func statsMap(s proxy.Stats) map[string]any {
+	m := map[string]any{
+		"open":              s.Open,
+		"accepted":          s.Accepted,
+		"closed_by_cut":     s.ClosedByCut,
+		"refused_while_cut": s.RefusedWhileCut,
+	}
+	if !s.LastCut.IsZero() {
+		m["last_cut"] = s.LastCut.UTC().Format(time.RFC3339Nano)
+	}
+	if !s.LastHeal.IsZero() {
+		m["last_heal"] = s.LastHeal.UTC().Format(time.RFC3339Nano)
+	}
+	return m
+}
+
+func (rt *topologyRuntime) isolateEvidence() map[string]any {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.Isolate == nil {
+		return nil
+	}
+	if rt.ProxyMode == "per_node_owned" {
+		return rt.ownedIsolateEvidence()
+	}
+	links := make([]map[string]any, 0, len(rt.Links))
+	cutN := 0
+	total := 0
+	for _, l := range rt.Links {
+		if l == nil || l.Link == nil {
+			continue
+		}
+		total++
+		after := l.StatsAfter
+		if l.cut {
+			cutN++
+			after = l.Link.Stats()
+			l.StatsAfter = after
+		}
+		m := map[string]any{
+			"from":         l.From,
+			"to":           l.To,
+			"listen":       l.Listen,
+			"cut":          l.cut,
+			"stats_before": statsMap(l.StatsBefore),
+			"stats_after":  statsMap(after),
+		}
+		if !l.CutTime.IsZero() {
+			m["cut_time"] = l.CutTime.UTC().Format(time.RFC3339Nano)
+		}
+		links = append(links, m)
+	}
+	dir := rt.Isolate.Direction
+	if dir == "" {
+		dir = "both"
+	}
+	mode := rt.ProxyMode
+	if mode == "" {
+		mode = "per_pair"
+	}
+	out := map[string]any{
+		"target":        rt.Isolate.Target,
+		"trigger_fired": rt.Isolate.TriggerFired,
+		"proxy_mode":    mode,
+		"direction":     dir,
+		"links_cut":     cutN,
+		"links_total":   total,
+		"links":         links,
+	}
+	if !rt.Isolate.CutTime.IsZero() {
+		out["cut_time"] = rt.Isolate.CutTime.UTC().Format(time.RFC3339Nano)
+	}
+	return out
+}
+
+// ownedIsolateEvidence reports directed pairs, not the shared inbound proxies.
+// Caller holds rt.mu.
+func (rt *topologyRuntime) ownedIsolateEvidence() map[string]any {
+	n := len(rt.Nodes)
+	byTo := make(map[int]*topologyLink, len(rt.Links))
+	for _, l := range rt.Links {
+		if l == nil || l.Link == nil {
+			continue
+		}
+		byTo[l.To] = l
+	}
+	total := n * (n - 1)
+	if total < 0 {
+		total = 0
+	}
+	links := make([]map[string]any, 0, total)
+	cutN := 0
+	for from := 0; from < n; from++ {
+		for to := 0; to < n; to++ {
+			if from == to {
+				continue
+			}
+			phys := byTo[to]
+			cut := false
+			listen := ""
+			var before, after proxy.Stats
+			var cutTime time.Time
+			if phys != nil {
+				listen = phys.Listen
+				if phys.tagBefore != nil {
+					before = phys.tagBefore[from]
+				}
+				if phys.cut {
+					cut = true
+				}
+				if _, ok := phys.cutFrom[from]; ok {
+					cut = true
+				}
+				if phys.cut || len(phys.cutFrom) > 0 {
+					after = phys.Link.TagStats(from)
+				} else {
+					after = before
+				}
+				if cut {
+					cutTime = phys.CutTime
+					cutN++
+				}
+			}
+			m := map[string]any{
+				"from":         from,
+				"to":           to,
+				"listen":       listen,
+				"cut":          cut,
+				"stats_before": statsMap(before),
+				"stats_after":  statsMap(after),
+			}
+			if !cutTime.IsZero() {
+				m["cut_time"] = cutTime.UTC().Format(time.RFC3339Nano)
+			}
+			links = append(links, m)
+		}
+	}
+	dir := rt.Isolate.Direction
+	if dir == "" {
+		dir = "both"
+	}
+	unk := make([]map[string]any, 0, len(rt.Unknown))
+	for _, u := range rt.Unknown {
+		unk = append(unk, map[string]any{
+			"to":     u.To,
+			"listen": u.Listen,
+			"remote": u.Remote,
+			"cut":    u.Cut,
+		})
+	}
+	out := map[string]any{
+		"target":         rt.Isolate.Target,
+		"trigger_fired":  rt.Isolate.TriggerFired,
+		"proxy_mode":     "per_node_owned",
+		"direction":      dir,
+		"links_cut":      cutN,
+		"links_total":    total,
+		"links":          links,
+		"unknown_owners": unk,
+	}
+	if !rt.Isolate.CutTime.IsZero() {
+		out["cut_time"] = rt.Isolate.CutTime.UTC().Format(time.RFC3339Nano)
+	}
+	return out
+}
+
+func (rt *topologyRuntime) pauseEvidence() map[string]any {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.Pause == nil {
+		return nil
+	}
+	out := map[string]any{
+		"target":        rt.Pause.Target,
+		"resume":        rt.Pause.Resume,
+		"trigger_fired": rt.Pause.TriggerFired,
+		"paused":        rt.Pause.Paused,
+	}
+	if !rt.Pause.PauseTime.IsZero() {
+		out["pause_time"] = rt.Pause.PauseTime.UTC().Format(time.RFC3339Nano)
+	}
+	return out
+}
+
+func (rt *topologyRuntime) cutObserved() bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for _, l := range rt.Links {
+		if l == nil || l.Link == nil || (!l.cut && len(l.cutFrom) == 0) {
+			continue
+		}
+		st := l.Link.Stats()
+		l.StatsAfter = st
+		if st.ClosedByCut > l.StatsBefore.ClosedByCut || st.RefusedWhileCut > l.StatsBefore.RefusedWhileCut {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	reservedPortMu sync.Mutex
+	reservedPorts  = map[int]struct{}{}
+)
+
+func portRangesOverlap(a, b, n int) bool {
+	if n <= 0 {
+		return false
+	}
+	a2 := a + n - 1
+	b2 := b + n - 1
+	return a <= b2 && b <= a2
+}
+
+// freePort asks the kernel for an ephemeral port and remembers it for this
+// process. Two topologies started together therefore do not receive the same
+// port after the listener is closed.
+func freePort() (int, error) {
+	reservedPortMu.Lock()
+	defer reservedPortMu.Unlock()
+	var last error
+	for try := 0; try < 64; try++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		p := ln.Addr().(*net.TCPAddr).Port
+		ln.Close()
+		if _, ok := reservedPorts[p]; ok {
+			last = fmt.Errorf("port %d already reserved", p)
+			continue
+		}
+		reservedPorts[p] = struct{}{}
+		return p, nil
+	}
+	if last == nil {
+		last = fmt.Errorf("no free port")
+	}
+	return 0, last
+}
+
+func validPortName(name string) bool {
+	if name == "" || name == "port" {
+		return false
+	}
+	for i, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z':
+		case i > 0 && (r == '_' || (r >= '0' && r <= '9')):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func (y *YAMLAdapter) allocateNodePorts(n int) ([]int, map[string][]int, error) {
+	seen := map[string]bool{}
+	for _, name := range y.cfg.Topology.Ports.Names {
+		if !validPortName(name) {
+			return nil, nil, fmt.Errorf("topology.ports.names: invalid name %q", name)
+		}
+		if seen[name] {
+			return nil, nil, fmt.Errorf("topology.ports.names: duplicate %q", name)
+		}
+		seen[name] = true
+	}
+	legacy := make([]int, n)
+	named := map[string][]int{}
+	for _, name := range y.cfg.Topology.Ports.Names {
+		named[name] = make([]int, n)
+	}
+	for i := 0; i < n; i++ {
+		p, err := y.onePort(n, i, 0)
+		if err != nil {
+			return nil, nil, err
+		}
+		legacy[i] = p
+		for slot, name := range y.cfg.Topology.Ports.Names {
+			p, err := y.onePort(n, i, slot+1)
+			if err != nil {
+				return nil, nil, err
+			}
+			named[name][i] = p
+		}
+	}
+	return legacy, named, nil
+}
+
+func (y *YAMLAdapter) onePort(n, i, slot int) (int, error) {
+	base := y.cfg.Topology.Ports.Base
+	if base == 0 {
+		p, err := freePort()
+		if err != nil {
+			return 0, fmt.Errorf("topology: free port: %w", err)
+		}
+		return p, nil
+	}
+	return base + n*slot + i, nil
+}
+
+func setNodePortVars(vars map[string]string, port int, named map[string][]int, i int) {
+	vars["port"] = strconv.Itoa(port)
+	for name, row := range named {
+		p := strconv.Itoa(row[i])
+		vars["port_"+name] = p
+		vars["addr_"+name] = "127.0.0.1:" + p
+	}
+}
+
+func peerUpstreamPort(portName string, legacy []int, named map[string][]int, j int) int {
+	if row, ok := named[portName]; ok {
+		return row[j]
+	}
+	return legacy[j]
+}
+
+func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (*exec.Cmd, error) {
+	topo := y.cfg.Topology
+	if len(topo.Start) == 0 {
+		return nil, fmt.Errorf("topology.start is required when topology.nodes > 0")
+	}
+	n := topo.Nodes
+	ports, namedPorts, err := y.allocateNodePorts(n)
+	if err != nil {
+		return nil, err
+	}
+
+	rt := &topologyRuntime{Nodes: make([]*topologyNode, n), ProxyMode: topo.ProxyMode, log: log, NamedPorts: namedPorts}
+	peerAddrs := make([][]string, n) // peerAddrs[i][j] = addr node i uses to reach j
+	var nodeProxies []string         // per_node: inbound proxy listen for node k
+	var clientPorts []int
+	var clientProxies []string
+	if topo.Peers.ViaProxy {
+		for i := 0; i < n; i++ {
+			peerAddrs[i] = make([]string, n)
+		}
+		switch topo.ProxyMode {
+		case "per_node", "per_node_owned":
+			nodeProxies = make([]string, n)
+			for j := 0; j < n; j++ {
+				upstream := "127.0.0.1:" + strconv.Itoa(peerUpstreamPort(topo.Peers.PortName, ports, namedPorts, j))
+				link, err := proxy.New("127.0.0.1:0", upstream)
+				if err != nil {
+					y.stopTopology(rt)
+					return nil, fmt.Errorf("topology proxy node %d: %w", j, err)
+				}
+				if err := link.Start(); err != nil {
+					y.stopTopology(rt)
+					return nil, fmt.Errorf("topology proxy node %d start: %w", j, err)
+				}
+				addr := link.Addr().String()
+				// From=-1: shared inbound proxy; every peer dials this listen addr.
+				rt.Links = append(rt.Links, &topologyLink{From: -1, To: j, Link: link, Listen: addr, Upstream: upstream})
+				nodeProxies[j] = addr
+			}
+			for i := 0; i < n; i++ {
+				for j := 0; j < n; j++ {
+					if i == j {
+						continue
+					}
+					peerAddrs[i][j] = nodeProxies[j]
+				}
+			}
+		default: // per_pair
+			for i := 0; i < n; i++ {
+				for j := 0; j < n; j++ {
+					if i == j {
+						continue
+					}
+					upstream := "127.0.0.1:" + strconv.Itoa(peerUpstreamPort(topo.Peers.PortName, ports, namedPorts, j))
+					link, err := proxy.New("127.0.0.1:0", upstream)
+					if err != nil {
+						y.stopTopology(rt)
+						return nil, fmt.Errorf("topology proxy %d->%d: %w", i, j, err)
+					}
+					if err := link.Start(); err != nil {
+						y.stopTopology(rt)
+						return nil, fmt.Errorf("topology proxy %d->%d start: %w", i, j, err)
+					}
+					addr := link.Addr().String()
+					tl := &topologyLink{From: i, To: j, Link: link, Listen: addr, Upstream: upstream}
+					rt.Links = append(rt.Links, tl)
+					peerAddrs[i][j] = addr
+				}
+			}
+		}
+	}
+	if topo.ClientViaProxy {
+		clientPorts = make([]int, n)
+		clientProxies = make([]string, n)
+		for i := 0; i < n; i++ {
+			p := topo.Ports.ClientBase + i
+			if topo.Ports.ClientBase == 0 {
+				fp, err := freePort()
+				if err != nil {
+					y.stopTopology(rt)
+					return nil, fmt.Errorf("topology: free client port: %w", err)
+				}
+				p = fp
+			}
+			clientPorts[i] = p
+			upstream := "127.0.0.1:" + strconv.Itoa(p)
+			link, err := proxy.New("127.0.0.1:0", upstream)
+			if err != nil {
+				y.stopTopology(rt)
+				return nil, fmt.Errorf("topology client proxy %d: %w", i, err)
+			}
+			tl := &topologyLink{From: -1, To: i, Kind: "client", Link: link}
+			rt.ClientLinks = append(rt.ClientLinks, tl)
+			if err := link.Start(); err != nil {
+				y.stopTopology(rt)
+				return nil, fmt.Errorf("topology client proxy %d start: %w", i, err)
+			}
+			tl.Listen = link.Addr().String()
+			clientProxies[i] = tl.Listen
+		}
+		rt.ClientPorts = clientPorts
+		rt.ClientProxies = clientProxies
+	}
+	rt.PeerAddrs = peerAddrs
+	rt.NodeProxies = nodeProxies
+
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			base := y.vars(t, "")
+			base["i"] = strconv.Itoa(i)
+			dataDirTmpl := topo.DataDir
+			if dataDirTmpl == "" {
+				dataDirTmpl = "${dir}/node${i}"
+			}
+			dataDir := expandTemplates(dataDirTmpl, base)
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				errs[i] = err
+				return
+			}
+			vars := y.vars(t, "")
+			vars["i"] = strconv.Itoa(i)
+			vars["data_dir"] = dataDir
+			setNodePortVars(vars, ports[i], namedPorts, i)
+			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
+			y.addClientVars(vars, clientPorts, clientProxies, i)
+			args := y.expandSlice(topo.Start, vars)
+			if len(args) == 0 {
+				errs[i] = fmt.Errorf("topology.start expanded empty for node %d", i)
+				return
+			}
+			cmd := exec.Command(args[0], args[1:]...)
+			cmd.Stdout = log
+			cmd.Stderr = log
+			y.applyEnv(cmd, vars)
+			startTime := time.Now()
+			if err := cmd.Start(); err != nil {
+				errs[i] = fmt.Errorf("topology node %d: %w", i, err)
+				return
+			}
+			trackProc(cmd)
+			done := make(chan struct{})
+			node := &topologyNode{
+				Index:     i,
+				PID:       cmd.Process.Pid,
+				Port:      ports[i],
+				DataDir:   dataDir,
+				StartTime: startTime,
+				cmd:       cmd,
+				waitDone:  done,
+				args:      append([]string(nil), args...),
+				env:       append([]string(nil), cmd.Env...),
+			}
+			go y.watchCmd(rt, node, cmd, done, node.PID)
+			mu.Lock()
+			rt.Nodes[i] = node
+			mu.Unlock()
+		}(i)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			y.stopTopology(rt)
+			return nil, err
+		}
+	}
+	if topo.ProxyMode == "per_node_owned" {
+		for _, l := range rt.Links {
+			if l == nil || l.Link == nil {
+				continue
+			}
+			l.Link.SetTagger(y.ownedTagger(rt, l.To, l.Listen))
+		}
+	}
+
+	readyTo := parseYAMLDuration(topo.Ready.Timeout, 5*time.Second)
+	allReady := true
+	var readyWG sync.WaitGroup
+	for i := 0; i < n; i++ {
+		readyWG.Add(1)
+		go func(i int) {
+			defer readyWG.Done()
+			node := rt.Nodes[i]
+			vars := y.vars(t, "")
+			vars["i"] = strconv.Itoa(i)
+			vars["data_dir"] = node.DataDir
+			setNodePortVars(vars, node.Port, namedPorts, i)
+			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
+			y.addClientVars(vars, clientPorts, clientProxies, i)
+			if err := y.waitTopologyReady(node, vars, readyTo); err != nil {
+				mu.Lock()
+				allReady = false
+				mu.Unlock()
+				return
+			}
+			mu.Lock()
+			node.Ready = true
+			mu.Unlock()
+		}(i)
+	}
+	readyWG.Wait()
+	rt.AllReady = allReady
+	t.Data()["topology"] = rt
+	// Set before the trigger watchers start. They read this map, and a later
+	// write would race with that read.
+	t.Data()["topology_hold"] = true
+
+	if y.cfg.Fault.Isolate.active() {
+		rt.Isolate = &isolateState{
+			Target:    y.cfg.Fault.Isolate.Node,
+			Direction: y.cfg.Fault.Isolate.direction(),
+		}
+		go y.watchIsolate(t, rt)
+	}
+	if y.cfg.Fault.Pause.active() {
+		rt.Pause = &pauseState{
+			Target: y.cfg.Fault.Pause.Node,
+			Resume: y.cfg.Fault.Pause.resume(),
+		}
+		go y.watchPause(t, rt)
+	}
+
+	hold := exec.Command("sleep", "3600")
+	hold.Stdout = log
+	hold.Stderr = log
+	if err := hold.Start(); err != nil {
+		y.stopTopology(rt)
+		return nil, err
+	}
+	// The hold is fuss's sleep, not a target node. Calibration (-kill=false)
+	// stops it after the schedule so the trial can reach its checks.
+	return hold, nil
+}
+
+func (y *YAMLAdapter) addPeerVars(vars map[string]string, peerAddrs [][]string, nodeProxies []string, i int) {
+	if len(peerAddrs) == 0 {
+		return
+	}
+	var peers []string
+	for j, addr := range peerAddrs[i] {
+		key := "peer_addr_" + strconv.Itoa(j)
+		vars[key] = addr
+		if addr != "" {
+			peers = append(peers, addr)
+		}
+	}
+	vars["peers"] = strings.Join(peers, ",")
+	if len(nodeProxies) > 0 {
+		for k, addr := range nodeProxies {
+			vars["node_proxy_addr_"+strconv.Itoa(k)] = addr
+		}
+		vars["peers_via_proxy"] = vars["peers"]
+	}
+}
+
+// addClientVars exposes the real client listen port and the proxy clients dial.
+// client_port is what the node binds. client_proxy and client_addr_j are the
+// proxy addresses when client_via_proxy is set.
+func (y *YAMLAdapter) addClientVars(vars map[string]string, ports []int, proxies []string, i int) {
+	if i < 0 || i >= len(ports) {
+		return
+	}
+	vars["client_port"] = strconv.Itoa(ports[i])
+	addrs := make([]string, len(ports))
+	for j, port := range ports {
+		addr := "127.0.0.1:" + strconv.Itoa(port)
+		if j < len(proxies) && proxies[j] != "" {
+			addr = proxies[j]
+		}
+		vars["client_addr_"+strconv.Itoa(j)] = addr
+		addrs[j] = addr
+	}
+	vars["client_proxy"] = addrs[i]
+	vars["client_addrs"] = strings.Join(addrs, ",")
+}
+func (y *YAMLAdapter) waitTopologyReady(node *topologyNode, vars map[string]string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		select {
+		case <-node.waitDone:
+			return fmt.Errorf("topology node %d exited before ready", node.Index)
+		default:
+		}
+		if y.topologyReadyOnce(vars) {
+			return nil
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return fmt.Errorf("topology node %d not ready in %v", node.Index, timeout)
+}
+
+func (y *YAMLAdapter) topologyReadyOnce(vars map[string]string) bool {
+	r := y.cfg.Topology.Ready
+	if r.File != "" {
+		p := expandTemplates(r.File, vars)
+		b, err := os.ReadFile(p)
+		if err != nil {
+			return false
+		}
+		if r.Contains == "" || strings.Contains(string(b), expandTemplates(r.Contains, vars)) {
+			return true
+		}
+		return false
+	}
+	if len(r.Command) > 0 {
+		args := y.expandSlice(r.Command, vars)
+		cmd := exec.Command(args[0], args[1:]...)
+		y.applyEnv(cmd, vars)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			return false
+		}
+		if r.Contains == "" {
+			return len(out) > 0
+		}
+		return strings.Contains(string(out), expandTemplates(r.Contains, vars))
+	}
+	// No ready check configured: treat as ready once started.
+	return true
+}
+
+// topologyStop is a node's process as published before teardown. Later
+// restarts see Stopped and do not replace these fields.
+type topologyStop struct {
+	n        *topologyNode
+	cmd      *exec.Cmd
+	waitDone chan struct{}
+	skipTerm bool
+}
+
+func (y *YAMLAdapter) stopTopology(rt *topologyRuntime) {
+	if rt == nil {
+		return
+	}
+	rt.mu.Lock()
+	if rt.Stopped {
+		rt.mu.Unlock()
+		return
+	}
+	rt.Stopped = true
+	for _, timer := range rt.restarts {
+		if timer != nil {
+			timer.Stop()
+		}
+	}
+	rt.restarts = nil
+	nodes := append([]*topologyNode(nil), rt.Nodes...)
+	links := append([]*topologyLink(nil), rt.Links...)
+	links = append(links, rt.ClientLinks...)
+	var cont []*exec.Cmd
+	for _, n := range nodes {
+		if n != nil && n.paused && n.cmd != nil && n.cmd.Process != nil {
+			cont = append(cont, n.cmd)
+			n.paused = false
+			n.pauseGen++
+		}
+	}
+	pausedIdx := -1
+	resume := "end"
+	paused := false
+	if rt.Pause != nil && rt.Pause.Paused {
+		paused = true
+		resume = rt.Pause.Resume
+		if idx, err := parseIsolateNode(rt.Pause.Target); err == nil {
+			pausedIdx = idx
+		}
+	}
+	snaps := make([]topologyStop, len(nodes))
+	for i, n := range nodes {
+		if n == nil {
+			continue
+		}
+		snaps[i] = topologyStop{n: n, cmd: n.cmd, waitDone: n.waitDone}
+		if paused && resume == "never" && i == pausedIdx {
+			snaps[i].skipTerm = true
+		}
+	}
+	var endCont *exec.Cmd
+	if paused && resume == "end" && pausedIdx >= 0 && pausedIdx < len(snaps) {
+		endCont = snaps[pausedIdx].cmd
+	}
+	rt.mu.Unlock()
+
+	for _, l := range links {
+		if l != nil && l.Link != nil {
+			_ = l.Link.Close()
+		}
+	}
+
+	for _, cmd := range cont {
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGCONT)
+		}
+	}
+	// A SIGSTOP'd process ignores SIGTERM until continued. resume:end sends
+	// SIGCONT first; resume:never leaves it stopped and relies on SIGKILL.
+	if endCont != nil && endCont.Process != nil {
+		_ = endCont.Process.Signal(syscall.SIGCONT)
+	}
+
+	grace := parseYAMLDuration(y.cfg.Topology.StopGrace, 2*time.Second)
+	for _, snap := range snaps {
+		if snap.skipTerm || snap.cmd == nil || snap.cmd.Process == nil {
+			continue
+		}
+		_ = snap.cmd.Process.Signal(syscall.SIGTERM)
+	}
+	deadline := time.Now().Add(grace)
+	for _, snap := range snaps {
+		if snap.n == nil || snap.waitDone == nil {
+			continue
+		}
+		remaining := time.Until(deadline)
+		if remaining < 0 {
+			remaining = 0
+		}
+		select {
+		case <-snap.waitDone:
+			rt.mu.Lock()
+			if snap.n.StopHow == "" {
+				snap.n.StopHow = "SIGTERM"
+			}
+			rt.mu.Unlock()
+		case <-time.After(remaining):
+		}
+	}
+	for _, snap := range snaps {
+		if snap.cmd == nil || snap.cmd.Process == nil {
+			continue
+		}
+		if snap.waitDone != nil {
+			select {
+			case <-snap.waitDone:
+				continue
+			default:
+			}
+		}
+		_ = snap.cmd.Process.Kill()
+		if snap.waitDone != nil {
+			<-snap.waitDone
+		}
+		if snap.n != nil {
+			rt.mu.Lock()
+			snap.n.StopHow = "SIGKILL"
+			rt.mu.Unlock()
+		}
+	}
+}
+func (y *YAMLAdapter) watchCmd(rt *topologyRuntime, n *topologyNode, cmd *exec.Cmd, done chan struct{}, pid int) {
+	_ = cmd.Wait()
+	noteProcWaited(pid)
+	code := -1
+	if cmd.ProcessState != nil {
+		code = cmd.ProcessState.ExitCode()
+	}
+	rt.mu.Lock()
+	if n != nil && n.cmd == cmd {
+		n.ExitStatus = &code
+		n.dead = true
+	}
+	rt.mu.Unlock()
+	close(done)
+}
+func (y *YAMLAdapter) nodeNeedsRestart(rt *topologyRuntime, i int) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if i < 0 || i >= len(rt.Nodes) || rt.Nodes[i] == nil {
+		return false
+	}
+	n := rt.Nodes[i]
+	if n.restarting {
+		return false
+	}
+	if n.paused && pidLive(n.PID) {
+		return false
+	}
+	return n.dead || n.ExitStatus != nil || !pidLive(n.PID)
+}
+
+func pidLive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	return syscall.Kill(pid, 0) == nil
+}
+func (y *YAMLAdapter) killNode(rt *topologyRuntime, idx int) (int, error) {
+	rt.mu.Lock()
+	if rt.Stopped {
+		rt.mu.Unlock()
+		return 0, fmt.Errorf("topology stopped")
+	}
+	if idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
+		rt.mu.Unlock()
+		return 0, fmt.Errorf("no node %d", idx)
+	}
+	n := rt.Nodes[idx]
+	n.gen++
+	gen := n.gen
+	n.dead = true
+	n.paused = false
+	n.pauseGen++
+	n.StopHow = "SIGKILL"
+	cmd := n.cmd
+	done := n.waitDone
+	rt.mu.Unlock()
+	if cmd == nil || cmd.Process == nil {
+		return gen, fmt.Errorf("node %d has no process", idx)
+	}
+	_ = cmd.Process.Signal(syscall.SIGKILL)
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			return gen, fmt.Errorf("node %d did not exit after SIGKILL", idx)
+		}
+	}
+	return gen, nil
+}
+
+func (y *YAMLAdapter) restartNode(rt *topologyRuntime, idx, expectGen int, force bool) error {
+	rt.mu.Lock()
+	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
+		rt.mu.Unlock()
+		return nil
+	}
+	n := rt.Nodes[idx]
+	if n.restarting {
+		rt.mu.Unlock()
+		return nil
+	}
+	if !force && n.gen != expectGen {
+		rt.mu.Unlock()
+		return nil
+	}
+	alive := n.PID > 0 && !n.dead && n.ExitStatus == nil && pidLive(n.PID)
+	if alive {
+		rt.mu.Unlock()
+		return nil
+	}
+	n.restarting = true
+	n.gen++
+	args := append([]string(nil), n.args...)
+	env := append([]string(nil), n.env...)
+	dataDir := n.DataDir
+	port := n.Port
+	rt.mu.Unlock()
+	return y.spawnClaimed(rt, idx, args, env, dataDir, port)
+}
+
+func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []string, dataDir string, port int) error {
+	clearRestarting := func() {
+		rt.mu.Lock()
+		if idx >= 0 && idx < len(rt.Nodes) && rt.Nodes[idx] != nil {
+			rt.Nodes[idx].restarting = false
+		}
+		rt.mu.Unlock()
+	}
+	if len(args) == 0 {
+		clearRestarting()
+		return fmt.Errorf("node %d: no start args", idx)
+	}
+	cmd := exec.Command(args[0], args[1:]...)
+	if len(env) > 0 {
+		cmd.Env = append([]string(nil), env...)
+	}
+	if rt.log != nil {
+		cmd.Stdout = rt.log
+		cmd.Stderr = rt.log
+	}
+	if err := cmd.Start(); err != nil {
+		rt.mu.Lock()
+		if idx >= 0 && idx < len(rt.Nodes) && rt.Nodes[idx] != nil {
+			rt.Nodes[idx].dead = true
+			rt.Nodes[idx].restarting = false
+		}
+		rt.mu.Unlock()
+		return err
+	}
+	pid := cmd.Process.Pid
+	done := make(chan struct{})
+	rt.mu.Lock()
+	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
+		rt.mu.Unlock()
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		noteProcWaited(pid)
+		clearRestarting()
+		return nil
+	}
+	n := rt.Nodes[idx]
+	n.cmd = cmd
+	n.PID = pid
+	n.Port = port
+	n.DataDir = dataDir
+	n.StartTime = time.Now()
+	n.ExitStatus = nil
+	n.dead = false
+	n.paused = false
+	n.Ready = false
+	n.StopHow = ""
+	n.waitDone = done
+	n.args = args
+	n.env = env
+	n.restarting = false
+	// Start the waiter before releasing mu so stopTopology cannot wait on
+	// done before watchCmd exists.
+	noteRestartedProc(cmd)
+	go y.watchCmd(rt, n, cmd, done, pid)
+	rt.mu.Unlock()
+	return nil
+}
+func (y *YAMLAdapter) contNode(rt *topologyRuntime, idx, gen int) {
+	rt.mu.Lock()
+	if idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
+		rt.mu.Unlock()
+		return
+	}
+	n := rt.Nodes[idx]
+	if n.pauseGen != gen || !n.paused {
+		rt.mu.Unlock()
+		return
+	}
+	cmd := n.cmd
+	n.paused = false
+	rt.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Signal(syscall.SIGCONT)
+	}
+}
+func (y *YAMLAdapter) waitNodeReadyAlive(t *BaseTrial, rt *topologyRuntime, i int, deadline time.Time) bool {
+	for {
+		rt.mu.Lock()
+		var n *topologyNode
+		if i >= 0 && i < len(rt.Nodes) {
+			n = rt.Nodes[i]
+		}
+		var pid int
+		var dataDir string
+		var port int
+		paused := false
+		if n != nil {
+			pid = n.PID
+			dataDir = n.DataDir
+			port = n.Port
+			paused = n.paused
+		}
+		rt.mu.Unlock()
+		alive, zombie := inspectProc(pid)
+		if n != nil && alive && !zombie && !paused {
+			rt.mu.Lock()
+			clientPorts := append([]int(nil), rt.ClientPorts...)
+			clientProxies := append([]string(nil), rt.ClientProxies...)
+			peerAddrs := rt.PeerAddrs
+			nodeProxies := rt.NodeProxies
+			named := rt.NamedPorts
+			rt.mu.Unlock()
+			vars := y.vars(t, "")
+			vars["i"] = strconv.Itoa(i)
+			vars["data_dir"] = dataDir
+			vars["port"] = strconv.Itoa(port)
+			setNodePortVars(vars, port, named, i)
+			y.addClientVars(vars, clientPorts, clientProxies, i)
+			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
+			if y.topologyReadyOnce(vars) {
+				rt.mu.Lock()
+				same := i < len(rt.Nodes) && rt.Nodes[i] == n && n.PID == pid && !n.dead && !n.paused
+				if same {
+					n.Ready = true
+				}
+				rt.mu.Unlock()
+				if same {
+					return true
+				}
+			}
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}

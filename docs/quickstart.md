@@ -8,6 +8,8 @@ Point fuss at your binary, a 3-node YAML file, and a seed. The same seed replays
 go install github.com/kriyanshii/fuss@v0.3.0
 ```
 
+Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
+
 From a checkout of this repo: `go build -o fuss .`
 
 ## One prerequisite

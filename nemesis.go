@@ -246,6 +246,10 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 		targets, details := y.partitionHalves(rt, action, rng)
 		ev.Targets = targets
 		ev.Details = actionDetails(action, details)
+	case "cut_link":
+		targets, details := y.cutLink(t, rt, action, rng)
+		ev.Targets = targets
+		ev.Details = actionDetails(action, details)
 	case "kill_node":
 		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
 		if err != nil {
@@ -471,6 +475,181 @@ func (y *YAMLAdapter) partitionHalves(rt *topologyRuntime, action yamlNemesisAct
 		names = append(names, nodeName(i))
 	}
 	return names, detail
+}
+
+// cutLink faults only the peer proxy path between from and to.
+// direction both cuts from->to and to->from. outbound cuts from->to.
+// inbound cuts to->from. Every other peer link and every client link stays up,
+// so with three nodes the third node is still a bridge.
+// Fewer than two nodes records "skipped single node". No selectable peer
+// proxy records "no peer links". Both are non-firing for nemesisActionFired.
+func (y *YAMLAdapter) cutLink(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand) ([]string, string) {
+	n := len(rt.Nodes)
+	if n < 2 {
+		return nil, "skipped single node"
+	}
+	from, to, err := y.cutEndpoints(t, action, n, rng)
+	if err != nil {
+		return nil, "error=" + err.Error()
+	}
+	targets := []string{nodeName(from), nodeName(to)}
+	pair := nodeName(from) + "->" + nodeName(to)
+	links := rt.peerLinkSnap()
+	if len(links) == 0 {
+		return targets, pair + " no peer links"
+	}
+	dir := action.Direction
+	if dir == "" {
+		dir = "both"
+	}
+	var want [][2]int
+	switch dir {
+	case "outbound":
+		want = [][2]int{{from, to}}
+	case "inbound":
+		want = [][2]int{{to, from}}
+	default:
+		want = [][2]int{{from, to}, {to, from}}
+	}
+	profile := faultProfile(action)
+	var notes []string
+	applied := 0
+	for _, w := range want {
+		if y.applyCutPair(rt, links, w[0], w[1], action, profile, rng, &notes) {
+			applied++
+		}
+	}
+	if applied == 0 && len(notes) == 0 {
+		notes = append(notes, "no peer links")
+	}
+	if len(notes) == 0 {
+		return targets, pair
+	}
+	return targets, pair + " " + strings.Join(notes, " ")
+}
+
+// cutEndpoints resolves from, then to, and keeps them different.
+// A random endpoint draws on rng and skips the other end once that end is known.
+func (y *YAMLAdapter) cutEndpoints(t *BaseTrial, action yamlNemesisAction, n int, rng *rand.Rand) (from, to int, err error) {
+	fromSpec := strings.TrimSpace(action.From)
+	toSpec := strings.TrimSpace(action.To)
+	if fromSpec == "" {
+		fromSpec = "random"
+	}
+	if toSpec == "" {
+		toSpec = "random"
+	}
+	toRandom := toSpec == "random"
+	if !toRandom {
+		to, err = y.resolveCutSpec(t, action, toSpec, n)
+		if err != nil {
+			return -1, -1, err
+		}
+	}
+	if fromSpec == "random" {
+		avoid := -1
+		if !toRandom {
+			avoid = to
+		}
+		from = pickOtherNode(rng, n, avoid)
+	} else {
+		from, err = y.resolveCutSpec(t, action, fromSpec, n)
+		if err != nil {
+			return -1, -1, err
+		}
+	}
+	if toRandom {
+		to = pickOtherNode(rng, n, from)
+	}
+	if from == to {
+		return from, to, fmt.Errorf("from equals to")
+	}
+	return from, to, nil
+}
+
+func (y *YAMLAdapter) resolveCutSpec(t *BaseTrial, action yamlNemesisAction, spec string, n int) (int, error) {
+	if spec == "leader" {
+		file := action.NodeFile
+		if strings.TrimSpace(file) == "" {
+			file = y.cfg.Nemesis.NodeFile
+		}
+		idx, err := readNodeFile(expandTemplates(file, y.vars(t, "")))
+		if err != nil {
+			return -1, err
+		}
+		if idx < 0 || idx >= n {
+			return -1, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+		}
+		return idx, nil
+	}
+	idx, err := parseNodeRef(spec)
+	if err != nil {
+		return -1, err
+	}
+	if idx < 0 || idx >= n {
+		return -1, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+	}
+	return idx, nil
+}
+
+// pickOtherNode draws an index in [0, n). avoid < 0 draws any index.
+// Otherwise the draw is uniform over the other n-1 indexes.
+func pickOtherNode(rng *rand.Rand, n, avoid int) int {
+	if n <= 1 || rng == nil {
+		if avoid == 0 && n > 1 {
+			return 1
+		}
+		return 0
+	}
+	if avoid < 0 || avoid >= n {
+		return rng.Intn(n)
+	}
+	idx := rng.Intn(n - 1)
+	if idx >= avoid {
+		idx++
+	}
+	return idx
+}
+
+// applyCutPair faults the directed peer path src->dst.
+// per_pair has its own proxy.Link. per_node_owned tags sockets on the shared
+// inbound proxy and faults only src. A shared proxy without tags cannot name
+// one pair, so it is left untouched.
+func (y *YAMLAdapter) applyCutPair(rt *topologyRuntime, links []*topologyLink, src, dst int, action yamlNemesisAction, profile proxy.FaultProfile, rng *rand.Rand, notes *[]string) bool {
+	for _, l := range links {
+		if l.From == src && l.To == dst {
+			if err := applyLink(l.Link, profile, rng); err != nil {
+				*notes = append(*notes, "error="+err.Error())
+				return false
+			}
+			return true
+		}
+	}
+	if rt.ProxyMode != "per_node_owned" {
+		return false
+	}
+	for _, l := range links {
+		if l.From >= 0 || l.To != dst {
+			continue
+		}
+		l.Link.SetRand(deriveRand(rng))
+		match := func(tag int, known bool) bool { return known && tag == src }
+		// ModeReset on the shared proxy has to refuse one source. ApplyWhere
+		// only overlays a profile and does not refuse new dials, so reset uses
+		// CutWhere. blackhole and degraded stay on the overlay so other sources
+		// keep the healthy link profile. Heal (Apply healthy, both directions)
+		// clears the refuse set, the overlay, and dirty blackhole sockets.
+		if action.Mode == "reset" {
+			l.Link.CutWhere(match)
+			return true
+		}
+		if err := l.Link.ApplyWhere(match, profile); err != nil {
+			*notes = append(*notes, "error="+err.Error())
+			return false
+		}
+		return true
+	}
+	return false
 }
 
 func partitionLink(l *topologyLink, minority map[int]struct{}, direction string) bool {

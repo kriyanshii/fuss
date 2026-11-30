@@ -185,9 +185,12 @@ type yamlNemesis struct {
 func (n yamlNemesis) active() bool { return len(n.Actions) > 0 }
 
 // yamlNemesisAction is one weighted step. target is leader, random, or a node index.
+// cut_link uses from and to (each leader, random, or a node index) instead of target.
 type yamlNemesisAction struct {
 	Type          string  `yaml:"type"`
 	Target        string  `yaml:"target"`
+	From          string  `yaml:"from"`
+	To            string  `yaml:"to"`
 	NodeFile      string  `yaml:"node_file"`
 	Mode          string  `yaml:"mode"`
 	Direction     string  `yaml:"direction"`
@@ -681,7 +684,7 @@ func validateProperties(path string, cfg *yamlTarget) error {
 
 func knownNemesisAction(action string) bool {
 	switch action {
-	case "isolate_node", "isolate_client", "partition_halves", "kill_node", "pause_node", "heal_all":
+	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "pause_node", "heal_all":
 		return true
 	default:
 		return false
@@ -779,7 +782,7 @@ func parseNemesisDuration(path, field, raw string, allowEmpty bool) (time.Durati
 
 func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) error {
 	switch a.Type {
-	case "isolate_node", "isolate_client", "partition_halves", "kill_node", "pause_node", "heal_all":
+	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "pause_node", "heal_all":
 	default:
 		return fmt.Errorf("target-config %s: nemesis action type %q is not supported", path, a.Type)
 	}
@@ -789,7 +792,7 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.Type == "isolate_client" && !cfg.Topology.ClientViaProxy {
 		return fmt.Errorf("target-config %s: isolate_client requires topology.client_via_proxy", path)
 	}
-	needsMode := a.Type == "isolate_node" || a.Type == "isolate_client" || a.Type == "partition_halves"
+	needsMode := a.Type == "isolate_node" || a.Type == "isolate_client" || a.Type == "partition_halves" || a.Type == "cut_link"
 	if needsMode {
 		switch a.Mode {
 		case "reset", "blackhole", "degraded":
@@ -798,7 +801,7 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 		}
 	}
 	if a.Direction == "" {
-		if a.Type == "isolate_node" || a.Type == "partition_halves" {
+		if a.Type == "isolate_node" || a.Type == "partition_halves" || a.Type == "cut_link" {
 			a.Direction = "both"
 		}
 	} else {
@@ -853,8 +856,56 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 		if err := validateNemesisTarget(path, cfg, a); err != nil {
 			return err
 		}
+	case "cut_link":
+		if err := validateCutLink(path, cfg, a); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+// validateCutLink checks from, to, and that two explicit endpoints differ.
+// Empty from and to mean random. leader needs node_file on the action or the nemesis.
+func validateCutLink(path string, cfg *yamlTarget, a *yamlNemesisAction) error {
+	if strings.TrimSpace(a.From) == "" {
+		a.From = "random"
+	}
+	if strings.TrimSpace(a.To) == "" {
+		a.To = "random"
+	}
+	fromIdx, fromFixed, err := validateCutEndpoint(path, cfg, a, "from", a.From)
+	if err != nil {
+		return err
+	}
+	toIdx, toFixed, err := validateCutEndpoint(path, cfg, a, "to", a.To)
+	if err != nil {
+		return err
+	}
+	if fromFixed && toFixed && fromIdx == toIdx {
+		return fmt.Errorf("target-config %s: nemesis cut_link from and to are the same node", path)
+	}
+	return nil
+}
+
+func validateCutEndpoint(path string, cfg *yamlTarget, a *yamlNemesisAction, field, spec string) (idx int, fixed bool, err error) {
+	switch strings.TrimSpace(spec) {
+	case "random":
+		return -1, false, nil
+	case "leader":
+		if strings.TrimSpace(a.NodeFile) == "" && strings.TrimSpace(cfg.Nemesis.NodeFile) == "" {
+			return -1, false, fmt.Errorf("target-config %s: nemesis cut_link %s leader requires node_file", path, field)
+		}
+		return -1, false, nil
+	default:
+		idx, err = parseNodeRef(spec)
+		if err != nil {
+			return -1, false, fmt.Errorf("target-config %s: nemesis cut_link %s %q: %w", path, field, spec, err)
+		}
+		if idx < 0 || idx >= cfg.Topology.Nodes {
+			return -1, false, fmt.Errorf("target-config %s: nemesis cut_link %s %q is outside topology.nodes", path, field, spec)
+		}
+		return idx, true, nil
+	}
 }
 
 func optionalNemesisDuration(path, field, raw string) (time.Duration, error) {

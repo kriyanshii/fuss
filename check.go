@@ -315,7 +315,7 @@ func faultDuringInflight(ops []history.OpRecord, events []NemesisEvent) bool {
 
 func isFaultAction(action string) bool {
 	switch action {
-	case "isolate_node", "isolate_client", "partition_halves", "kill_node", "pause_node":
+	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "pause_node":
 		return true
 	default:
 		return false

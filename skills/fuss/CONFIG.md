@@ -455,6 +455,37 @@ file, `trigger_fired` false, or `links_cut` of 0 as `UNKNOWN`. The read is
 not a verdict until that evidence is there.
 Example: `after: { file: { glob: "${dir}/cut_now", contains: NOW, poll: 10ms, timeout: 5s } }`
 
+## `nemesis`
+
+Seeded schedule of weighted actions while the topology stays up. `duration` and
+`interval` are required. Draws use the trial `*rand.Rand` (`-seed`). After the
+window, Fuss runs `heal_all`, restarts dead nodes, waits `quiet_period`, and
+re-checks ready. `heal_all` restores every peer and client proxy link to
+healthy, including sockets that discarded bytes under `blackhole`.
+
+Actions: `isolate_node`, `isolate_client`, `partition_halves`, `cut_link`,
+`kill_node`, `pause_node`, `heal_all`. `weight` defaults to 1.
+
+**`cut_link`** faults one peer pair and leaves every other peer link and every
+client link up. With three nodes, `direction: both` is a bridge: `from` and
+`to` cannot reach each other, and both can still reach the third node.
+
+- `from` / `to`: `random` (default), `leader` (needs `node_file` on the action
+  or on `nemesis`), or a node index (`0`, `node_0`). The draw keeps `to != from`.
+  Two explicit endpoints that name the same node are rejected at load.
+- `mode`: `reset`, `blackhole`, or `degraded`. `degraded` takes optional
+  `latency`, `jitter`, and `drop_rate`.
+- `direction`: `both` (default, `from <-> to`), `outbound` (`from -> to` only),
+  or `inbound` (`to -> from` only).
+- `flow`: `both` (default), `a_to_b`, or `b_to_a`. Byte direction inside each cut link.
+
+A cluster of one node records `skipped single node`. With peer proxies off
+(`via_proxy` unset), or with a shared `per_node` proxy that has no source tag,
+the event records `no peer links`. `fault_action_fired` ignores both.
+`per_node_owned` faults only the tagged source on the destination's inbound proxy.
+
+Example: `{ type: cut_link, from: "0", to: "1", mode: reset, direction: both }`
+
 ## `check`
 
 Two modes. If `rules` is non-empty, or `file_count.glob` is non-empty, or

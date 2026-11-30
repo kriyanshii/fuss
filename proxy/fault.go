@@ -107,6 +107,16 @@ func (l *Link) Apply(p FaultProfile, rng *rand.Rand) error {
 	return nil
 }
 
+// SetRand installs the generator degraded jitter and drop use. Nil is ignored.
+func (l *Link) SetRand(rng *rand.Rand) {
+	if rng == nil {
+		return
+	}
+	l.mu.Lock()
+	l.rng = rng
+	l.mu.Unlock()
+}
+
 // ApplyWhere faults only connections whose tag matches. Other sources on the
 // same shared inbound proxy keep the link profile. A later Apply of healthy
 // on both directions clears it. The match runs under the link lock.

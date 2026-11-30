@@ -2,12 +2,15 @@ package main
 
 import (
 	"encoding/json"
+	"io"
 	"math/rand"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -146,6 +149,102 @@ nemesis:
   interval: 1s
   actions:
     - { type: kill_node, target: leader, restart_delay: 1s }
+`,
+		},
+		{
+			name: "cut-same",
+			want: "same node",
+			body: `
+name: cut-same
+binary: { default: hold }
+topology:
+  nodes: 3
+  start: ["hold", "${data_dir}"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+    - { type: cut_link, from: node_0, to: "0", mode: reset }
+`,
+		},
+		{
+			name: "cut-mode",
+			want: "not supported",
+			body: `
+name: cut-mode
+binary: { default: hold }
+topology:
+  nodes: 3
+  start: ["hold", "${data_dir}"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+    - { type: cut_link, from: "0", to: "1", mode: pause }
+`,
+		},
+		{
+			name: "cut-direction",
+			want: "direction",
+			body: `
+name: cut-direction
+binary: { default: hold }
+topology:
+  nodes: 3
+  start: ["hold", "${data_dir}"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+    - { type: cut_link, from: "0", to: "1", mode: reset, direction: sideways }
+`,
+		},
+		{
+			name: "cut-flow",
+			want: "flow",
+			body: `
+name: cut-flow
+binary: { default: hold }
+topology:
+  nodes: 3
+  start: ["hold", "${data_dir}"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+    - { type: cut_link, from: "0", to: "1", mode: reset, flow: left }
+`,
+		},
+		{
+			name: "cut-leader",
+			want: "node_file",
+			body: `
+name: cut-leader
+binary: { default: hold }
+topology:
+  nodes: 3
+  start: ["hold", "${data_dir}"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+    - { type: cut_link, from: leader, to: random, mode: blackhole }
+`,
+		},
+		{
+			name: "cut-range",
+			want: "outside",
+			body: `
+name: cut-range
+binary: { default: hold }
+topology:
+  nodes: 3
+  start: ["hold", "${data_dir}"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+    - { type: cut_link, from: "0", to: "9", mode: degraded }
 `,
 		},
 	}
@@ -317,6 +416,305 @@ func TestNemesisDirectionAndClientFlow(t *testing.T) {
 	}
 }
 
+func TestCutLinkConfig(t *testing.T) {
+	path := writeYAML(t, `
+name: cut-defaults
+binary: { default: hold }
+topology:
+  nodes: 3
+  start: ["hold", "${data_dir}"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  node_file: "${dir}/leader"
+  actions:
+    - { type: cut_link, mode: reset }
+    - { type: cut_link, from: leader, to: "1", mode: blackhole, direction: outbound, flow: a_to_b, latency: 5ms, weight: 2 }
+properties:
+  sometimes:
+    - fault_action_fired:
+        action: cut_link
+`)
+	a, err := LoadYAMLTarget(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	def := a.cfg.Nemesis.Actions[0]
+	if def.From != "random" || def.To != "random" || def.Direction != "both" || def.Flow != "both" || def.Weight != 1 || def.Mode != "reset" {
+		t.Fatalf("defaults %+v", def)
+	}
+	led := a.cfg.Nemesis.Actions[1]
+	if led.From != "leader" || led.To != "1" || led.Direction != "outbound" || led.Flow != "a_to_b" || led.Weight != 2 || led.latency != 5*time.Millisecond {
+		t.Fatalf("leader action %+v latency %s", led, led.latency)
+	}
+	prop := a.cfg.Properties.Sometimes[0]
+	if prop.Name != "fault_action_fired_cut_link" || prop.FaultActionFired == nil || prop.FaultActionFired.Action != "cut_link" {
+		t.Fatalf("sometimes %+v", prop)
+	}
+}
+
+func TestCutLinkBridgeAsymmetricAndHeal(t *testing.T) {
+	buildTopologyHold(t)
+	a, trial, rt, _ := startNemesisYAML(t, 3, cutLinkProxyYAML)
+	bt := trial.(*BaseTrial)
+	rng := rand.New(rand.NewSource(3))
+	origin := time.Now()
+
+	a.fireNemesis(bt, rt, yamlNemesisAction{
+		Type: "cut_link", From: "0", To: "1", Mode: "reset", Direction: "both", Flow: "both",
+	}, rng, origin)
+	assertLinkMode(t, rt, 0, 1, proxy.ModeReset, proxy.ModeReset)
+	assertLinkMode(t, rt, 1, 0, proxy.ModeReset, proxy.ModeReset)
+	for _, pair := range [][2]int{{0, 2}, {2, 0}, {1, 2}, {2, 1}} {
+		assertLinkMode(t, rt, pair[0], pair[1], proxy.ModeHealthy, proxy.ModeHealthy)
+	}
+	for _, l := range rt.ClientLinks {
+		ab, ba := l.Link.Profiles()
+		if ab.Mode != proxy.ModeHealthy || ba.Mode != proxy.ModeHealthy {
+			t.Fatalf("client link %d profiles %s %s", l.To, ab.Mode, ba.Mode)
+		}
+	}
+	events, _ := rt.nemesisEvents()
+	ev := events[len(events)-1]
+	if ev.Action != "cut_link" || strings.Join(ev.Targets, ",") != "node_0,node_1" || ev.Mode != "reset" || ev.Direction != "both" || ev.Flow != "both" || !strings.Contains(ev.Details, "node_0->node_1") {
+		t.Fatalf("event %+v", ev)
+	}
+	if !nemesisActionFired(ev) || !faultActionFired(events, "cut_link") {
+		t.Fatal("bridge cut did not count as fired")
+	}
+	if !pingProxy(t, linkBetween(t, rt, 0, 2)) || !pingProxy(t, linkBetween(t, rt, 1, 2)) {
+		t.Fatal("bridge cut took down a link to node_2")
+	}
+	if pingProxy(t, linkBetween(t, rt, 0, 1)) || pingProxy(t, linkBetween(t, rt, 1, 0)) {
+		t.Fatal("bridge cut left node_0 and node_1 connected")
+	}
+
+	a.fireNemesis(bt, rt, yamlNemesisAction{Type: "heal_all"}, rng, origin)
+	assertAllPeerHealthy(t, rt)
+	if !pingProxy(t, linkBetween(t, rt, 0, 1)) || !pingProxy(t, linkBetween(t, rt, 1, 0)) {
+		t.Fatal("heal_all left the pair down")
+	}
+
+	a.fireNemesis(bt, rt, yamlNemesisAction{
+		Type: "cut_link", From: "0", To: "1", Mode: "reset", Direction: "outbound", Flow: "both",
+	}, rng, origin)
+	assertLinkMode(t, rt, 0, 1, proxy.ModeReset, proxy.ModeReset)
+	assertLinkMode(t, rt, 1, 0, proxy.ModeHealthy, proxy.ModeHealthy)
+	assertLinkMode(t, rt, 0, 2, proxy.ModeHealthy, proxy.ModeHealthy)
+	assertLinkMode(t, rt, 2, 1, proxy.ModeHealthy, proxy.ModeHealthy)
+	if pingProxy(t, linkBetween(t, rt, 0, 1)) {
+		t.Fatal("outbound cut still delivered node_0 -> node_1")
+	}
+	if !pingProxy(t, linkBetween(t, rt, 1, 0)) {
+		t.Fatal("outbound cut closed node_1 -> node_0")
+	}
+	outEv, _ := rt.nemesisEvents()
+	if outEv[len(outEv)-1].Direction != "outbound" || !strings.Contains(outEv[len(outEv)-1].Details, "node_0->node_1") {
+		t.Fatalf("outbound event %+v", outEv[len(outEv)-1])
+	}
+
+	a.fireNemesis(bt, rt, yamlNemesisAction{Type: "heal_all"}, rng, origin)
+	a.fireNemesis(bt, rt, yamlNemesisAction{
+		Type: "cut_link", From: "0", To: "1", Mode: "blackhole", Direction: "both", Flow: "a_to_b",
+	}, rng, origin)
+	assertLinkMode(t, rt, 0, 1, proxy.ModeBlackhole, proxy.ModeHealthy)
+	assertLinkMode(t, rt, 1, 0, proxy.ModeBlackhole, proxy.ModeHealthy)
+	assertLinkMode(t, rt, 2, 0, proxy.ModeHealthy, proxy.ModeHealthy)
+
+	a.fireNemesis(bt, rt, yamlNemesisAction{Type: "heal_all"}, rng, origin)
+	assertAllPeerHealthy(t, rt)
+
+	link := linkBetween(t, rt, 0, 1)
+	a.fireNemesis(bt, rt, yamlNemesisAction{
+		Type: "cut_link", From: "0", To: "1", Mode: "blackhole", Direction: "both", Flow: "both",
+	}, rng, origin)
+	before := link.Link.Stats().Open
+	dirty := dialProxy(t, link)
+	defer dirty.Close()
+	deadline := time.Now().Add(time.Second)
+	for link.Link.Stats().Open <= before && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if link.Link.Stats().Open <= before {
+		t.Fatal("blackhole dial was not accepted")
+	}
+	if _, err := dirty.Write([]byte("PING\n")); err != nil {
+		t.Fatalf("write during blackhole: %v", err)
+	}
+	wantReadTimeout(t, dirty, 300*time.Millisecond)
+	if !pingProxy(t, linkBetween(t, rt, 0, 2)) {
+		t.Fatal("blackhole on node_0->node_1 took down node_0->node_2")
+	}
+	a.nemesisRecover(bt, rt, origin)
+	wantProxyClosed(t, dirty)
+	assertAllPeerHealthy(t, rt)
+	for _, l := range rt.ClientLinks {
+		ab, ba := l.Link.Profiles()
+		if ab.Mode != proxy.ModeHealthy || ba.Mode != proxy.ModeHealthy {
+			t.Fatalf("client link %d left faulted %s %s", l.To, ab.Mode, ba.Mode)
+		}
+	}
+	if !pingProxy(t, link) {
+		t.Fatal("nemesisRecover left node_0->node_1 down")
+	}
+	recovered, _ := rt.nemesisEvents()
+	last := recovered[len(recovered)-1]
+	if last.Action != "heal_all" || !strings.Contains(last.Details, "recovery") {
+		t.Fatalf("recovery event %+v", last)
+	}
+
+	leader := filepath.Join(bt.Dir(), "leader")
+	if err := os.WriteFile(leader, []byte("node_2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.fireNemesis(bt, rt, yamlNemesisAction{
+		Type: "cut_link", From: "leader", To: "random", Mode: "reset", Direction: "outbound", Flow: "both",
+		NodeFile: "${dir}/leader",
+	}, rand.New(rand.NewSource(3)), origin)
+	led, _ := rt.nemesisEvents()
+	got := led[len(led)-1]
+	if len(got.Targets) != 2 || got.Targets[0] != "node_2" || got.Targets[1] == "node_2" || !strings.HasPrefix(got.Details, "node_2->") {
+		t.Fatalf("leader cut %+v", got)
+	}
+	if !nemesisActionFired(got) {
+		t.Fatal("leader cut did not fire")
+	}
+}
+
+func TestCutLinkOwnedOneSource(t *testing.T) {
+	up, closeUp := startLocalEcho(t)
+	defer closeUp()
+	tagged := make([]*taggedProxy, 3)
+	links := make([]*topologyLink, 3)
+	for i := 0; i < 3; i++ {
+		tagged[i] = newTaggedProxy(t, up, i)
+		links[i] = tagged[i].tl
+	}
+	rt := &topologyRuntime{ProxyMode: "per_node_owned", Nodes: make([]*topologyNode, 3), Links: links}
+	y := &YAMLAdapter{}
+	origin := time.Now()
+	y.fireNemesis(nil, rt, yamlNemesisAction{
+		Type: "cut_link", From: "0", To: "1", Mode: "reset", Direction: "both", Flow: "both",
+	}, rand.New(rand.NewSource(1)), origin)
+
+	if echoProxy(t, tagged[1], 0) {
+		t.Fatal("owned cut left node_0 -> node_1 open")
+	}
+	if !echoProxy(t, tagged[1], 2) {
+		t.Fatal("owned cut closed node_2 -> node_1")
+	}
+	if echoProxy(t, tagged[0], 1) {
+		t.Fatal("owned cut left node_1 -> node_0 open")
+	}
+	if !echoProxy(t, tagged[2], 0) || !echoProxy(t, tagged[2], 1) {
+		t.Fatal("owned cut touched node_2's inbound proxy")
+	}
+	for _, l := range links {
+		ab, ba := l.Link.Profiles()
+		if ab.Mode != proxy.ModeHealthy || ba.Mode != proxy.ModeHealthy {
+			t.Fatalf("owned reset changed the shared profile %d %s %s", l.To, ab.Mode, ba.Mode)
+		}
+	}
+
+	y.fireNemesis(nil, rt, yamlNemesisAction{Type: "heal_all"}, rand.New(rand.NewSource(1)), origin)
+	if !echoProxy(t, tagged[1], 0) || !echoProxy(t, tagged[0], 1) {
+		t.Fatal("heal_all left an owned pair refused")
+	}
+
+	y.fireNemesis(nil, rt, yamlNemesisAction{
+		Type: "cut_link", From: "0", To: "1", Mode: "blackhole", Direction: "outbound", Flow: "both",
+	}, rand.New(rand.NewSource(1)), origin)
+	dirty := tagged[1].dial(t, 0)
+	defer dirty.Close()
+	waitTagged(t, tagged[1], 0)
+	if _, err := dirty.Write([]byte("hidden")); err != nil {
+		t.Fatalf("write during owned blackhole: %v", err)
+	}
+	wantReadTimeout(t, dirty, 200*time.Millisecond)
+	if !echoProxy(t, tagged[1], 2) {
+		t.Fatal("owned blackhole closed a different source")
+	}
+	if !echoProxy(t, tagged[0], 1) {
+		t.Fatal("outbound owned blackhole closed the reverse path")
+	}
+	y.nemesisRecover(nil, rt, origin)
+	wantProxyClosed(t, dirty)
+	if !echoProxy(t, tagged[1], 0) {
+		t.Fatal("nemesisRecover left the owned source blackholed")
+	}
+}
+
+func TestCutLinkSeedAndNoop(t *testing.T) {
+	y := &YAMLAdapter{}
+	bt := NewBaseTrial(1, t.TempDir(), "", "cut")
+	seq := func(seed int64) string {
+		rng := rand.New(rand.NewSource(seed))
+		var parts []string
+		for i := 0; i < 8; i++ {
+			from, to, err := y.cutEndpoints(bt, yamlNemesisAction{From: "random", To: "random"}, 3, rng)
+			if err != nil || from == to {
+				t.Fatalf("pick %d -> %d err %v", from, to, err)
+			}
+			parts = append(parts, strconv.Itoa(from)+"->"+strconv.Itoa(to))
+		}
+		return strings.Join(parts, ",")
+	}
+	if seq(42) != seq(42) {
+		t.Fatal("same seed diverged")
+	}
+	if seq(42) == seq(43) {
+		t.Fatal("different seeds picked the same pairs")
+	}
+	leader := filepath.Join(bt.Dir(), "leader")
+	if err := os.WriteFile(leader, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	y.cfg.Nemesis.NodeFile = leader
+	from, to, err := y.cutEndpoints(bt, yamlNemesisAction{From: "leader", To: "1"}, 3, rand.New(rand.NewSource(1)))
+	if err == nil || from != 1 || to != 1 {
+		t.Fatalf("leader collision from=%d to=%d err=%v", from, to, err)
+	}
+
+	buildTopologyHold(t)
+	const seed = int64(11)
+	aSig := runNemesisFixture(t, seed, cutLinkSeedYAML)
+	bSig := runNemesisFixture(t, seed, cutLinkSeedYAML)
+	if strings.Join(aSig, "\n") != strings.Join(bSig, "\n") {
+		t.Fatalf("seed %d diverged\n%s\n---\n%s", seed, strings.Join(aSig, "\n"), strings.Join(bSig, "\n"))
+	}
+	cSig := runNemesisFixture(t, seed+1, cutLinkSeedYAML)
+	if strings.Join(aSig, "\n") == strings.Join(cSig, "\n") {
+		t.Fatal("different seeds produced the same cut_link schedule")
+	}
+	fired := 0
+	for _, line := range aSig {
+		if strings.HasPrefix(line, "cut_link|") && strings.Contains(line, "->") && !strings.Contains(line, "no peer links") {
+			fired++
+		}
+	}
+	if fired == 0 {
+		t.Fatalf("schedule did not fire cut_link: %v", aSig)
+	}
+
+	ad, trial, rt, _ := startNemesisYAML(t, 4, cutLinkNoProxyYAML)
+	ad.fireNemesis(trial.(*BaseTrial), rt, yamlNemesisAction{
+		Type: "cut_link", From: "0", To: "1", Mode: "reset", Direction: "both", Flow: "both",
+	}, rand.New(rand.NewSource(4)), time.Now())
+	evs, _ := rt.nemesisEvents()
+	if len(evs) != 1 || !strings.Contains(evs[0].Details, "no peer links") || nemesisActionFired(evs[0]) || faultActionFired(evs, "cut_link") {
+		t.Fatalf("no-proxy event %+v", evs)
+	}
+
+	ad, trial, rt, _ = startNemesisYAML(t, 5, cutLinkSingleYAML)
+	ad.fireNemesis(trial.(*BaseTrial), rt, yamlNemesisAction{
+		Type: "cut_link", From: "random", To: "random", Mode: "blackhole", Direction: "both",
+	}, rand.New(rand.NewSource(5)), time.Now())
+	evs, _ = rt.nemesisEvents()
+	if len(evs) != 1 || !strings.Contains(evs[0].Details, "skipped single node") || nemesisActionFired(evs[0]) || faultActionFired(evs, "cut_link") {
+		t.Fatalf("single-node event %+v", evs)
+	}
+}
+
 func TestProcTrackerReapsRestart(t *testing.T) {
 	cmd := exec.Command("sleep", "30")
 	if err := cmd.Start(); err != nil {
@@ -483,6 +881,120 @@ check:
     - else: PASS
 `
 
+const cutLinkProxyYAML = `
+name: cut-link
+binary:
+  default: hold
+  extra: ["./testdata/yaml/topology/hold"]
+topology:
+  nodes: 3
+  data_dir: "${dir}/node${i}"
+  client_via_proxy: true
+  peers: { via_proxy: true }
+  ports: { base: 0 }
+  start: ["${binary}", "${data_dir}", "${port}", "${peers}"]
+  ready:
+    file: "${data_dir}/ready"
+    contains: READY
+    timeout: 2s
+  stop_grace: 300ms
+nemesis:
+  duration: 20ms
+  interval: 20ms
+  actions:
+    - { type: heal_all }
+check:
+  rules:
+    - else: PASS
+`
+
+const cutLinkSeedYAML = `
+name: cut-seed
+binary:
+  default: hold
+  extra: ["./testdata/yaml/topology/hold"]
+topology:
+  nodes: 3
+  data_dir: "${dir}/node${i}"
+  peers: { via_proxy: true }
+  ports: { base: 0 }
+  start: ["${binary}", "${data_dir}", "${port}", "${peers}"]
+  ready:
+    file: "${data_dir}/ready"
+    contains: READY
+    timeout: 2s
+  stop_grace: 300ms
+nemesis:
+  warmup: 5ms
+  duration: 200ms
+  interval: 20ms
+  quiet_period: 10ms
+  actions:
+    - { type: cut_link, from: random, to: random, mode: reset, direction: both, weight: 1 }
+properties:
+  sometimes:
+    - fault_action_fired:
+        action: cut_link
+check:
+  file_count:
+    glob: "${dir}/node*/ready"
+    as: ready_files
+  rules:
+    - if: { ready_files_eq: 3 }
+      verdict: PASS
+    - else: FAIL
+`
+
+const cutLinkNoProxyYAML = `
+name: cut-noproxy
+binary:
+  default: hold
+  extra: ["./testdata/yaml/topology/hold"]
+topology:
+  nodes: 2
+  data_dir: "${dir}/node${i}"
+  ports: { base: 0 }
+  start: ["${binary}", "${data_dir}"]
+  ready:
+    file: "${data_dir}/ready"
+    contains: READY
+    timeout: 2s
+  stop_grace: 300ms
+nemesis:
+  duration: 20ms
+  interval: 20ms
+  actions:
+    - { type: heal_all }
+check:
+  rules:
+    - else: PASS
+`
+
+const cutLinkSingleYAML = `
+name: cut-single
+binary:
+  default: hold
+  extra: ["./testdata/yaml/topology/hold"]
+topology:
+  nodes: 1
+  data_dir: "${dir}/node${i}"
+  ports: { base: 0 }
+  start: ["${binary}", "${data_dir}"]
+  ready:
+    file: "${data_dir}/ready"
+    contains: READY
+    timeout: 2s
+  stop_grace: 300ms
+nemesis:
+  duration: 20ms
+  interval: 20ms
+  actions:
+    - { type: heal_all }
+check:
+  rules:
+    - else: PASS
+`
+
 const nemesisHealYAML = `
 name: nemesis-heal
 binary:
@@ -559,6 +1071,192 @@ func startNemesisYAML(t *testing.T, seed int64, body string) (*YAMLAdapter, Adap
 	})
 	at.Data()["rng"] = rand.New(rand.NewSource(seed))
 	return a, at, rt, log
+}
+
+func linkBetween(t *testing.T, rt *topologyRuntime, from, to int) *topologyLink {
+	t.Helper()
+	for _, l := range rt.Links {
+		if l != nil && l.From == from && l.To == to {
+			return l
+		}
+	}
+	t.Fatalf("missing link %d->%d", from, to)
+	return nil
+}
+
+func assertLinkMode(t *testing.T, rt *topologyRuntime, from, to int, ab, ba proxy.LinkMode) {
+	t.Helper()
+	l := linkBetween(t, rt, from, to)
+	gotA, gotB := l.Link.Profiles()
+	if gotA.Mode != ab || gotB.Mode != ba {
+		t.Fatalf("%d->%d profiles %s %s, want %s %s", from, to, gotA.Mode, gotB.Mode, ab, ba)
+	}
+}
+
+func assertAllPeerHealthy(t *testing.T, rt *topologyRuntime) {
+	t.Helper()
+	for _, l := range append(rt.peerLinkSnap(), rt.clientLinkSnap()...) {
+		ab, ba := l.Link.Profiles()
+		if ab.Mode != proxy.ModeHealthy || ba.Mode != proxy.ModeHealthy {
+			t.Fatalf("link %d->%d kind %q profiles %s %s", l.From, l.To, l.Kind, ab.Mode, ba.Mode)
+		}
+	}
+}
+
+func dialProxy(t *testing.T, l *topologyLink) net.Conn {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", l.Listen, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+func pingProxy(t *testing.T, l *topologyLink) bool {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", l.Listen, 300*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(300 * time.Millisecond))
+	if _, err := c.Write([]byte("PING\n")); err != nil {
+		return false
+	}
+	buf := make([]byte, 5)
+	n, err := c.Read(buf)
+	return err == nil && string(buf[:n]) == "PONG\n"
+}
+
+func wantProxyClosed(t *testing.T, c net.Conn) {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(time.Second))
+	buf := make([]byte, 8)
+	_, err := c.Read(buf)
+	if err == nil {
+		t.Fatal("connection stayed open after heal")
+	}
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatal("connection still open after heal")
+	}
+}
+
+func wantReadTimeout(t *testing.T, c net.Conn, d time.Duration) {
+	t.Helper()
+	_ = c.SetReadDeadline(time.Now().Add(d))
+	buf := make([]byte, 8)
+	_, err := c.Read(buf)
+	if err == nil {
+		t.Fatal("read succeeded")
+	}
+	ne, ok := err.(net.Error)
+	if !ok || !ne.Timeout() {
+		t.Fatalf("read err %v, want timeout", err)
+	}
+}
+
+func startLocalEcho(t *testing.T) (string, func()) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(c)
+		}
+	}()
+	return ln.Addr().String(), func() {
+		_ = ln.Close()
+		<-done
+	}
+}
+
+type taggedProxy struct {
+	tl     *topologyLink
+	mu     sync.Mutex
+	owners map[string]int
+}
+
+func newTaggedProxy(t *testing.T, upstream string, to int) *taggedProxy {
+	t.Helper()
+	link, err := proxy.New("127.0.0.1:0", upstream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &taggedProxy{owners: map[string]int{}}
+	link.SetTagger(func(remote net.Addr) (int, bool) {
+		// Admit runs as soon as Dial's handshake finishes, which can be before
+		// dial records the local address. Wait briefly so the tag is the node
+		// the test asked for.
+		deadline := time.Now().Add(time.Second)
+		for {
+			p.mu.Lock()
+			tag, ok := p.owners[remote.String()]
+			p.mu.Unlock()
+			if ok {
+				if tag < 0 {
+					return 0, false
+				}
+				return tag, true
+			}
+			if time.Now().After(deadline) {
+				return 0, false
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+	if err := link.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = link.Close() })
+	p.tl = &topologyLink{From: -1, To: to, Link: link, Listen: link.Addr().String(), Upstream: upstream}
+	return p
+}
+
+func (p *taggedProxy) dial(t *testing.T, tag int) net.Conn {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", p.tl.Listen, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.mu.Lock()
+	p.owners[c.LocalAddr().String()] = tag
+	p.mu.Unlock()
+	return c
+}
+
+func echoProxy(t *testing.T, p *taggedProxy, tag int) bool {
+	t.Helper()
+	c := p.dial(t, tag)
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(400 * time.Millisecond))
+	if _, err := c.Write([]byte("ping")); err != nil {
+		return false
+	}
+	buf := make([]byte, 4)
+	_, err := io.ReadFull(c, buf)
+	return err == nil && string(buf) == "ping"
+}
+
+func waitTagged(t *testing.T, p *taggedProxy, tag int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for p.tl.Link.TagStats(tag).Open < 1 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if p.tl.Link.TagStats(tag).Open < 1 {
+		t.Fatalf("tag %d not open: %+v", tag, p.tl.Link.TagStats(tag))
+	}
 }
 
 func runNemesisFixture(t *testing.T, seed int64, body string) []string {

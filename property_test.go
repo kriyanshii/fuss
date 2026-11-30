@@ -120,6 +120,18 @@ func TestNemesisActionFiredNoops(t *testing.T) {
 	if !nemesisActionFired(NemesisEvent{Action: "heal_all", Details: "recovery"}) {
 		t.Fatal("heal")
 	}
+	if nemesisActionFired(NemesisEvent{Action: "cut_link", Details: "skipped single node"}) {
+		t.Fatal("cut_link single node")
+	}
+	if nemesisActionFired(NemesisEvent{Action: "cut_link", Details: "node_0->node_1 no peer links"}) {
+		t.Fatal("cut_link no peer links")
+	}
+	if !nemesisActionFired(NemesisEvent{Action: "cut_link", Targets: []string{"node_0", "node_1"}, Details: "node_0->node_1"}) {
+		t.Fatal("cut_link fired")
+	}
+	if faultActionFired([]NemesisEvent{{Action: "cut_link", Details: "skipped single node"}}, "cut_link") {
+		t.Fatal("cut_link noop counted")
+	}
 }
 
 func TestOverlappingNemesisEqualTimestamp(t *testing.T) {

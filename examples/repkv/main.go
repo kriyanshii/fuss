@@ -19,7 +19,7 @@ import (
 	"time"
 )
 
-const electionTimeout = 250 * time.Millisecond
+const electionTimeout = time.Second
 
 func main() {
 	drive := flag.Bool("drive", false, "PUT then fire isolate trigger")
@@ -462,6 +462,8 @@ func handlePeer(c net.Conn, n *node) {
 // reachable node (self included) becomes leader. Reachable means a peer PING
 // through the configured dial addr succeeds. Isolation cuts those dials, so an
 // isolated node 0 cannot win among {1,2}, and 1 wins as min(1,2).
+// The timeout is a full second so a slow proxy accept on a loaded CI runner
+// cannot let a follower win before node 0's first heartbeat.
 func (n *node) electionLoop() {
 	for {
 		time.Sleep(50 * time.Millisecond)
@@ -500,7 +502,7 @@ func (n *node) electionLoop() {
 }
 
 func pingPeer(addr string) bool {
-	c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+	c, err := net.DialTimeout("tcp", addr, time.Second)
 	if err != nil {
 		return false
 	}
@@ -536,7 +538,7 @@ func (n *node) heartbeatLoop() {
 }
 
 func sendHB(addr string, leaderID int) {
-	c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+	c, err := net.DialTimeout("tcp", addr, time.Second)
 	if err != nil {
 		return
 	}
@@ -799,8 +801,9 @@ func runDrive(dir string, n int, key, record, cut, gate, mode string) int {
 	if !ok {
 		return 1
 	}
-	// Wait until node 0 is leader and accepting.
-	deadline := time.Now().Add(3 * time.Second)
+	// Wait until node 0 is leader and accepting. A loaded runner can miss
+	// the first heartbeats; giving up here writes drive_done with no cut.
+	deadline := time.Now().Add(8 * time.Second)
 	for {
 		resp, err := poll.Get("http://" + clients[0] + "/leader")
 		if err == nil {
@@ -935,7 +938,7 @@ func runVerifyHistory(dir string, n int, key, initial, schedule string) int {
 		}
 		clients[i] = strings.TrimSpace(string(b))
 	}
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(8 * time.Second)
 	newLead := -1
 	for time.Now().Before(deadline) && newLead < 0 {
 		for i := 1; i < n; i++ {
@@ -1014,7 +1017,7 @@ func runVerify(dir string, n int, key, cutNode, readFault string, porcupineOn bo
 		clients[i] = strings.TrimSpace(string(b))
 	}
 	// The surviving leader is a node other than the isolated one that reports itself.
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(8 * time.Second)
 	newLead := -1
 	for time.Now().Before(deadline) && newLead < 0 {
 		for i := 1; i < n; i++ {

@@ -757,26 +757,30 @@ func waitFile(path string, timeout time.Duration) error {
 	}
 }
 
-// runArmCut opens the isolate as soon as node 0 is leader. The read-error
-// scenario only needs that cut: a failed replicate must not skip cut_now,
-// or the trial ends UNKNOWN with no partition.
+// runArmCut opens the isolate for the read-error scenario. A slow or missed
+// /leader must not skip cut_now: the trial would end UNKNOWN with no
+// partition. drive_done is written only after the cut file exists, and after
+// Fuss has had time to apply it.
 func runArmCut(dir string, n int, cut string) int {
+	return armCut(dir, n, cut, 10*time.Second, 5*time.Second, 8*time.Second)
+}
+
+func armCut(dir string, n int, cut string, clientsWait, leaderWait, appliedWait time.Duration) int {
 	defer func() {
 		_ = os.WriteFile(filepath.Join(dir, "drive_done"), []byte("DONE\n"), 0o644)
 	}()
-	clients, ok := waitClients(dir, n, 5*time.Second)
-	if !ok {
-		return 1
-	}
-	if !waitLeader(clients[0], 3*time.Second) {
+	clients, ok := waitClients(dir, n, clientsWait)
+	if ok && !waitLeader(clients[0], leaderWait) {
 		fmt.Fprintln(os.Stderr, "arm-cut: node 0 not leader")
-		return 1
 	}
 	if err := os.WriteFile(cut, []byte("NOW\n"), 0o644); err != nil {
 		fmt.Fprintf(os.Stderr, "arm-cut: %v\n", err)
 		return 1
 	}
-	_ = waitIsolateApplied(dir, "node_0", 8*time.Second)
+	if err := waitIsolateApplied(dir, "node_0", appliedWait); err != nil {
+		fmt.Fprintf(os.Stderr, "arm-cut: %v\n", err)
+		return 1
+	}
 	return 0
 }
 

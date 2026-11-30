@@ -26,7 +26,7 @@ topology:
   ready:
     file: "${data_dir}/ready"
     contains: READY
-    timeout: 5s
+    timeout: 15s
   stop_grace: 500ms
 fault:
   isolate: node_0
@@ -35,14 +35,14 @@ fault:
       glob: "${dir}/cut_now"
       contains: NOW
       poll: 10ms
-      timeout: 15s
+      timeout: 30s
 kill:
   at: file
   file:
     glob: "${dir}/drive_done"
     contains: DONE
     poll: 10ms
-    timeout: 20s
+    timeout: 40s
 check:
   command:
     command: ["${binary}", "-verify", "-dir", "${dir}", "-n", "3", "-key", "${seed}-0", "-read-fault", "refused"]

@@ -33,11 +33,14 @@ def main():
     for i, trial in enumerate(trials):
         if trial.get("verdict") != expected:
             print("trial %d verdict %r want %r" % (i, trial.get("verdict"), expected), file=sys.stderr)
+            print("check %r" % (((trial.get("evidence") or {}).get("check") or {}).get("out")), file=sys.stderr)
             return 1
         ev = trial.get("evidence") or {}
         iso = ev.get("isolate") or {}
         if iso.get("trigger_fired") is not True or num(iso.get("links_cut")) < 1:
             print("trial %d partition did not land" % i, file=sys.stderr)
+            print("isolate %s" % json.dumps(iso), file=sys.stderr)
+            print("check %r" % out, file=sys.stderr)
             return 1
         if iso.get("target") != "node_0":
             print("trial %d isolate target %r" % (i, iso.get("target")), file=sys.stderr)

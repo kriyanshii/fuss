@@ -20,7 +20,7 @@ workload:
     method: PUT
     url: "http://${addr}/k/${seed}-${n}"
     body: "v"
-    timeout: 100ms
+    timeout: 2s
     ack_status: 200
   ack:
     key: "${seed}-${n}"

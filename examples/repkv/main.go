@@ -129,17 +129,18 @@ func main() {
 }
 
 type node struct {
-	id      int
-	mode    string
-	gate    string
-	peers   []string // index -> dial addr; peers[id] == ""
-	mu      sync.Mutex
-	writeMu sync.Mutex // one leader put at a time, so followers cannot reorder them
-	store   map[string]string
-	leader  int
-	lastHB  time.Time
-	term    int
-	pending map[string]string // bug mode: waiting for gate
+	id          int
+	mode        string
+	gate        string
+	peers       []string // index -> dial addr; peers[id] == ""
+	mu          sync.Mutex
+	writeMu     sync.Mutex // one leader put at a time, so followers cannot reorder them
+	store       map[string]string
+	leader      int
+	lastHB      time.Time
+	heardLeader bool // true after a heartbeat from the bootstrap leader, or on node 0
+	term        int
+	pending     map[string]string // bug mode: waiting for gate
 }
 
 func runNode(id int, dataDir, peerListen, peerAddrs, client, mode, gate string) int {
@@ -151,7 +152,7 @@ func runNode(id int, dataDir, peerListen, peerAddrs, client, mode, gate string) 
 	n := &node{
 		id: id, mode: mode, gate: gate, peers: peers,
 		store: map[string]string{}, pending: map[string]string{},
-		leader: 0, lastHB: time.Now(),
+		leader: 0, lastHB: time.Now(), heardLeader: id == 0,
 	}
 	// Node 0 starts as leader; others follow until heartbeats stop.
 	if id != 0 {
@@ -403,8 +404,26 @@ func handlePeer(c net.Conn, n *node) {
 		if len(parts) >= 2 {
 			lead, _ := strconv.Atoi(parts[1])
 			n.mu.Lock()
-			n.leader = lead
-			n.lastHB = time.Now()
+			// A higher id must not steal leadership while the lower leader's
+			// heartbeats are still current. Before the bootstrap leader has
+			// been heard, ignore every other candidate so a slow first
+			// heartbeat cannot crown a follower.
+			accept := false
+			switch {
+			case lead == 0:
+				accept = true
+				n.heardLeader = true
+			case !n.heardLeader:
+				accept = false
+			case lead <= n.leader:
+				accept = true
+			case time.Since(n.lastHB) >= electionTimeout:
+				accept = true
+			}
+			if accept {
+				n.leader = lead
+				n.lastHB = time.Now()
+			}
 			n.mu.Unlock()
 		}
 		_, _ = io.WriteString(c, "OK\n")
@@ -538,7 +557,7 @@ func (n *node) heartbeatLoop() {
 }
 
 func sendHB(addr string, leaderID int) {
-	c, err := net.DialTimeout("tcp", addr, time.Second)
+	c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)
 	if err != nil {
 		return
 	}

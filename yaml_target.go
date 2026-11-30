@@ -1056,7 +1056,7 @@ func (y *YAMLAdapter) Start(at AdapterTrial, log *os.File) (*exec.Cmd, error) {
 	if workload, _ := t.Data()["workload"].(bool); workload && y.cfg.Workload.HTTP.URL != "" {
 		go y.putUntilDead(t)
 		if y.cfg.Workload.WaitFirstAck {
-			if err := waitFirstAck(t, 5*time.Second); err != nil {
+			if err := waitFirstAck(t, 15*time.Second); err != nil {
 				cmd.Process.Kill()
 				cmd.Wait()
 				return nil, err

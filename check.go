@@ -11,7 +11,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"fuss/history"
+	"github.com/kriyanshii/fuss/history"
 )
 
 // judge checks a finished trial against rules 1 and 3 and returns Dagu's

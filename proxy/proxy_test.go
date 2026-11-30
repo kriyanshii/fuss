@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"fuss/proxy"
+	"github.com/kriyanshii/fuss/proxy"
 )
 
 func startEcho(t *testing.T) (addr string, closeFn func()) {

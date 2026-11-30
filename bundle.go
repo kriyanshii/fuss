@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"fuss/history"
+	"github.com/kriyanshii/fuss/history"
 )
 
 // bundleCLI is set from main. saveDir writes one bundle after a single seed.

@@ -20,7 +20,7 @@ import (
 	"syscall"
 	"time"
 
-	"fuss/history"
+	"github.com/kriyanshii/fuss/history"
 )
 
 // workloadSettle is how long to wait after cancelling workers so an

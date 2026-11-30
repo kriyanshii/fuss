@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"fuss/history"
+	"github.com/kriyanshii/fuss/history"
 )
 
 func TestFaultDuringInflight(t *testing.T) {

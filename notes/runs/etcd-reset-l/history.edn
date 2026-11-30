@@ -1,0 +1,640 @@
+[
+{:type :invoke, :f :put, :value ["k0" "v1-0"], :process 1, :time 26137000}
+{:type :invoke, :f :put, :value ["k0" "v2-0"], :process 2, :time 50207125}
+{:type :ok, :f :put, :value ["k0" "v1-0"], :process 1, :time 50238667}
+{:type :ok, :f :put, :value ["k0" "v2-0"], :process 2, :time 63270250}
+{:type :invoke, :f :put, :value ["k0" "v4-0"], :process 4, :time 76129417}
+{:type :ok, :f :put, :value ["k0" "v4-0"], :process 4, :time 87514542}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 101144458}
+{:type :ok, :f :get, :value ["k0" "v4-0"], :process 3, :time 102155750}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 126082875}
+{:type :ok, :f :get, :value ["k0" "v4-0"], :process 1, :time 127240875}
+{:type :invoke, :f :put, :value ["k0" "v2-1"], :process 2, :time 150501333}
+{:type :ok, :f :put, :value ["k0" "v2-1"], :process 2, :time 174196250}
+{:type :invoke, :f :put, :value ["k0" "v4-1"], :process 4, :time 175247042}
+{:type :ok, :f :put, :value ["k0" "v4-1"], :process 4, :time 184160792}
+{:type :invoke, :f :put, :value ["k0" "v3-1"], :process 3, :time 201113333}
+{:type :ok, :f :put, :value ["k0" "v3-1"], :process 3, :time 212368250}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 226102917}
+{:type :ok, :f :get, :value ["k0" "v3-1"], :process 1, :time 227440375}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 251106417}
+{:type :ok, :f :get, :value ["k0" "v3-1"], :process 2, :time 252577833}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 276110792}
+{:type :ok, :f :get, :value ["k0" "v3-1"], :process 4, :time 287993667}
+{:type :invoke, :f :put, :value ["k0" "v3-2"], :process 3, :time 301180708}
+{:type :ok, :f :put, :value ["k0" "v3-2"], :process 3, :time 310340833}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 326172042}
+{:type :ok, :f :get, :value ["k0" "v3-2"], :process 1, :time 327752667}
+{:type :invoke, :f :put, :value ["k0" "v2-3"], :process 2, :time 351152208}
+{:type :ok, :f :put, :value ["k0" "v2-3"], :process 2, :time 361879167}
+{:type :invoke, :f :put, :value ["k0" "v4-3"], :process 4, :time 376076792}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 401143500}
+{:type :ok, :f :get, :value ["k0" "v4-3"], :process 3, :time 402684083}
+{:type :ok, :f :put, :value ["k0" "v4-3"], :process 4, :time 405346625}
+{:type :invoke, :f :put, :value ["k0" "v1-4"], :process 1, :time 426179583}
+{:type :ok, :f :put, :value ["k0" "v1-4"], :process 1, :time 436983583}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 451178167}
+{:type :ok, :f :get, :value ["k0" "v1-4"], :process 2, :time 453187292}
+{:type :invoke, :f :put, :value ["k0" "v3-4"], :process 3, :time 476162375}
+{:type :ok, :f :put, :value ["k0" "v3-4"], :process 3, :time 489355500}
+{:type :invoke, :f :put, :value ["k0" "v4-4"], :process 4, :time 501157000}
+{:type :ok, :f :put, :value ["k0" "v4-4"], :process 4, :time 516629583}
+{:type :invoke, :f :put, :value ["k0" "v1-5"], :process 1, :time 526134750}
+{:type :ok, :f :put, :value ["k0" "v1-5"], :process 1, :time 535941250}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 551189375}
+{:type :ok, :f :get, :value ["k0" "v1-5"], :process 2, :time 553286875}
+{:type :invoke, :f :put, :value ["k0" "v3-5"], :process 3, :time 576150667}
+{:type :ok, :f :put, :value ["k0" "v3-5"], :process 3, :time 587112500}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 600579042}
+{:type :ok, :f :get, :value ["k0" "v3-5"], :process 4, :time 602723250}
+{:type :invoke, :f :put, :value ["k0" "v1-6"], :process 1, :time 626149625}
+{:type :ok, :f :put, :value ["k0" "v1-6"], :process 1, :time 640718208}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 650938583}
+{:type :ok, :f :get, :value ["k0" "v1-6"], :process 2, :time 653849958}
+{:type :invoke, :f :put, :value ["k0" "v3-6"], :process 3, :time 676139917}
+{:type :ok, :f :put, :value ["k0" "v3-6"], :process 3, :time 686031292}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 701147125}
+{:type :ok, :f :get, :value ["k0" "v3-6"], :process 4, :time 703030417}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 725682708}
+{:type :ok, :f :get, :value ["k0" "v3-6"], :process 1, :time 728064333}
+{:type :invoke, :f :put, :value ["k0" "v2-7"], :process 2, :time 751180292}
+{:type :ok, :f :put, :value ["k0" "v2-7"], :process 2, :time 765104792}
+{:type :invoke, :f :put, :value ["k0" "v3-7"], :process 3, :time 776117458}
+{:type :ok, :f :put, :value ["k0" "v3-7"], :process 3, :time 785968958}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 801100750}
+{:type :ok, :f :get, :value ["k0" "v3-7"], :process 4, :time 801823375}
+{:type :invoke, :f :put, :value ["k0" "v1-8"], :process 1, :time 826102792}
+{:type :ok, :f :put, :value ["k0" "v1-8"], :process 1, :time 835066375}
+{:type :invoke, :f :put, :value ["k0" "v2-8"], :process 2, :time 850839833}
+{:type :ok, :f :put, :value ["k0" "v2-8"], :process 2, :time 868942292}
+{:type :invoke, :f :put, :value ["k0" "v3-8"], :process 3, :time 875856875}
+{:type :ok, :f :put, :value ["k0" "v3-8"], :process 3, :time 883831417}
+{:type :invoke, :f :put, :value ["k0" "v4-8"], :process 4, :time 901096500}
+{:type :ok, :f :put, :value ["k0" "v4-8"], :process 4, :time 909961958}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 925529042}
+{:type :ok, :f :get, :value ["k0" "v4-8"], :process 1, :time 926228250}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 950136583}
+{:type :ok, :f :get, :value ["k0" "v4-8"], :process 2, :time 951030625}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 976135375}
+{:type :ok, :f :get, :value ["k0" "v4-8"], :process 3, :time 976963000}
+{:type :invoke, :f :put, :value ["k0" "v4-9"], :process 4, :time 1001137458}
+{:type :ok, :f :put, :value ["k0" "v4-9"], :process 4, :time 1010179042}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 1026120667}
+{:type :ok, :f :get, :value ["k0" "v4-9"], :process 1, :time 1026862000}
+{:type :invoke, :f :put, :value ["k0" "v2-10"], :process 2, :time 1051096542}
+{:type :ok, :f :put, :value ["k0" "v2-10"], :process 2, :time 1062284333}
+{:type :invoke, :f :put, :value ["k0" "v3-10"], :process 3, :time 1075117875}
+{:type :ok, :f :put, :value ["k0" "v3-10"], :process 3, :time 1087287875}
+{:type :invoke, :f :put, :value ["k0" "v4-10"], :process 4, :time 1101123792}
+{:type :ok, :f :put, :value ["k0" "v4-10"], :process 4, :time 1110137958}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 1126113167}
+{:type :ok, :f :get, :value ["k0" "v4-10"], :process 1, :time 1127274375}
+{:type :invoke, :f :put, :value ["k0" "v2-11"], :process 2, :time 1151111042}
+{:type :ok, :f :put, :value ["k0" "v2-11"], :process 2, :time 1160261208}
+{:type :invoke, :f :put, :value ["k0" "v3-11"], :process 3, :time 1176234667}
+{:type :ok, :f :put, :value ["k0" "v3-11"], :process 3, :time 1199054583}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 1200229500}
+{:type :ok, :f :get, :value ["k0" "v3-11"], :process 4, :time 1201204833}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 1226151250}
+{:type :ok, :f :get, :value ["k0" "v3-11"], :process 1, :time 1228049708}
+{:type :invoke, :f :put, :value ["k0" "v2-12"], :process 2, :time 1251150958}
+{:type :ok, :f :put, :value ["k0" "v2-12"], :process 2, :time 1260648625}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 1275843250}
+{:type :ok, :f :get, :value ["k0" "v2-12"], :process 3, :time 1277719375}
+{:type :invoke, :f :put, :value ["k0" "v4-12"], :process 4, :time 1300216958}
+{:type :ok, :f :put, :value ["k0" "v4-12"], :process 4, :time 1310675375}
+{:type :invoke, :f :put, :value ["k0" "v1-13"], :process 1, :time 1326134667}
+{:type :ok, :f :put, :value ["k0" "v1-13"], :process 1, :time 1336865167}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 1351159875}
+{:type :ok, :f :get, :value ["k0" "v1-13"], :process 2, :time 1353304500}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 1375494125}
+{:type :ok, :f :get, :value ["k0" "v1-13"], :process 3, :time 1377559875}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 1400585458}
+{:type :ok, :f :get, :value ["k0" "v1-13"], :process 4, :time 1402368833}
+{:type :invoke, :f :put, :value ["k0" "v1-14"], :process 1, :time 1426071375}
+{:type :ok, :f :put, :value ["k0" "v1-14"], :process 1, :time 1436817500}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 1451063000}
+{:type :ok, :f :get, :value ["k0" "v1-14"], :process 2, :time 1453268958}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 1475711250}
+{:type :ok, :f :get, :value ["k0" "v1-14"], :process 3, :time 1477856333}
+{:type :invoke, :f :put, :value ["k0" "v4-14"], :process 4, :time 1500421500}
+{:type :ok, :f :put, :value ["k0" "v4-14"], :process 4, :time 1513533083}
+{:type :invoke, :f :put, :value ["k0" "v1-15"], :process 1, :time 1525960500}
+{:type :ok, :f :put, :value ["k0" "v1-15"], :process 1, :time 1537775625}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 1551150125}
+{:type :ok, :f :get, :value ["k0" "v1-15"], :process 2, :time 1553563833}
+{:type :invoke, :f :put, :value ["k0" "v3-15"], :process 3, :time 1575577417}
+{:type :ok, :f :put, :value ["k0" "v3-15"], :process 3, :time 1591597417}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 1600323625}
+{:type :ok, :f :get, :value ["k0" "v3-15"], :process 4, :time 1602197000}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 1625979292}
+{:type :ok, :f :get, :value ["k0" "v3-15"], :process 1, :time 1628702042}
+{:type :invoke, :f :put, :value ["k0" "v2-16"], :process 2, :time 1651134333}
+{:type :ok, :f :put, :value ["k0" "v2-16"], :process 2, :time 1663979875}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 1675515250}
+{:type :ok, :f :get, :value ["k0" "v2-16"], :process 3, :time 1677586667}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 1700243958}
+{:type :ok, :f :get, :value ["k0" "v2-16"], :process 4, :time 1702045667}
+{:type :invoke, :f :put, :value ["k0" "v1-17"], :process 1, :time 1725796042}
+{:type :ok, :f :put, :value ["k0" "v1-17"], :process 1, :time 1738716833}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 1751125958}
+{:type :ok, :f :get, :value ["k0" "v1-17"], :process 2, :time 1753683458}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 1775396167}
+{:type :ok, :f :get, :value ["k0" "v1-17"], :process 3, :time 1777153958}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 1800267583}
+{:type :ok, :f :get, :value ["k0" "v1-17"], :process 4, :time 1801903500}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 1825676875}
+{:type :ok, :f :get, :value ["k0" "v1-17"], :process 1, :time 1828373000}
+{:type :invoke, :f :put, :value ["k0" "v2-18"], :process 2, :time 1851137708}
+{:type :ok, :f :put, :value ["k0" "v2-18"], :process 2, :time 1860725417}
+{:type :invoke, :f :put, :value ["k0" "v3-18"], :process 3, :time 1875297750}
+{:type :ok, :f :put, :value ["k0" "v3-18"], :process 3, :time 1886680583}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 1901022917}
+{:type :ok, :f :get, :value ["k0" "v3-18"], :process 4, :time 1910620833}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 1925531250}
+{:type :ok, :f :get, :value ["k0" "v3-18"], :process 1, :time 1928418000}
+{:type :invoke, :f :put, :value ["k0" "v2-19"], :process 2, :time 1950806375}
+{:type :ok, :f :put, :value ["k0" "v2-19"], :process 2, :time 1970375250}
+{:type :invoke, :f :put, :value ["k0" "v3-19"], :process 3, :time 1975204000}
+{:type :ok, :f :put, :value ["k0" "v3-19"], :process 3, :time 1984331958}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 2001144958}
+{:type :info, :f :nemesis, :value {:action "isolate_node", :targets ["node_2"], :mode "reset", :direction "both", :flow "both"}, :process :nemesis, :time 2001495333}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 2026073500}
+{:type :ok, :f :get, :value ["k0" "v3-19"], :process 1, :time 2027848917}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 2051103542}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 2075291083}
+{:type :ok, :f :get, :value ["k0" "v3-19"], :process 3, :time 2076147917}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 2101038667}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 2125146000}
+{:type :ok, :f :get, :value ["k0" "v3-19"], :process 3, :time 2126171875}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 2151137708}
+{:type :ok, :f :get, :value ["k0" "v3-19"], :process 3, :time 2152065042}
+{:type :invoke, :f :put, :value ["k0" "v3-23"], :process 3, :time 2175292708}
+{:type :info, :f :get, :value "k0", :process 4, :time 2401524458}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 2401544167}
+{:type :info, :f :get, :value "k0", :process 2, :time 2451773292}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 2451785500}
+{:type :info, :f :get, :value "k0", :process 1, :time 2502195292}
+{:type :invoke, :f :put, :value ["k0" "v1-22"], :process 1, :time 2502214125}
+{:type :info, :f :put, :value ["k0" "v3-23"], :process 3, :time 2575670500}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 2575688792}
+{:type :ok, :f :get, :value ["k0" "v3-19"], :process 3, :time 2576363083}
+{:type :invoke, :f :put, :value ["k0" "v3-25"], :process 3, :time 2576364667}
+{:type :info, :f :get, :value "k0", :process 4, :time 2802567083}
+{:type :invoke, :f :put, :value ["k0" "v4-21"], :process 4, :time 2802580917}
+{:type :ok, :f :put, :value ["k0" "v4-21"], :process 4, :time 2807486833}
+{:type :invoke, :f :put, :value ["k0" "v4-22"], :process 4, :time 2807544917}
+{:type :ok, :f :put, :value ["k0" "v4-22"], :process 4, :time 2816677750}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 2825101792}
+{:type :info, :f :get, :value "k0", :process 2, :time 2851985000}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 2851990542}
+{:type :info, :f :put, :value ["k0" "v1-22"], :process 1, :time 2902541458}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 2902568833}
+{:type :info, :f :put, :value ["k0" "v3-25"], :process 3, :time 2977021375}
+{:type :invoke, :f :put, :value ["k0" "v3-26"], :process 3, :time 2977056042}
+{:type :ok, :f :put, :value ["k0" "v3-26"], :process 3, :time 2985868458}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 2985994542}
+{:type :ok, :f :get, :value ["k0" "v3-26"], :process 3, :time 2986734917}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 3000354125}
+{:type :ok, :f :get, :value ["k0" "v3-26"], :process 3, :time 3001079292}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 3025120292}
+{:type :ok, :f :get, :value ["k0" "v3-26"], :process 3, :time 3026301417}
+{:type :invoke, :f :put, :value ["k0" "v3-30"], :process 3, :time 3051067583}
+{:type :ok, :f :put, :value ["k0" "v3-30"], :process 3, :time 3058751083}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 3075582542}
+{:type :ok, :f :get, :value ["k0" "v3-30"], :process 3, :time 3076314167}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 3100156875}
+{:type :info, :f :get, :value "k0", :process 4, :time 3225339750}
+{:type :invoke, :f :put, :value ["k0" "v4-24"], :process 4, :time 3225356875}
+{:type :info, :f :get, :value "k0", :process 2, :time 3252796042}
+{:type :invoke, :f :put, :value ["k0" "v2-23"], :process 2, :time 3252809958}
+{:type :ok, :f :put, :value ["k0" "v2-23"], :process 2, :time 3260961750}
+{:type :invoke, :f :put, :value ["k0" "v2-24"], :process 2, :time 3260973958}
+{:type :ok, :f :put, :value ["k0" "v2-24"], :process 2, :time 3268568042}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 3275491000}
+{:type :info, :f :get, :value "k0", :process 1, :time 3302653125}
+{:type :invoke, :f :put, :value ["k0" "v1-24"], :process 1, :time 3302655500}
+{:type :ok, :f :put, :value ["k0" "v1-24"], :process 1, :time 3309976375}
+{:type :invoke, :f :put, :value ["k0" "v1-25"], :process 1, :time 3325128833}
+{:type :ok, :f :put, :value ["k0" "v1-25"], :process 1, :time 3331739708}
+{:type :invoke, :f :put, :value ["k0" "v1-26"], :process 1, :time 3350902375}
+{:type :ok, :f :put, :value ["k0" "v1-26"], :process 1, :time 3358821083}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 3375316875}
+{:type :ok, :f :get, :value ["k0" "v1-26"], :process 1, :time 3376129375}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 3400625875}
+{:type :ok, :f :get, :value ["k0" "v1-26"], :process 1, :time 3401561583}
+{:type :invoke, :f :put, :value ["k0" "v1-29"], :process 1, :time 3425135083}
+{:type :ok, :f :put, :value ["k0" "v1-29"], :process 1, :time 3431740792}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 3451111250}
+{:type :ok, :f :get, :value ["k0" "v1-29"], :process 1, :time 3452129333}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 3475438750}
+{:type :ok, :f :get, :value ["k0" "v1-29"], :process 1, :time 3476282708}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 3500638417}
+{:type :info, :f :get, :value "k0", :process 3, :time 3500673000}
+{:type :invoke, :f :put, :value ["k0" "v3-33"], :process 3, :time 3525080167}
+{:type :ok, :f :put, :value ["k0" "v3-33"], :process 3, :time 3531810583}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 3550758875}
+{:type :ok, :f :get, :value ["k0" "v3-33"], :process 3, :time 3551430125}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 3575507292}
+{:type :info, :f :put, :value ["k0" "v4-24"], :process 4, :time 3625479417}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 3625491125}
+{:type :ok, :f :get, :value ["k0" "v3-33"], :process 4, :time 3626697583}
+{:type :invoke, :f :put, :value ["k0" "v4-26"], :process 4, :time 3626707792}
+{:type :ok, :f :put, :value ["k0" "v4-26"], :process 4, :time 3634120958}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 3650195667}
+{:type :ok, :f :get, :value ["k0" "v4-26"], :process 4, :time 3651581333}
+{:type :invoke, :f :put, :value ["k0" "v4-28"], :process 4, :time 3675448542}
+{:type :info, :f :get, :value "k0", :process 2, :time 3675563250}
+{:type :ok, :f :put, :value ["k0" "v4-28"], :process 4, :time 3679628333}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 3701135667}
+{:type :ok, :f :get, :value ["k0" "v4-28"], :process 2, :time 3702631750}
+{:type :invoke, :f :put, :value ["k0" "v4-29"], :process 4, :time 3725156833}
+{:type :ok, :f :put, :value ["k0" "v4-29"], :process 4, :time 3731884208}
+{:type :invoke, :f :put, :value ["k0" "v2-27"], :process 2, :time 3750198250}
+{:type :ok, :f :put, :value ["k0" "v2-27"], :process 2, :time 3756830208}
+{:type :invoke, :f :put, :value ["k0" "v4-30"], :process 4, :time 3775425708}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 3801151250}
+{:type :ok, :f :get, :value ["k0" "v2-27"], :process 2, :time 3802795083}
+{:type :invoke, :f :put, :value ["k0" "v2-29"], :process 2, :time 3825128458}
+{:type :ok, :f :put, :value ["k0" "v2-29"], :process 2, :time 3832721917}
+{:type :invoke, :f :put, :value ["k0" "v2-30"], :process 2, :time 3850562583}
+{:type :ok, :f :put, :value ["k0" "v2-30"], :process 2, :time 3858604542}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 3875390333}
+{:type :info, :f :get, :value "k0", :process 1, :time 3901136125}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 3901144250}
+{:type :info, :f :get, :value "k0", :process 3, :time 3975806542}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 3975823458}
+{:type :info, :f :put, :value ["k0" "v4-30"], :process 4, :time 4175752375}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 4175774625}
+{:type :info, :f :get, :value "k0", :process 2, :time 4275710792}
+{:type :invoke, :f :put, :value ["k0" "v2-32"], :process 2, :time 4275751000}
+{:type :info, :f :get, :value "k0", :process 1, :time 4302396667}
+{:type :invoke, :f :put, :value ["k0" "v1-34"], :process 1, :time 4302418875}
+{:type :info, :f :get, :value "k0", :process 3, :time 4376133542}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 4376156125}
+{:type :info, :f :get, :value "k0", :process 4, :time 4576025417}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 4576046083}
+{:type :ok, :f :get, :value ["k0" "v2-30"], :process 4, :time 4577251083}
+{:type :invoke, :f :put, :value ["k0" "v4-33"], :process 4, :time 4577288833}
+{:type :info, :f :put, :value ["k0" "v2-32"], :process 2, :time 4675918583}
+{:type :invoke, :f :put, :value ["k0" "v2-33"], :process 2, :time 4675948458}
+{:type :ok, :f :put, :value ["k0" "v2-33"], :process 2, :time 4683982375}
+{:type :invoke, :f :put, :value ["k0" "v2-34"], :process 2, :time 4683986375}
+{:type :ok, :f :put, :value ["k0" "v2-34"], :process 2, :time 4692725917}
+{:type :invoke, :f :put, :value ["k0" "v2-35"], :process 2, :time 4700157542}
+{:type :info, :f :put, :value ["k0" "v1-34"], :process 1, :time 4702544417}
+{:type :ok, :f :put, :value ["k0" "v2-35"], :process 2, :time 4707145500}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 4725107917}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 4750260333}
+{:type :ok, :f :get, :value ["k0" "v2-35"], :process 2, :time 4750978708}
+{:type :invoke, :f :put, :value ["k0" "v2-37"], :process 2, :time 4775608792}
+{:type :info, :f :get, :value "k0", :process 3, :time 4776206375}
+{:type :invoke, :f :put, :value ["k0" "v3-38"], :process 3, :time 4801165792}
+{:type :ok, :f :put, :value ["k0" "v3-38"], :process 3, :time 4808839000}
+{:type :invoke, :f :put, :value ["k0" "v3-39"], :process 3, :time 4825438083}
+{:type :info, :f :put, :value ["k0" "v4-33"], :process 4, :time 4977528542}
+{:type :invoke, :f :put, :value ["k0" "v4-34"], :process 4, :time 4977538375}
+{:type :ok, :f :put, :value ["k0" "v4-34"], :process 4, :time 4982412917}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 4982414833}
+{:type :ok, :f :get, :value ["k0" "v4-34"], :process 4, :time 4983573958}
+{:type :invoke, :f :put, :value ["k0" "v4-36"], :process 4, :time 5000462083}
+{:type :ok, :f :put, :value ["k0" "v4-36"], :process 4, :time 5010348125}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 5025184792}
+{:type :ok, :f :get, :value ["k0" "v4-36"], :process 4, :time 5026395083}
+{:type :invoke, :f :put, :value ["k0" "v4-38"], :process 4, :time 5051167333}
+{:type :ok, :f :put, :value ["k0" "v4-38"], :process 4, :time 5064190583}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 5075528250}
+{:type :ok, :f :get, :value ["k0" "v4-38"], :process 4, :time 5076252000}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 5101180792}
+{:type :ok, :f :get, :value ["k0" "v4-38"], :process 4, :time 5102698792}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 5125123167}
+{:type :info, :f :get, :value "k0", :process 1, :time 5125360750}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 5151128208}
+{:type :ok, :f :get, :value ["k0" "v4-38"], :process 1, :time 5152424208}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 5175603458}
+{:type :info, :f :put, :value ["k0" "v2-37"], :process 2, :time 5175687708}
+{:type :ok, :f :get, :value ["k0" "v4-38"], :process 1, :time 5176254250}
+{:type :invoke, :f :put, :value ["k0" "v2-38"], :process 2, :time 5201179542}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 5225097583}
+{:type :info, :f :put, :value ["k0" "v3-39"], :process 3, :time 5225491958}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 5251135292}
+{:type :ok, :f :get, :value ["k0" "v4-38"], :process 3, :time 5251920958}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 5275579792}
+{:type :info, :f :get, :value "k0", :process 4, :time 5525339792}
+{:type :invoke, :f :put, :value ["k0" "v4-42"], :process 4, :time 5525370750}
+{:type :info, :f :put, :value ["k0" "v2-38"], :process 2, :time 5601998167}
+{:type :invoke, :f :put, :value ["k0" "v2-39"], :process 2, :time 5602009083}
+{:type :info, :f :get, :value "k0", :process 1, :time 5625245917}
+{:type :invoke, :f :put, :value ["k0" "v1-39"], :process 1, :time 5625253958}
+{:type :ok, :f :put, :value ["k0" "v1-39"], :process 1, :time 5633409167}
+{:type :invoke, :f :put, :value ["k0" "v1-40"], :process 1, :time 5633412292}
+{:type :ok, :f :put, :value ["k0" "v1-40"], :process 1, :time 5642278542}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 5650296125}
+{:type :ok, :f :get, :value ["k0" "v1-40"], :process 1, :time 5651099917}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 5675479917}
+{:type :info, :f :get, :value "k0", :process 3, :time 5675621417}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 5701106958}
+{:type :info, :f :put, :value ["k0" "v4-42"], :process 4, :time 5925568833}
+{:type :invoke, :f :put, :value ["k0" "v4-43"], :process 4, :time 5925587333}
+{:type :info, :f :put, :value ["k0" "v2-39"], :process 2, :time 6002213375}
+{:type :invoke, :f :put, :value ["k0" "v2-40"], :process 2, :time 6002227250}
+{:type :ok, :f :put, :value ["k0" "v2-40"], :process 2, :time 6017597750}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 6017621458}
+{:type :info, :f :get, :value "k0", :process 1, :time 6076104542}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 6076118500}
+{:type :info, :f :get, :value "k0", :process 3, :time 6102262042}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 6102270250}
+{:type :ok, :f :get, :value ["k0" "v2-40"], :process 3, :time 6103686625}
+{:type :invoke, :f :put, :value ["k0" "v3-44"], :process 3, :time 6103721042}
+{:type :info, :f :put, :value ["k0" "v4-43"], :process 4, :time 6325653708}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 6325671833}
+{:type :ok, :f :get, :value ["k0" "v2-40"], :process 4, :time 6327082917}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 6327435875}
+{:type :ok, :f :get, :value ["k0" "v2-40"], :process 4, :time 6328637583}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 6350485833}
+{:type :ok, :f :get, :value ["k0" "v2-40"], :process 4, :time 6351735667}
+{:type :invoke, :f :put, :value ["k0" "v4-47"], :process 4, :time 6375621375}
+{:type :ok, :f :put, :value ["k0" "v4-47"], :process 4, :time 6383534208}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 6400544417}
+{:type :ok, :f :get, :value ["k0" "v4-47"], :process 4, :time 6401303542}
+{:type :info, :f :get, :value "k0", :process 2, :time 6417743625}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 6425134167}
+{:type :ok, :f :get, :value ["k0" "v4-47"], :process 4, :time 6425807208}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 6450683917}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 6475502292}
+{:type :info, :f :get, :value "k0", :process 1, :time 6476208583}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 6500380542}
+{:type :ok, :f :get, :value ["k0" "v4-47"], :process 1, :time 6501312542}
+{:type :info, :f :put, :value ["k0" "v3-44"], :process 3, :time 6503882625}
+{:type :invoke, :f :put, :value ["k0" "v1-45"], :process 1, :time 6525345792}
+{:type :ok, :f :put, :value ["k0" "v1-45"], :process 1, :time 6533136833}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 6551143500}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 6575477292}
+{:type :info, :f :get, :value "k0", :process 2, :time 6851843292}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 6851861958}
+{:type :ok, :f :get, :value ["k0" "v1-45"], :process 2, :time 6852790750}
+{:type :invoke, :f :put, :value ["k0" "v2-44"], :process 2, :time 6852800042}
+{:type :info, :f :get, :value "k0", :process 4, :time 6875573583}
+{:type :invoke, :f :put, :value ["k0" "v4-51"], :process 4, :time 6875586375}
+{:type :ok, :f :put, :value ["k0" "v4-51"], :process 4, :time 6884242125}
+{:type :invoke, :f :put, :value ["k0" "v4-52"], :process 4, :time 6901110750}
+{:type :ok, :f :put, :value ["k0" "v4-52"], :process 4, :time 6909304125}
+{:type :invoke, :f :put, :value ["k0" "v4-53"], :process 4, :time 6925107292}
+{:type :ok, :f :put, :value ["k0" "v4-53"], :process 4, :time 6933205458}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 6950349083}
+{:type :ok, :f :get, :value ["k0" "v4-53"], :process 4, :time 6951069500}
+{:type :info, :f :get, :value "k0", :process 3, :time 6951324250}
+{:type :invoke, :f :put, :value ["k0" "v4-55"], :process 4, :time 6975408292}
+{:type :info, :f :get, :value "k0", :process 1, :time 6975718750}
+{:type :ok, :f :put, :value ["k0" "v4-55"], :process 4, :time 6983348333}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 7000760042}
+{:type :info, :f :nemesis, :value {:action "heal_all", :details "recovery"}, :process :nemesis, :time 7001182333}
+{:type :ok, :f :get, :value ["k0" "v4-55"], :process 3, :time 7001481708}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 7025086958}
+{:type :ok, :f :get, :value ["k0" "v4-55"], :process 1, :time 7035436458}
+{:type :invoke, :f :put, :value ["k0" "v4-56"], :process 4, :time 7051148250}
+{:type :ok, :f :put, :value ["k0" "v4-56"], :process 4, :time 7060195958}
+{:type :invoke, :f :put, :value ["k0" "v3-47"], :process 3, :time 7075274125}
+{:type :ok, :f :put, :value ["k0" "v3-47"], :process 3, :time 7083233667}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 7100568375}
+{:type :ok, :f :get, :value ["k0" "v3-47"], :process 1, :time 7101305792}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 7125078042}
+{:type :ok, :f :get, :value ["k0" "v3-47"], :process 4, :time 7125646375}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 7151104542}
+{:type :ok, :f :get, :value ["k0" "v3-47"], :process 3, :time 7152055750}
+{:type :invoke, :f :put, :value ["k0" "v1-49"], :process 1, :time 7175137250}
+{:type :ok, :f :put, :value ["k0" "v1-49"], :process 1, :time 7184362625}
+{:type :invoke, :f :put, :value ["k0" "v4-58"], :process 4, :time 7201100250}
+{:type :ok, :f :put, :value ["k0" "v4-58"], :process 4, :time 7209600667}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 7225148333}
+{:type :ok, :f :get, :value ["k0" "v4-58"], :process 3, :time 7235332958}
+{:type :invoke, :f :put, :value ["k0" "v1-50"], :process 1, :time 7251115917}
+{:type :info, :f :put, :value ["k0" "v2-44"], :process 2, :time 7253065875}
+{:type :ok, :f :put, :value ["k0" "v1-50"], :process 1, :time 7260350875}
+{:type :invoke, :f :put, :value ["k0" "v4-59"], :process 4, :time 7275733625}
+{:type :ok, :f :put, :value ["k0" "v4-59"], :process 4, :time 7283483208}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 7300865000}
+{:type :ok, :f :get, :value ["k0" "v4-59"], :process 3, :time 7302221500}
+{:type :invoke, :f :put, :value ["k0" "v2-45"], :process 2, :time 7325072167}
+{:type :ok, :f :put, :value ["k0" "v2-45"], :process 2, :time 7330525542}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 7350484125}
+{:type :ok, :f :get, :value ["k0" "v2-45"], :process 1, :time 7353639083}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 7376200250}
+{:type :ok, :f :get, :value ["k0" "v2-45"], :process 4, :time 7378123042}
+{:type :invoke, :f :put, :value ["k0" "v3-51"], :process 3, :time 7401174042}
+{:type :ok, :f :put, :value ["k0" "v3-51"], :process 3, :time 7411990875}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 7426164583}
+{:type :ok, :f :get, :value ["k0" "v3-51"], :process 2, :time 7428923583}
+{:type :invoke, :f :put, :value ["k0" "v1-52"], :process 1, :time 7450215917}
+{:type :ok, :f :put, :value ["k0" "v1-52"], :process 1, :time 7462397375}
+{:type :invoke, :f :put, :value ["k0" "v4-61"], :process 4, :time 7475336125}
+{:type :ok, :f :put, :value ["k0" "v4-61"], :process 4, :time 7484506167}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 7500955708}
+{:type :ok, :f :get, :value ["k0" "v4-61"], :process 3, :time 7502630375}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 7526161208}
+{:type :ok, :f :get, :value ["k0" "v4-61"], :process 2, :time 7528100500}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 7550553708}
+{:type :ok, :f :get, :value ["k0" "v4-61"], :process 1, :time 7552418375}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 7576203250}
+{:type :ok, :f :get, :value ["k0" "v4-61"], :process 4, :time 7588665708}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 7601159208}
+{:type :ok, :f :get, :value ["k0" "v4-61"], :process 3, :time 7604715583}
+{:type :invoke, :f :put, :value ["k0" "v2-48"], :process 2, :time 7625635917}
+{:type :ok, :f :put, :value ["k0" "v2-48"], :process 2, :time 7633806667}
+{:type :invoke, :f :put, :value ["k0" "v1-54"], :process 1, :time 7650380500}
+{:type :ok, :f :put, :value ["k0" "v1-54"], :process 1, :time 7658153917}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 7676086750}
+{:type :invoke, :f :put, :value ["k0" "v3-54"], :process 3, :time 7701096833}
+{:type :ok, :f :get, :value ["k0" "v1-54"], :process 4, :time 7701458167}
+{:type :ok, :f :put, :value ["k0" "v3-54"], :process 3, :time 7714257167}
+{:type :invoke, :f :put, :value ["k0" "v2-49"], :process 2, :time 7726138875}
+{:type :ok, :f :put, :value ["k0" "v2-49"], :process 2, :time 7734310542}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 7751105792}
+{:type :ok, :f :get, :value ["k0" "v2-49"], :process 1, :time 7752062542}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 7776140333}
+{:type :ok, :f :get, :value ["k0" "v2-49"], :process 4, :time 7777200083}
+{:type :invoke, :f :put, :value ["k0" "v3-55"], :process 3, :time 7801111375}
+{:type :ok, :f :put, :value ["k0" "v3-55"], :process 3, :time 7820611250}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 7825667250}
+{:type :ok, :f :get, :value ["k0" "v3-55"], :process 2, :time 7827024417}
+{:type :invoke, :f :put, :value ["k0" "v1-56"], :process 1, :time 7851158375}
+{:type :ok, :f :put, :value ["k0" "v1-56"], :process 1, :time 7859595833}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 7876203333}
+{:type :ok, :f :get, :value ["k0" "v1-56"], :process 4, :time 7878128625}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 7901161542}
+{:type :ok, :f :get, :value ["k0" "v1-56"], :process 3, :time 7903057625}
+{:type :invoke, :f :put, :value ["k0" "v2-51"], :process 2, :time 7925679625}
+{:type :ok, :f :put, :value ["k0" "v2-51"], :process 2, :time 7939753917}
+{:type :invoke, :f :put, :value ["k0" "v1-57"], :process 1, :time 7950137542}
+{:type :ok, :f :put, :value ["k0" "v1-57"], :process 1, :time 7959642625}
+{:type :invoke, :f :put, :value ["k0" "v4-66"], :process 4, :time 7976096083}
+{:type :ok, :f :put, :value ["k0" "v4-66"], :process 4, :time 7985998250}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 8001179375}
+{:type :ok, :f :get, :value ["k0" "v4-66"], :process 3, :time 8003258250}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 8026025792}
+{:type :ok, :f :get, :value ["k0" "v4-66"], :process 2, :time 8027576958}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 8050791208}
+{:type :ok, :f :get, :value ["k0" "v4-66"], :process 1, :time 8052506250}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 8075114375}
+{:type :ok, :f :get, :value ["k0" "v4-66"], :process 4, :time 8075990083}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 8101115833}
+{:type :ok, :f :get, :value ["k0" "v4-66"], :process 3, :time 8102488958}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 8125861625}
+{:type :ok, :f :get, :value ["k0" "v4-66"], :process 2, :time 8126760792}
+{:type :invoke, :f :put, :value ["k0" "v1-59"], :process 1, :time 8151100500}
+{:type :ok, :f :put, :value ["k0" "v1-59"], :process 1, :time 8156577292}
+{:type :invoke, :f :put, :value ["k0" "v4-68"], :process 4, :time 8175945042}
+{:type :ok, :f :put, :value ["k0" "v4-68"], :process 4, :time 8184456875}
+{:type :invoke, :f :put, :value ["k0" "v3-59"], :process 3, :time 8201156875}
+{:type :ok, :f :put, :value ["k0" "v3-59"], :process 3, :time 8222349250}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 8225434417}
+{:type :ok, :f :get, :value ["k0" "v3-59"], :process 2, :time 8226599083}
+{:type :invoke, :f :put, :value ["k0" "v1-60"], :process 1, :time 8251109958}
+{:type :ok, :f :put, :value ["k0" "v1-60"], :process 1, :time 8260534042}
+{:type :invoke, :f :put, :value ["k0" "v4-69"], :process 4, :time 8276024500}
+{:type :ok, :f :put, :value ["k0" "v4-69"], :process 4, :time 8288208708}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 8301196417}
+{:type :ok, :f :get, :value ["k0" "v4-69"], :process 3, :time 8303316458}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 8325460500}
+{:type :ok, :f :get, :value ["k0" "v4-69"], :process 2, :time 8327214375}
+{:type :invoke, :f :put, :value ["k0" "v1-61"], :process 1, :time 8350995125}
+{:type :ok, :f :put, :value ["k0" "v1-61"], :process 1, :time 8364784375}
+{:type :invoke, :f :put, :value ["k0" "v4-70"], :process 4, :time 8376165292}
+{:type :ok, :f :put, :value ["k0" "v4-70"], :process 4, :time 8385771375}
+{:type :invoke, :f :put, :value ["k0" "v3-61"], :process 3, :time 8400287875}
+{:type :ok, :f :put, :value ["k0" "v3-61"], :process 3, :time 8407711458}
+{:type :invoke, :f :put, :value ["k0" "v2-56"], :process 2, :time 8425605875}
+{:type :ok, :f :put, :value ["k0" "v2-56"], :process 2, :time 8438647500}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 8450211375}
+{:type :ok, :f :get, :value ["k0" "v2-56"], :process 1, :time 8451709917}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 8476111667}
+{:type :ok, :f :get, :value ["k0" "v2-56"], :process 4, :time 8477572375}
+{:type :invoke, :f :put, :value ["k0" "v3-62"], :process 3, :time 8501137333}
+{:type :ok, :f :put, :value ["k0" "v3-62"], :process 3, :time 8511309917}
+{:type :invoke, :f :put, :value ["k0" "v2-57"], :process 2, :time 8525419292}
+{:type :ok, :f :put, :value ["k0" "v2-57"], :process 2, :time 8531879458}
+{:type :invoke, :f :put, :value ["k0" "v1-63"], :process 1, :time 8551151000}
+{:type :ok, :f :put, :value ["k0" "v1-63"], :process 1, :time 8562110792}
+{:type :invoke, :f :put, :value ["k0" "v4-72"], :process 4, :time 8576148708}
+{:type :ok, :f :put, :value ["k0" "v4-72"], :process 4, :time 8591897250}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 8600463250}
+{:type :ok, :f :get, :value ["k0" "v4-72"], :process 3, :time 8602539375}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 8625300542}
+{:type :ok, :f :get, :value ["k0" "v4-72"], :process 2, :time 8627793833}
+{:type :invoke, :f :put, :value ["k0" "v1-64"], :process 1, :time 8650546667}
+{:type :ok, :f :put, :value ["k0" "v1-64"], :process 1, :time 8664720375}
+{:type :invoke, :f :put, :value ["k0" "v4-73"], :process 4, :time 8676159875}
+{:type :ok, :f :put, :value ["k0" "v4-73"], :process 4, :time 8682990250}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 8701162542}
+{:type :ok, :f :get, :value ["k0" "v4-73"], :process 3, :time 8703141000}
+{:type :invoke, :f :put, :value ["k0" "v2-59"], :process 2, :time 8725146000}
+{:type :ok, :f :put, :value ["k0" "v2-59"], :process 2, :time 8734732000}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 8750699958}
+{:type :ok, :f :get, :value ["k0" "v2-59"], :process 1, :time 8753085208}
+{:type :invoke, :f :put, :value ["k0" "v4-74"], :process 4, :time 8776005708}
+{:type :ok, :f :put, :value ["k0" "v4-74"], :process 4, :time 8788335125}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 8801146208}
+{:type :ok, :f :get, :value ["k0" "v4-74"], :process 3, :time 8805674417}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 8825711042}
+{:type :ok, :f :get, :value ["k0" "v4-74"], :process 2, :time 8828570833}
+{:type :invoke, :f :put, :value ["k0" "v1-66"], :process 1, :time 8851147167}
+{:type :ok, :f :put, :value ["k0" "v1-66"], :process 1, :time 8865740958}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 8875481958}
+{:type :ok, :f :get, :value ["k0" "v1-66"], :process 4, :time 8877136458}
+{:type :invoke, :f :put, :value ["k0" "v3-66"], :process 3, :time 8901168125}
+{:type :ok, :f :put, :value ["k0" "v3-66"], :process 3, :time 8910195458}
+{:type :invoke, :f :put, :value ["k0" "v2-61"], :process 2, :time 8926202333}
+{:type :ok, :f :put, :value ["k0" "v2-61"], :process 2, :time 8936295958}
+{:type :invoke, :f :put, :value ["k0" "v1-67"], :process 1, :time 8951163167}
+{:type :ok, :f :put, :value ["k0" "v1-67"], :process 1, :time 8962121875}
+{:type :invoke, :f :put, :value ["k0" "v4-76"], :process 4, :time 8976203042}
+{:type :ok, :f :put, :value ["k0" "v4-76"], :process 4, :time 8987778625}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 9001141292}
+{:type :ok, :f :get, :value ["k0" "v4-76"], :process 3, :time 9003342917}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 9026132917}
+{:type :ok, :f :get, :value ["k0" "v4-76"], :process 2, :time 9027878083}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 9051157958}
+{:type :ok, :f :get, :value ["k0" "v4-76"], :process 1, :time 9053259000}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 9076215125}
+{:type :ok, :f :get, :value ["k0" "v4-76"], :process 4, :time 9078325750}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 9100965750}
+{:type :ok, :f :get, :value ["k0" "v4-76"], :process 3, :time 9102934458}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 9125943333}
+{:type :ok, :f :get, :value ["k0" "v4-76"], :process 2, :time 9128159792}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 9150240708}
+{:type :ok, :f :get, :value ["k0" "v4-76"], :process 1, :time 9152917875}
+{:type :invoke, :f :put, :value ["k0" "v4-78"], :process 4, :time 9176151542}
+{:type :ok, :f :put, :value ["k0" "v4-78"], :process 4, :time 9183132042}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 9201151250}
+{:type :ok, :f :get, :value ["k0" "v4-78"], :process 3, :time 9204354917}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 9225901208}
+{:type :ok, :f :get, :value ["k0" "v4-78"], :process 2, :time 9229479917}
+{:type :invoke, :f :put, :value ["k0" "v1-70"], :process 1, :time 9251155708}
+{:type :ok, :f :put, :value ["k0" "v1-70"], :process 1, :time 9259883000}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 9276071958}
+{:type :ok, :f :get, :value ["k0" "v1-70"], :process 4, :time 9278217292}
+{:type :invoke, :f :put, :value ["k0" "v3-70"], :process 3, :time 9301197958}
+{:type :ok, :f :put, :value ["k0" "v3-70"], :process 3, :time 9313028375}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 9326150000}
+{:type :ok, :f :get, :value ["k0" "v3-70"], :process 2, :time 9328476917}
+{:type :invoke, :f :put, :value ["k0" "v1-71"], :process 1, :time 9350657917}
+{:type :ok, :f :put, :value ["k0" "v1-71"], :process 1, :time 9360452167}
+{:type :invoke, :f :put, :value ["k0" "v4-80"], :process 4, :time 9376081667}
+{:type :ok, :f :put, :value ["k0" "v4-80"], :process 4, :time 9391214833}
+{:type :invoke, :f :put, :value ["k0" "v3-71"], :process 3, :time 9400576000}
+{:type :ok, :f :put, :value ["k0" "v3-71"], :process 3, :time 9411139208}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 9426145708}
+{:type :ok, :f :get, :value ["k0" "v3-71"], :process 2, :time 9429466500}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 9451058292}
+{:type :ok, :f :get, :value ["k0" "v3-71"], :process 1, :time 9453168875}
+{:type :invoke, :f :put, :value ["k0" "v4-81"], :process 4, :time 9475983500}
+{:type :ok, :f :put, :value ["k0" "v4-81"], :process 4, :time 9482271667}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 9500951000}
+{:type :ok, :f :get, :value ["k0" "v4-81"], :process 3, :time 9503265292}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 9525648417}
+{:type :ok, :f :get, :value ["k0" "v4-81"], :process 2, :time 9527703333}
+{:type :invoke, :f :get, :value "k0", :process 1, :time 9550942958}
+{:type :ok, :f :get, :value ["k0" "v4-81"], :process 1, :time 9553381083}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 9575330500}
+{:type :ok, :f :get, :value ["k0" "v4-81"], :process 4, :time 9577453792}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 9601172083}
+{:type :ok, :f :get, :value ["k0" "v4-81"], :process 3, :time 9603360542}
+{:type :invoke, :f :put, :value ["k0" "v2-68"], :process 2, :time 9625550750}
+{:type :ok, :f :put, :value ["k0" "v2-68"], :process 2, :time 9637258750}
+{:type :invoke, :f :put, :value ["k0" "v1-74"], :process 1, :time 9650917583}
+{:type :ok, :f :put, :value ["k0" "v1-74"], :process 1, :time 9670981083}
+{:type :invoke, :f :put, :value ["k0" "v4-83"], :process 4, :time 9675643333}
+{:type :ok, :f :put, :value ["k0" "v4-83"], :process 4, :time 9690203250}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 9701095667}
+{:type :ok, :f :get, :value ["k0" "v4-83"], :process 3, :time 9704238500}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 9726168875}
+{:type :ok, :f :get, :value ["k0" "v4-83"], :process 2, :time 9729377750}
+{:type :invoke, :f :put, :value ["k0" "v1-75"], :process 1, :time 9750813625}
+{:type :ok, :f :put, :value ["k0" "v1-75"], :process 1, :time 9761082625}
+{:type :invoke, :f :put, :value ["k0" "v4-84"], :process 4, :time 9777197417}
+{:type :ok, :f :put, :value ["k0" "v4-84"], :process 4, :time 9790426458}
+{:type :invoke, :f :put, :value ["k0" "v3-75"], :process 3, :time 9801031208}
+{:type :ok, :f :put, :value ["k0" "v3-75"], :process 3, :time 9811852208}
+{:type :invoke, :f :put, :value ["k0" "v2-70"], :process 2, :time 9826129417}
+{:type :ok, :f :put, :value ["k0" "v2-70"], :process 2, :time 9835798625}
+{:type :invoke, :f :put, :value ["k0" "v1-76"], :process 1, :time 9850673458}
+{:type :ok, :f :put, :value ["k0" "v1-76"], :process 1, :time 9860710417}
+{:type :invoke, :f :get, :value "k0", :process 4, :time 9876183958}
+{:type :ok, :f :get, :value ["k0" "v1-76"], :process 4, :time 9879020333}
+{:type :invoke, :f :put, :value ["k0" "v3-76"], :process 3, :time 9901065958}
+{:type :ok, :f :put, :value ["k0" "v3-76"], :process 3, :time 9917383250}
+{:type :invoke, :f :get, :value "k0", :process 2, :time 9926120042}
+{:type :ok, :f :get, :value ["k0" "v3-76"], :process 2, :time 9928289625}
+{:type :invoke, :f :put, :value ["k0" "v1-77"], :process 1, :time 9950505625}
+{:type :ok, :f :put, :value ["k0" "v1-77"], :process 1, :time 9959803083}
+{:type :invoke, :f :put, :value ["k0" "v4-86"], :process 4, :time 9976155958}
+{:type :ok, :f :put, :value ["k0" "v4-86"], :process 4, :time 9986518458}
+{:type :invoke, :f :get, :value "k0", :process 3, :time 10001226542}
+{:type :info, :f :get, :value "k0", :process 3, :time 10001625250}
+{:type :invoke, :f :get, :value "k0", :process 0, :time 10268067708}
+{:type :ok, :f :get, :value ["k0" "v4-86"], :process 0, :time 10269029083}
+{:type :invoke, :f :get, :value "k0", :process 0, :time 10269042875}
+{:type :ok, :f :get, :value ["k0" "v4-86"], :process 0, :time 10269616792}
+{:type :invoke, :f :get, :value "k0", :process 0, :time 10269617333}
+{:type :ok, :f :get, :value ["k0" "v4-86"], :process 0, :time 10270417750}
+]

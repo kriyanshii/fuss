@@ -1,4 +1,4 @@
-module fuss
+module github.com/kriyanshii/fuss
 
 go 1.27.2
 

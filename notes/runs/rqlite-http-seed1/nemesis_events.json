@@ -1,0 +1,23 @@
+[
+  {
+    "timestamp_ns": 2006797792,
+    "action": "kill_node",
+    "targets": [
+      "node_1"
+    ],
+    "details": "restart_delay=1s restart_in=1s"
+  },
+  {
+    "timestamp_ns": 5002923458,
+    "action": "kill_node",
+    "targets": [
+      "node_1"
+    ],
+    "details": "restart_delay=1s restart_in=1s"
+  },
+  {
+    "timestamp_ns": 8001313708,
+    "action": "heal_all",
+    "details": "recovery"
+  }
+]

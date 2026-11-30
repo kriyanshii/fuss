@@ -1,0 +1,2 @@
+fuss: etcd-linearizable = /Users/kriyanshi/fuss/examples/etcd/etcd (from ./examples/etcd/etcd)
+UNMET_SOMETIMES fault_during_inflight hits=0 min_hits=1 trials=1

@@ -1,0 +1,1 @@
+fuss: rqlite-http = /Users/kriyanshi/fuss/examples/rqlite/rqlited (from ./examples/rqlite/rqlited)

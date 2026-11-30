@@ -1,0 +1,1 @@
+fuss: etcd-linearizable = /Users/kriyanshi/fuss/examples/etcd/etcd (from ./examples/etcd/etcd)

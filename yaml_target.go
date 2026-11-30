@@ -17,7 +17,7 @@ import (
 	"syscall"
 	"time"
 
-	"fuss/proxy"
+	"github.com/kriyanshii/fuss/proxy"
 
 	"gopkg.in/yaml.v3"
 )
@@ -4084,7 +4084,15 @@ func (y *YAMLAdapter) waitNodeReadyAlive(t *BaseTrial, rt *topologyRuntime, i in
 			y.addClientVars(vars, clientPorts, clientProxies, i)
 			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
 			if y.topologyReadyOnce(vars) {
-				return true
+				rt.mu.Lock()
+				same := i < len(rt.Nodes) && rt.Nodes[i] == n && n.PID == pid && !n.dead && !n.paused
+				if same {
+					n.Ready = true
+				}
+				rt.mu.Unlock()
+				if same {
+					return true
+				}
 			}
 		}
 		if time.Now().After(deadline) {

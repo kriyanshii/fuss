@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"fuss/proxy"
+	"github.com/kriyanshii/fuss/proxy"
 )
 
 func buildTopologyHold(t *testing.T) string {
@@ -1544,5 +1544,36 @@ func TestQuietRecheckKeepsNamedPorts(t *testing.T) {
 	}
 	if !a.waitNodeReadyAlive(NewBaseTrial(1, t.TempDir(), "", "quiet"), rt, 0, time.Now().Add(time.Second)) {
 		t.Fatal("quiet recheck did not expand ${port_monitor}")
+	}
+}
+
+func TestRestartedNodeReadyAfterQuietRecheck(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "ready"), []byte("READY\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	node := &topologyNode{PID: os.Getpid(), Port: 1, DataDir: dir, Ready: false}
+	a := &YAMLAdapter{cfg: yamlTarget{
+		Topology: yamlTopology{
+			Ready: yamlTopoReady{File: "${data_dir}/ready", Contains: "READY"},
+		},
+	}}
+	rt := &topologyRuntime{Nodes: []*topologyNode{node}}
+	if !a.waitNodeReadyAlive(NewBaseTrial(1, t.TempDir(), "", "quiet"), rt, 0, time.Now().Add(time.Second)) {
+		t.Fatal("quiet recheck failed for a restarted node")
+	}
+	ev := rt.evidence()
+	if len(ev) != 1 || ev[0]["ready"] != true || ev[0]["i"] != 0 {
+		t.Fatalf("evidence %+v", ev)
+	}
+
+	node.Ready = false
+	a.cfg.Topology.Ready.Contains = "ABSENT"
+	if a.waitNodeReadyAlive(NewBaseTrial(1, t.TempDir(), "", "quiet"), rt, 0, time.Now().Add(40*time.Millisecond)) {
+		t.Fatal("mismatched ready file reported ready")
+	}
+	ev = rt.evidence()
+	if len(ev) != 1 || ev[0]["ready"] != false {
+		t.Fatalf("failed probe evidence %+v", ev)
 	}
 }

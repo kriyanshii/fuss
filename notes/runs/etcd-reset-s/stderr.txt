@@ -1,0 +1,1 @@
+fuss: etcd-serializable = /Users/kriyanshi/fuss/examples/etcd/etcd (from ./examples/etcd/etcd)

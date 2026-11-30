@@ -5,7 +5,7 @@ Point fuss at your binary, a 3-node YAML file, and a seed. The same seed replays
 ## Install
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.2.0
+go install github.com/kriyanshii/fuss@v0.2.1
 ```
 
 From a checkout of this repo: `go build -o fuss .`
@@ -98,7 +98,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kriyanshii/fuss@v0.2.0
+      - uses: kriyanshii/fuss@v0.2.1
         with:
           config: fuss.yaml
           seed: "1"

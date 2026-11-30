@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"fuss/proxy"
+	"github.com/kriyanshii/fuss/proxy"
 )
 
 func TestMain(m *testing.M) {

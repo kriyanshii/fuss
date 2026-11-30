@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"fuss/history"
+	"github.com/kriyanshii/fuss/history"
 
 	"gopkg.in/yaml.v3"
 )

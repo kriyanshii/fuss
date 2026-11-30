@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"fuss/proxy"
+	"github.com/kriyanshii/fuss/proxy"
 )
 
 func TestPickWeightedDeterministic(t *testing.T) {

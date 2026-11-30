@@ -1,0 +1,17 @@
+[
+  {
+    "timestamp_ns": 2001822083,
+    "action": "isolate_node",
+    "targets": [
+      "node_2"
+    ],
+    "mode": "reset",
+    "direction": "both",
+    "flow": "both"
+  },
+  {
+    "timestamp_ns": 7001054667,
+    "action": "heal_all",
+    "details": "recovery"
+  }
+]

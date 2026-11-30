@@ -80,3 +80,13 @@ Save the run and replay it with the same bundle format as repkv:
 ./fuss -target-config=examples/rqlite/rqlite.yaml -seed=1 -n=1 -save-bundle=/tmp/rqlite-bundle
 ./examples/rqlite/replay.sh /tmp/rqlite-bundle
 ```
+
+## Stress soak
+
+`rqlite-stress.yaml` is the same rqlited v10.7.4 binary and `http_kv` calls, with a nemesis that draws blackhole `isolate_node`, a degraded isolate, `partition_halves`, `pause_node`, and `kill_node`. Fifty seeds from seed 1:
+
+```sh
+./fuss -target-config=examples/rqlite/rqlite-stress.yaml -n=50 -seed=1 -json
+```
+
+49 `PASS`, seed 9 `UNAVAILABLE`. Summary `acks` 18531. `porcupine` 50/50, `set` 50/50, `eventually_available` 49/50. `fault_during_inflight` 50/50, `isolate_node` 49/50, `pause_node` 43/50, `kill_node` 40/50.

@@ -1,0 +1,85 @@
+[
+  {
+    "timestamp_ns": 3002946208,
+    "action": "kill_node",
+    "targets": [
+      "node_2"
+    ],
+    "details": "restart_delay=2s restart_in=2s"
+  },
+  {
+    "timestamp_ns": 6003148708,
+    "action": "kill_node",
+    "targets": [
+      "node_1"
+    ],
+    "details": "restart_delay=2s restart_in=2s"
+  },
+  {
+    "timestamp_ns": 9001262667,
+    "action": "isolate_node",
+    "targets": [
+      "node_2"
+    ],
+    "mode": "blackhole",
+    "direction": "both",
+    "flow": "both"
+  },
+  {
+    "timestamp_ns": 12001283583,
+    "action": "isolate_node",
+    "targets": [
+      "node_2"
+    ],
+    "mode": "blackhole",
+    "direction": "both",
+    "flow": "both"
+  },
+  {
+    "timestamp_ns": 15001237500,
+    "action": "partition_halves",
+    "targets": [
+      "node_0",
+      "node_1",
+      "node_2"
+    ],
+    "mode": "reset",
+    "direction": "both",
+    "flow": "both",
+    "details": "minority=node_1 majority=node_0,node_2 links=3"
+  },
+  {
+    "timestamp_ns": 18006081167,
+    "action": "kill_node",
+    "targets": [
+      "node_2"
+    ],
+    "details": "restart_delay=2s restart_in=2s"
+  },
+  {
+    "timestamp_ns": 21001323458,
+    "action": "heal_all"
+  },
+  {
+    "timestamp_ns": 24001215583,
+    "action": "heal_all"
+  },
+  {
+    "timestamp_ns": 27001259000,
+    "action": "partition_halves",
+    "targets": [
+      "node_0",
+      "node_1",
+      "node_2"
+    ],
+    "mode": "reset",
+    "direction": "both",
+    "flow": "both",
+    "details": "minority=node_1 majority=node_0,node_2 links=3"
+  },
+  {
+    "timestamp_ns": 28001237958,
+    "action": "heal_all",
+    "details": "recovery"
+  }
+]

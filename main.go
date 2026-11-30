@@ -13,7 +13,7 @@ import (
 	"syscall"
 	"time"
 
-	"fuss/history"
+	"github.com/kriyanshii/fuss/history"
 )
 
 // stepTimeout is about 5x the slowest calibrated run (2.55s).

@@ -138,7 +138,7 @@ Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill r
 ## Five minutes
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.2.1
+go install github.com/kriyanshii/fuss@v0.2.2
 git clone https://github.com/kriyanshii/fuss.git
 cd fuss
 go build -o fuss .

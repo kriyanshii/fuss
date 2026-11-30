@@ -20,3 +20,4 @@ PROJECT_CONTEXT.md
 # Per-run blind predictions. Files already tracked stay tracked.
 /notes/*-prediction.md
 /notes/*-prediction-*.md
+notes/runs/

@@ -40,8 +40,8 @@ These hold at every step. If a step would break one, stop and tell the person.
 - Pass the target's binary with `-target=/path/to/binary` when `binary.default`
   and `binary.extra` will not find it. Fuss prints the binary it resolved to
   stderr; check it is the one you meant.
-- `dagu` and `rqlite` Go adapters exist only as older examples
-  (`dagu_adapter.go`, `rqlite_adapter.go`).
+- `dagu` and `rqlite` are YAML scenarios under `examples/dagu/` and
+  `examples/rqlite/`. There is no built-in Go adapter for either.
 
 ## The loop
 

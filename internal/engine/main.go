@@ -1,0 +1,654 @@
+package engine
+
+import (
+	"flag"
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/kriyanshii/fuss/history"
+)
+
+// stepTimeout is the default ready and op deadline when a YAML scenario
+// does not set its own.
+const stepTimeout = 13 * time.Second
+
+// Exit codes.
+const (
+	exitPass          = 0
+	exitFail          = 1
+	exitSetup         = 2 // the environment, not Dagu, is broken
+	exitControlBroken = 3 // Fuss cannot be trusted here; no seeds were run
+)
+
+// Main runs the fuss CLI. args are the arguments after the program name.
+func Main(args []string) int {
+	fs := flag.NewFlagSet("fuss", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	adapterName := fs.String("adapter", "", `target adapter: "fake", or examples/<name>/<name>.yaml`)
+	targetConfig := fs.String("target-config", "", "path to a YAML target config")
+	saveBundle := fs.String("save-bundle", "", "after one seed, write a replay bundle (scenario, revision, checksum, ack, cut, read) to this directory")
+	saveFailedBundle := fs.String("save-failed-bundle", "", "for each non-PASS seed, write a replay bundle under <dir>/seed-<seed>/")
+	exportEDN := fs.String("export-edn", "", "after one seed, write a Jepsen history.edn for the trial")
+	replayBundlePath := fs.String("replay-bundle", "", "replay a saved bundle and print the acknowledgement, applied partition, and read")
+
+	seed := fs.Int64("seed", 1, "first seed; the same seed replays the same run")
+	n := fs.Int("n", 1, "number of seeds to run, starting at -seed")
+	doKill := fs.Bool("kill", true, "kill the target after the seeded delay; false runs to completion for calibration")
+	killAt := fs.String("kill-at", "delay", "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
+	shape := fs.String("dag", "", "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
+	jsonFlag := fs.Bool("json", false, "print one JSON line per trial, control and summary instead of human output")
+	target := fs.String("target", "", "path to the target binary to test; empty uses default from PATH")
+	replay := fs.Int("replay", 1, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
+	queuedOffset := fs.Int("queued-offset", 0, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
+	selfCheck := fs.Bool("self-check", true, "with no target, run the zombie and stranded harness controls")
+	control := fs.String("control", "", `"zombie" or "stranded": run that harness control and exit`)
+	measure := fs.Int("measure", 0, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
+	_ = fs.Bool("measure-status", true, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
+	if err := fs.Parse(args); err != nil {
+		return exitSetup
+	}
+
+	if err := validateBundleFlags(*saveBundle, *saveFailedBundle, *replayBundlePath, *n); err != nil {
+		fatal(err)
+	}
+	if *replayBundlePath != "" {
+		if *targetConfig != "" || *adapterName != "" {
+			fatal(fmt.Errorf("-replay-bundle loads the scenario from the bundle"))
+		}
+		return replaySavedBundle(*replayBundlePath, *jsonFlag)
+	}
+	if *exportEDN != "" && *n != 1 {
+		fatal(fmt.Errorf("-export-edn records one seed; -n must be 1"))
+	}
+	bundleRun.saveDir = *saveBundle
+	bundleRun.failedDir = *saveFailedBundle
+	exportEDNPath = *exportEDN
+
+	if *targetConfig != "" && *adapterName != "" {
+		fatal(fmt.Errorf("-target-config and -adapter cannot be set together"))
+	}
+	if *targetConfig != "" {
+		adapter, err := LoadYAMLTarget(*targetConfig)
+		if err != nil {
+			fatal(err)
+		}
+		jsonOut = *jsonFlag
+		return runAdapter(adapter, *target, *seed, *n, *doKill, *control)
+	}
+	if *adapterName != "" {
+		exampleYAML := filepath.Join("examples", *adapterName, *adapterName+".yaml")
+		if _, err := os.Stat(exampleYAML); err == nil {
+			adapter, err := LoadYAMLTarget(exampleYAML)
+			if err != nil {
+				fatal(err)
+			}
+			jsonOut = *jsonFlag
+			return runAdapter(adapter, *target, *seed, *n, *doKill, *control)
+		}
+		return runWithAdapter(*adapterName, *target, *seed, *n, *doKill, *jsonFlag, *control)
+	}
+
+	if *shape != "" || *killAt != "delay" || *replay != 1 || *queuedOffset != 0 || *measure > 0 {
+		fatal(fmt.Errorf("the built-in Dagu adapter was removed; use -target-config=examples/dagu/human.yaml"))
+	}
+	jsonOut = *jsonFlag
+	names := []string{"zombie", "stranded"}
+	switch *control {
+	case "":
+		if !*selfCheck {
+			fatal(fmt.Errorf("no target: pass -target-config or -adapter"))
+		}
+	case "zombie", "stranded":
+		names = []string{*control}
+	default:
+		fatal(fmt.Errorf("unknown -control %q", *control))
+	}
+	return runHarnessControls(*seed, names)
+}
+
+// runHarnessControls runs zombie and stranded checks on the built-in fake
+// adapter. It does not look up dagu or any other target binary.
+func runHarnessControls(seed int64, names []string) int {
+	guardControlProcs()
+	fa := NewFakeAdapter()
+	bin, _, err := fa.ResolveBinary("")
+	if err != nil {
+		fatal(err)
+	}
+	for _, name := range names {
+		if err := fa.RunControl(name, seed, bin); err != nil {
+			say("control=%s seed=%d BROKEN: %v\n", name, seed, err)
+			emit(map[string]any{"type": "control", "name": name, "seed": seed, "ok": false, "error": err.Error()})
+			sayln("CONTROL BROKEN: Fuss cannot be trusted here; no seeds run")
+			return exitControlBroken
+		}
+		say("control=%s seed=%d OK\n", name, seed)
+		emit(map[string]any{"type": "control", "name": name, "seed": seed, "ok": true})
+	}
+	return exitPass
+}
+
+// validateBundleFlags rejects combinations that would write or replay
+// more than one bundle shape. -save-bundle stays limited to a single seed.
+func validateBundleFlags(save, failed, replay string, n int) error {
+	if replay != "" && save != "" {
+		return fmt.Errorf("-save-bundle and -replay-bundle cannot be set together")
+	}
+	if replay != "" && failed != "" {
+		return fmt.Errorf("-save-failed-bundle and -replay-bundle cannot be set together")
+	}
+	if save != "" && failed != "" {
+		return fmt.Errorf("-save-failed-bundle and -save-bundle cannot be set together")
+	}
+	if save != "" && n != 1 {
+		return fmt.Errorf("-save-bundle records one seed; -n must be 1")
+	}
+	return nil
+}
+
+func fatal(err error) {
+	reapTrackedProcs()
+	fmt.Fprintln(os.Stderr, "fuss:", err)
+	os.Exit(exitSetup)
+}
+
+// runWithAdapter runs trials using the new adapter interface and returns a Fuss exit code.
+func runWithAdapter(adapterName, targetFlag string, seed int64, n int, doKill, jsonFlag bool, control string) int {
+	// Create the adapter
+	var adapter Adapter
+	var err error
+
+	switch adapterName {
+	case "fake":
+		adapter = NewFakeAdapter()
+	default:
+		fatal(fmt.Errorf("unknown adapter %q; supported: fake, or examples/<name>/<name>.yaml", adapterName))
+	}
+
+	if err != nil {
+		fatal(err)
+	}
+	jsonOut = jsonFlag
+	return runAdapter(adapter, targetFlag, seed, n, doKill, control)
+}
+
+// runAdapter is the core adapter loop. Tests call it so exit codes can be checked
+// without os.Exit. A control that misses a staged broken state returns 3.
+func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bool, control string) int {
+	bin, source, err := adapter.ResolveBinary(targetFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fuss:", err)
+		return exitSetup
+	}
+	fmt.Fprintf(os.Stderr, "fuss: %s = %s (from %s)\n", adapter.Name(), bin, source)
+
+	// Run specific control if requested
+	if control != "" {
+		if err := adapter.RunControl(control, seed, bin); err != nil {
+			sayln("control="+control+" BROKEN:", err)
+			emit(map[string]any{"type": "control", "name": control, "ok": false, "error": err.Error()})
+			return exitControlBroken
+		}
+		sayln("control=" + control + " OK")
+		emit(map[string]any{"type": "control", "name": control, "ok": true})
+		return exitPass
+	}
+
+	// Run all controls before seeds
+	for _, ctlName := range adapter.Controls() {
+		if err := adapter.RunControl(ctlName, seed, bin); err != nil {
+			sayln("CONTROL BROKEN: Fuss cannot be trusted; no seeds run")
+			sayln("control="+ctlName+" BROKEN:", err)
+			emit(map[string]any{"type": "control", "name": ctlName, "ok": false, "error": err.Error()})
+			return exitControlBroken
+		}
+		sayln("control=" + ctlName + " OK")
+		emit(map[string]any{"type": "control", "name": ctlName, "ok": true})
+	}
+
+	scenarioPath := ""
+	var tallies []propertyTally
+	calibration := !doKill
+	if y, ok := adapter.(*YAMLAdapter); ok {
+		scenarioPath = y.path
+		tallies = y.propertyTallies()
+	}
+	if bundleRun.saveDir != "" && scenarioPath == "" {
+		fatal(fmt.Errorf("-save-bundle needs a YAML target"))
+	}
+	if bundleRun.failedDir != "" && scenarioPath == "" {
+		fatal(fmt.Errorf("-save-failed-bundle needs a YAML target"))
+	}
+
+	// Run trials
+	failed := 0
+	acks := 0
+	var failedBundles []string
+	for s := seed; s < seed+int64(n); s++ {
+		result, err := runAdapterTrial(adapter, s, bin, doKill)
+		if err != nil {
+			fatal(err)
+		}
+		failedDest := failedBundleSeedDir(bundleRun.failedDir, s, result.verdict)
+		var facts replayFacts
+		if bundleRun.saveDir != "" || bundleRun.want != nil || exportEDNPath != "" || failedDest != "" {
+			facts = collectReplayFacts(result, bin)
+			if bundleRun.want != nil {
+				got := facts
+				bundleRun.got = &got
+			}
+		}
+		if exportEDNPath != "" {
+			if err := writeEDNFile(exportEDNPath, facts); err != nil {
+				fatal(err)
+			}
+		}
+		acks += result.acks
+		observeProperties(tallies, result.properties)
+		if result.verdict != "PASS" {
+			failed++
+		}
+
+		say("seed=%d %s phase=%s killed=%v status=%s delay=%v took=%v\n",
+			s, result.verdict, result.phase, result.killed,
+			result.status, result.delay.Round(time.Millisecond),
+			result.took.Round(time.Millisecond))
+
+		if result.verdict != "PASS" {
+			for _, p := range result.problems {
+				sayln("  -", p)
+			}
+			if result.summary != "" {
+				text := result.summary
+				if !strings.HasSuffix(text, "\n") {
+					text += "\n"
+				}
+				if jsonOut {
+					fmt.Fprint(os.Stderr, text)
+				} else {
+					fmt.Fprint(os.Stdout, text)
+				}
+			}
+			say("  dir=%s\n", result.dir)
+		}
+
+		ev := map[string]any{
+			"delay_ms": ms(result.delay),
+			"killed":   result.killed,
+			"status":   result.status,
+			"exit":     result.exit,
+			"took_ms":  ms(result.took),
+			"acks":     result.acks,
+		}
+		if len(result.topology) > 0 {
+			ev["topology"] = result.topology
+		}
+		if result.isolate != nil {
+			ev["isolate"] = result.isolate
+		}
+		if result.pause != nil {
+			ev["pause"] = result.pause
+		}
+		if result.check != nil {
+			ev["check"] = result.check
+		}
+		emit(map[string]any{
+			"type":     "trial",
+			"mode":     adapter.Name(),
+			"seed":     s,
+			"label":    result.phase,
+			"verdict":  result.verdict,
+			"dir":      result.dir,
+			"dir_kept": result.verdict != "PASS",
+			"evidence": ev,
+		})
+
+		if bundleRun.saveDir != "" {
+			if err := missingReplayAck(facts); err != nil {
+				fatal(err)
+			}
+			if err := writeReplayBundle(bundleRun.saveDir, scenarioPath, bin, adapter.Name(), s, facts); err != nil {
+				fatal(err)
+			}
+			// target.log is removed with the trial dir on PASS, so copy it first.
+			if err := copyTrialLog(bundleRun.saveDir, result.dir); err != nil {
+				fatal(err)
+			}
+		}
+		if failedDest != "" {
+			if err := missingReplayAck(facts); err != nil {
+				fatal(err)
+			}
+			if err := writeReplayBundle(failedDest, scenarioPath, bin, adapter.Name(), s, facts); err != nil {
+				fatal(err)
+			}
+			if err := copyTrialLog(failedDest, result.dir); err != nil {
+				fatal(err)
+			}
+			failedBundles = append(failedBundles, failedDest)
+		}
+		if result.verdict == "PASS" {
+			os.RemoveAll(result.dir)
+		}
+	}
+
+	say("%d/%d PASS\n", n-failed, n)
+	if len(tallies) > 0 {
+		sayln(formatPropertySummary(tallies, calibration))
+	}
+	for _, p := range failedBundles {
+		sayln("failed bundle:", p)
+	}
+	summary := map[string]any{
+		"type":  "summary",
+		"mode":  adapter.Name(),
+		"seeds": n,
+		"pass":  n - failed,
+		"fail":  failed,
+		"acks":  acks,
+	}
+	if props := propertySummaries(tallies, calibration); len(props) > 0 {
+		summary["properties"] = props
+	}
+	if len(failedBundles) > 0 {
+		summary["failed_bundles"] = failedBundles
+	}
+	emit(summary)
+	for _, tally := range tallies {
+		if _, skipped := tally.passed(calibration); skipped {
+			fmt.Fprintf(os.Stderr, "SOMETIMES %s skipped (calibration, -kill=false) hits=%d min_hits=%d trials=%d\n", tally.Name, tally.Hits, tally.minHits(), tally.Trials)
+		}
+	}
+	if unmet := unmetSometimes(tallies, calibration); len(unmet) > 0 {
+		for _, u := range unmet {
+			fmt.Fprintf(os.Stderr, "UNMET_SOMETIMES %s hits=%d min_hits=%d trials=%d\n", u.Name, u.Hits, u.minHits(), u.Trials)
+		}
+		return exitFail
+	}
+
+	if bundleRun.want != nil {
+		printReplayReport(bundleRun.want, bundleRun.got, bundleRun.pinNode)
+		if bundleRun.got == nil {
+			return exitSetup
+		}
+		if err := replayMatches(bundleRun.want, *bundleRun.got, bundleRun.pinNode); err != nil {
+			fmt.Fprintf(os.Stderr, "replay: %s\n", err)
+			return exitFail
+		}
+		return exitPass
+	}
+
+	if failed > 0 {
+		return exitFail
+	}
+	return exitPass
+}
+
+type adapterTrialResult struct {
+	dir           string
+	verdict       string
+	phase         string
+	killed        bool
+	delay         time.Duration
+	took          time.Duration
+	exit          int
+	status        string
+	problems      []error
+	acks          int
+	topology      []map[string]any
+	isolate       map[string]any
+	pause         map[string]any
+	check         map[string]any
+	reason        string
+	nemesis       []NemesisEvent
+	nemesisRan    bool
+	history       []history.OpRecord
+	hasHistory    bool
+	porcupineHTML []byte
+	properties    []PropertyOutcome
+	summary       string
+}
+
+// trialRecord is one -json trial line. reason sits next to verdict.
+// Socket details stay under evidence.isolate.unknown_owners.
+func trialRecord(mode string, seed int64, result *adapterTrialResult) map[string]any {
+	ev := map[string]any{
+		"delay_ms": ms(result.delay),
+		"killed":   result.killed,
+		"status":   result.status,
+		"exit":     result.exit,
+		"took_ms":  ms(result.took),
+		"acks":     result.acks,
+	}
+	if len(result.topology) > 0 {
+		ev["topology"] = result.topology
+	}
+	if result.isolate != nil {
+		ev["isolate"] = result.isolate
+	}
+	if result.pause != nil {
+		ev["pause"] = result.pause
+	}
+	if result.check != nil {
+		ev["check"] = result.check
+	}
+	rec := map[string]any{
+		"type":     "trial",
+		"mode":     mode,
+		"seed":     seed,
+		"label":    result.phase,
+		"verdict":  result.verdict,
+		"dir":      result.dir,
+		"dir_kept": result.verdict != "PASS",
+		"evidence": ev,
+	}
+	if result.reason != "" {
+		rec["reason"] = result.reason
+	}
+	if len(result.properties) > 0 {
+		rec["properties"] = result.properties
+	}
+	return rec
+}
+
+// reapStarted stops a topology started by this trial, then kills and reaps cmd.
+// WaitBeforeKill can fail after Start. The hold process (sleep for a topology,
+// or the target itself) is not on the nemesis process list, so an early return
+// has to signal it here or it keeps running.
+func reapStarted(adapter Adapter, at AdapterTrial, cmd *exec.Cmd, done <-chan error) {
+	if y, ok := adapter.(*YAMLAdapter); ok && at != nil {
+		if rt, ok := at.Data()["topology"].(*topologyRuntime); ok {
+			y.stopTopology(rt)
+		}
+	}
+	reapCmd(cmd, done)
+}
+
+// reapCmd signals cmd and waits until the goroutine blocked in Cmd.Wait returns.
+func reapCmd(cmd *exec.Cmd, done <-chan error) {
+	if cmd != nil && cmd.Process != nil {
+		_ = kill(cmd)
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool) (*adapterTrialResult, error) {
+	dir, err := os.MkdirTemp("", fmt.Sprintf("fuss-%s-%d-", adapter.Name(), seed))
+	if err != nil {
+		return nil, err
+	}
+
+	result := &adapterTrialResult{dir: dir, phase: "not-killed"}
+
+	// Initialize trial
+	at, err := adapter.Init(seed, dir, binaryPath)
+	if err != nil {
+		return nil, fmt.Errorf("init: %w", err)
+	}
+
+	// Create log
+	log, err := os.Create(filepath.Join(dir, "target.log"))
+	if err != nil {
+		return nil, err
+	}
+	defer log.Close()
+
+	// Pick delay. YAML may set a window; otherwise 0-3000ms as before.
+	// The same generator is the trial RNG. A nemesis schedule draws from it
+	// and does not also draw a kill delay (KillWindow returns 0,0).
+	rng := rand.New(rand.NewSource(seed))
+	if bt, ok := at.(*BaseTrial); ok {
+		bt.Data()["rng"] = rng
+	}
+	minMS, maxMS := 0, 3000
+	if w, ok := adapter.(interface{ KillWindow() (int, int) }); ok {
+		minMS, maxMS = w.KillWindow()
+	}
+	span := maxMS - minMS
+	if span <= 0 {
+		result.delay = time.Duration(minMS) * time.Millisecond
+	} else {
+		result.delay = time.Duration(minMS+rng.Intn(span)) * time.Millisecond
+	}
+
+	// Start target
+	start := time.Now()
+	cmd, err := adapter.Start(at, log)
+	if err != nil {
+		return nil, fmt.Errorf("start: %w", err)
+	}
+
+	// Wait in background
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	reaped := false
+	defer func() {
+		if !reaped {
+			reapStarted(adapter, at, cmd, done)
+		}
+	}()
+
+	fileWaited := false
+	if kw, ok := adapter.(KillWaiter); ok {
+		waited, handled, werr := kw.WaitBeforeKill(at, seed)
+		if werr != nil {
+			return nil, fmt.Errorf("wait kill: %w", werr)
+		}
+		if handled {
+			result.delay = waited
+			fileWaited = true
+		}
+	}
+
+	// Apply kill. A topology hold is fuss's own sleep. After a nemesis or
+	// file wait, calibration still has to reach CheckNamed, so the sleep
+	// is signalled without counting as a killed target.
+	if doKill {
+		if !fileWaited {
+			time.Sleep(result.delay)
+		}
+		result.phase = determinePhase(at)
+		if err := kill(cmd); err == nil {
+			result.killed = true
+		}
+	} else if fileWaited {
+		if hold, _ := at.Data()["topology_hold"].(bool); hold && cmd.Process != nil {
+			_ = cmd.Process.Signal(syscall.SIGTERM)
+		}
+	}
+
+	// Wait for completion
+	<-done
+	reaped = true
+	result.took = time.Since(start)
+	result.exit = cmd.ProcessState.ExitCode()
+	result.killed = diedOfKill(cmd)
+
+	// Get status
+	st, _ := adapter.Status(at)
+	if st != nil {
+		result.status = st.String()
+	} else {
+		result.status = "unknown"
+	}
+
+	// Check
+	if nc, ok := adapter.(NamedChecker); ok {
+		cr := nc.CheckNamed(at, result.killed, result.phase)
+		result.problems = cr.Problems
+		result.acks = cr.Evidence
+		result.summary = cr.Summary
+		result.verdict = verdictFromCheck(cr)
+		result.reason = cr.Reason
+	} else {
+		result.problems = adapter.Check(at, result.killed, result.phase)
+		if len(result.problems) > 0 {
+			result.verdict = "FAIL"
+		} else {
+			result.verdict = "PASS"
+		}
+	}
+	if rt, ok := at.Data()["topology"].(*topologyRuntime); ok {
+		result.topology = rt.evidence()
+		result.isolate = rt.isolateEvidence()
+		result.pause = rt.pauseEvidence()
+		result.nemesis, result.nemesisRan = rt.nemesisEvents()
+	}
+	if result.nemesisRan {
+		if err := procAudit(); err != nil {
+			reapTrackedProcs()
+			result.problems = append(result.problems, err)
+			if result.verdict == "PASS" {
+				result.verdict = "UNKNOWN"
+				result.reason = "process_leftover"
+			}
+		}
+	}
+	if cv, ok := at.Data()["check_vals"].(map[string]any); ok && len(cv) > 0 {
+		result.check = cv
+	}
+	if props, ok := at.Data()["properties"].([]PropertyOutcome); ok {
+		result.properties = append([]PropertyOutcome(nil), props...)
+	}
+	if bt, ok := at.(*BaseTrial); ok {
+		if log, ok := bt.Data()["history"].(*history.Log); ok && log != nil {
+			result.history = log.Snapshot()
+			result.hasHistory = true
+		}
+		if html, ok := bt.Data()["porcupine_html"].([]byte); ok && len(html) > 0 {
+			result.porcupineHTML = append([]byte(nil), html...)
+		}
+	}
+
+	return result, nil
+}
+
+func determinePhase(at AdapterTrial) string {
+	rec := at.RecordContent()
+	runID := at.RunID()
+
+	if len(rec) == 0 {
+		return "before-start"
+	}
+	if !strings.Contains(rec, "start") {
+		return "before-start"
+	}
+	if !strings.Contains(rec, "middle") && !strings.Contains(rec, "end") {
+		return "in-start"
+	}
+	if !strings.Contains(rec, "end") {
+		return "in-middle"
+	}
+	if strings.Contains(rec, "end "+runID) || strings.Contains(rec, "end a "+runID) {
+		return "after-end"
+	}
+	return "in-progress"
+}

@@ -2,7 +2,18 @@
 
 Test a real distributed system against a documented guarantee. Define the cluster, fault, and check in one scenario file, then replay the run.
 
+fuss is zero-root fault injection for unmodified binaries: a userspace TCP partition proxy, Porcupine linearizability testing in Go, and a GitHub Actions CI composite action. No root, no iptables, and no JVM.
+
+How a checker can report a pass that the history does not support: [Three ways chaos tests lie](https://kriyanshii.github.io/blog/three-ways-chaos-tests-lie/).
+
 Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md).
+
+### v0.3.0
+
+- `cut_link` cuts one peer path. `direction` is the socket side (`both`, `inbound`, `outbound`). `flow` is the byte direction (`both`, `a_to_b`, `b_to_a`), so a bridge cut and an asymmetric partition are the same action.
+- A `NONLINEARIZABLE` trial writes `summary.txt`. The first illegal line names `target`, `call_ns`, and `return_ns`.
+- `error_from` takes one dotted path or a list. `info_on_error_contains` marks a matching error string as `info` instead of `fail`.
+- An HTTP `5xx` on a write is `info`. A `4xx` on a write, and any `4xx` or `5xx` on a read, stays `fail`.
 
 ## Zero-root, CI-native fault injection
 
@@ -27,11 +38,15 @@ It does not replace a full-stack deterministic hypervisor like [Antithesis](http
 | [otoolep/hraftd](https://github.com/otoolep/hraftd) | `hraftd.yaml` (`-n 5`) | blackhole, `partition_halves`, `kill_node` | 3× `NONLINEARIZABLE`, 2× `UNKNOWN` (`nodes_not_ready`) | Uncoordinated local GET stale reads, and a follower `-join` restart that is not ready when node 0 is down |
 | [rqlite v10.7.4](https://github.com/rqlite/rqlite) | `rqlite-http.yaml` | `kill_node` (`fault_during_inflight` hit) | `PASS` | The seed recovered and the HTTP history stayed linearizable |
 | [rqlite v10.7.4](https://github.com/rqlite/rqlite) | `rqlite-stress.yaml` (`-n 50`) | blackhole `isolate_node`, degraded isolate, `partition_halves`, `pause_node`, `kill_node` | 49 `PASS`; seed 9 `UNAVAILABLE` | `acks` 18531. `porcupine` 50/50, `set` 50/50, `eventually_available` 49/50. `fault_during_inflight` 50/50, `isolate_node` 49/50, `pause_node` 43/50, `kill_node` 40/50 |
-| [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv.yaml` (`-n 5`) | `isolate_node` blackhole, `partition_halves` reset, `kill_node` | seeds 1, 2, 4 `PASS`; seeds 3, 5 `NONLINEARIZABLE` | `AllowDirect` on. `porcupine` hits 3, `passed` false |
-| [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv-no-direct.yaml` (`-n 5`) | same | seeds 1, 3, 4, 5 `PASS`; seed 2 `UNAVAILABLE` | `allow_direct` false. `porcupine` hits 5, `passed` true. `eventually_available` hits 4, `passed` false |
+| [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv.yaml` (`-n 5`) | `isolate_node` blackhole, `partition_halves` reset, `kill_node` | seeds 1, 2, 4 `PASS`; seeds 3, 5 `NONLINEARIZABLE` | Default `AllowDirect`. `porcupine` hits 3, `passed` false. Repro for [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557) |
+| [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv-no-direct.yaml` (`-n 5`) | same | seeds 1, 3, 4, 5 `PASS`; seed 2 `UNAVAILABLE` | `allow_direct: false`. `porcupine` hits 5, `passed` true. `eventually_available` hits 4, `passed` false |
+| [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv-no-direct-isolate.yaml` (`-n 10`) | `isolate_node` blackhole only | 5 `PASS`, 5 `NONLINEARIZABLE` | `acks` 3025. `porcupine` hits 8, `passed` false. `set` 10/10. Same `#6557` isolate |
+| [oxia v0.18.0](https://github.com/oxia-db/oxia) | `oxia.yaml` | `cut_link`, `isolate_node`, `kill_node`, `pause_node` | seed 4 (`warn`) `NONLINEARIZABLE`; seeds 1–10 at `info` `PASS`; seed 20 (`info`) `NONLINEARIZABLE` | Stale `get` from an unfenced old leader after the new term's leader had committed a newer `put`. Warn seed 4: `acks` 288. Info seeds 11–30: 17 `PASS`, seed 20 `NONLINEARIZABLE`, seeds 18 and 29 `UNAVAILABLE` |
+| [OpenBao v2.7.3](https://github.com/openbao/openbao) | `openbao-forward.yaml` (`-n 10`) | peer and client proxies, `isolate_node`, `kill_node` | 0 `NONLINEARIZABLE` | `set` 10/10. Reads without a consistency header are forwarded to the active node |
+| [openraft raft-kv-rocksdb v0.10.2](https://github.com/databendlabs/openraft) | `openraft-rocksdb.yaml` (`-n 10`) | `cut_link`, `isolate_node`, `kill_node` | 10 `PASS` | `porcupine` 10/10, `set` 10/10. Writes use `POST /write`. Reads use `POST /linearizable_read` |
 | [SeaweedFS](https://github.com/seaweedfs/seaweedfs) `weed` 4.55 | `seaweedfs.yaml` (`-n 5`) | `isolate_client` on the filer, `kill_node` and `pause_node` on the other masters and volumes | seeds 1, 3, 4, 5 `PASS`; seed 2 `UNKNOWN` | One filer on node 0, volume replication `001`. `set` hits 5, `passed` true. `porcupine` hits 4, `passed` false |
 
-These rows are the runs already recorded on this machine. The etcd serializable `NONLINEARIZABLE` is the documented stale range, not a claim that etcd broke linearizable reads. The hraftd counts are one `-n 5` from seed 1, not a 10-replay of one state. The `rqlite-http.yaml` row is seed 1: `kill_node` fired, and `isolate_node` was not drawn. The `rqlite-stress.yaml` row is one `-n 50` from seed 1 on rqlited v10.7.4: 49 `PASS`, seed 9 `UNAVAILABLE` because `eventually_available` hit 49. The nats rows are two `-n 5` runs from seed 1 after the quiet recheck kept `${port_monitor}`. The SeaweedFS row is one `-n 5` from seed 1 of the one-filer scenario. Seed 2's `UNKNOWN` is the run whose `porcupine.html` was kept; `set` passed on all five seeds.
+These rows are the runs already recorded on this machine. The etcd serializable `NONLINEARIZABLE` is the documented stale range, not a claim that etcd broke linearizable reads. The hraftd counts are one `-n 5` from seed 1, not a 10-replay of one state. The `rqlite-http.yaml` row is seed 1: `kill_node` fired, and `isolate_node` was not drawn. The `rqlite-stress.yaml` row is one `-n 50` from seed 1 on rqlited v10.7.4: 49 `PASS`, seed 9 `UNAVAILABLE` because `eventually_available` hit 49, `acks` 18531. The nats `-n 5` rows are from seed 1 after the quiet recheck kept `${port_monitor}`. The nats isolate row is one `-n 10` of `nats-kv-no-direct-isolate.yaml`. The Oxia warn row is one `-n 10` from seed 1 (`--log-level warn`): seed 4 `NONLINEARIZABLE`. The Oxia info rows are seed 4 alone, then seeds 1–10, then seeds 11–30, all with `OXIA_LOG_LEVEL=info`. The OpenBao and OpenRaft rows are one `-n 10` from seed 1 each. The SeaweedFS row is one `-n 5` from seed 1 of the one-filer scenario. Seed 2's `UNKNOWN` is the run whose `porcupine.html` was kept; `set` passed on all five seeds.
 
 ### Quick example
 
@@ -48,7 +63,7 @@ open ./runs/hraftd/seed-1/porcupine.html
 
 Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fuss verdict `NONLINEARIZABLE`. The red mark is Porcupine's first illegal linearization point.
 
-![hraftd seed 1 Porcupine trace, first illegal linearization point](doc/hraftd-seed1-porcupine.png)
+![hraftd seed 1 Porcupine trace, first illegal linearization point](docs/hraftd-seed1-porcupine.png)
 
 ## Three nodes
 
@@ -138,7 +153,7 @@ Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill r
 ## Five minutes
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.2.2
+go install github.com/kriyanshii/fuss@v0.3.0
 git clone https://github.com/kriyanshii/fuss.git
 cd fuss
 go build -o fuss .
@@ -177,11 +192,10 @@ Do not write into the target's data dir. Fuss does not. The demo server is
 
 ## In CI
 
-Other repos can call this composite action from a workflow. Pin a commit SHA
-until you cut a tag; `@v0` in the example is the ref you would use after that.
+Other repos can call this composite action from a workflow. Pin the release:
 
 ```yaml
-    - uses: kriyanshii/fuss@v0
+    - uses: kriyanshii/fuss@v0.3.0
       with:
         config: path/to/your.yaml
         target: ./your-binary
@@ -222,8 +236,8 @@ go build -o fuss .
 # Test the fake adapter (no external binary needed)
 ./fuss -adapter=fake -n=5
 
-# Test Dagu (requires Dagu binary)
-./fuss -adapter=dagu -dag=one -target=/path/to/dagu -n=10
+# Harness controls (zombie and stranded) with no target binary
+./fuss -self-check
 
 # Three-node repkv (correct, then the lost-write bug)
 ./fuss -target-config=examples/repkv/repkv.yaml -n=10 -seed=1 -json
@@ -239,11 +253,7 @@ go build -o fuss .
 ./fuss -target-config=examples/etcd/etcd.yaml -n=1 -seed=1 -json
 
 # Run tests
-go test ./...                          # Unit tests (no external binaries needed)
-go test -run TestDaguIntegration       # Dagu integration tests (needs dagu)
-
-# Old Dagu mode (backward compatible, no -adapter flag)
-./fuss -target=/path/to/dagu -dag=one -n=2
+go test ./...
 ```
 
 Add `-json` for one JSON line per trial, control and summary (seed, mode,
@@ -253,11 +263,12 @@ output. Without it, the output is unchanged.
 To run the loop through an agent, see `skills/fuss/SKILL.md` and
 `skills/fuss/INSTALL.md` (Claude Code: `/fuss <target and what to test>`).
 
-Without `-target`, Fuss uses the default binary name from `PATH` (e.g., `dagu`
-for the Dagu adapter, `rqlited` for the YAML rqlite example), and stops with
-an error if not found. Either way it prints the binary it resolved to stderr
-at startup (`fuss: <target> = … (from …)`), so a run never silently uses the
-wrong one.
+Without `-target`, a YAML scenario uses `binary.default` or `binary.extra`
+and stops with an error if that binary is not found. It prints the binary it
+resolved to stderr at startup (`fuss: <target> = … (from …)`), so a run never
+silently uses the wrong one. With no `-target-config` and no `-adapter`,
+`-self-check` (the default) runs the zombie and stranded controls on the
+built-in fake adapter and does not look up a target binary.
 
 ## Testing your own program
 
@@ -270,63 +281,6 @@ Copy `examples/toykv/toykv.yaml`, edit it with `skills/fuss/CONFIG.md`, and run:
 Or type `/fuss` in Claude Code and let it draft the config.
 
 `kill.signal` is accepted in YAML and not read yet. Kills stay SIGKILL
-(see `skills/fuss/CONFIG.md`). The Dagu Go adapter (`dagu_adapter.go`) remains
-as an older example. The old rqlite Go adapter (`rqlite_adapter.go`,
-`-adapter=rqlite`) does nothing useful now that `examples/rqlite/rqlite.yaml`
-exists; use the YAML fixture.
+(see `skills/fuss/CONFIG.md`). Optional scenarios live under `examples/`.
 
-`notes/friction.md` records what real targets forced. `doc/war-stories.md` is the short account of the etcd splice and the repkv dirty read. A prediction written before a run stays local (`notes/*-prediction.md` is gitignored) unless an example README already links to one in the tree. `notes/issue-stranded-queued.md` is the issue draft as it was before filing.
-
-## Limits
-
-### Reading Dagu's files
-
-Spec 031 puts "the persistence format and run-store file layout" outside the
-spec (`specs/031-human-task.md:443-444`). Fuss reads those files anyway in
-these places. It only reads them; it never writes into `DAGU_HOME`.
-
-| What | Read for | File |
-|---|---|---|
-| `status.jsonl` (run status) | timing the kill in `-dag=human -kill-at=queued`; labels in `-kill-at=end`, `-kill-at=stratified` and `-measure` | `measure.go` |
-| `data/queue/*/item_*_<run-id>.json` | the human-task labels, **and** the STRANDED verdict ("no queue item") | `human.go` |
-
-For `-kill-at=queued`, the status file only decides *when* to kill. Labels and
-verdicts never use it. It also costs a read every millisecond while
-`complete` runs, so Fuss's polling may shift Dagu's timing.
-
-The STRANDED verdict does rely on the queue directory layout. That layout was
-seen by hand, not read from a spec. Before any seed runs, the queue control
-checks that an unkilled `complete` leaves exactly one item that Fuss can see.
-If Fuss counts zero there, nothing runs.
-
-Every other verdict comes from the outside record (`start after <run-id>`
-lines) and `dagu status`.
-
-If Dagu changes either layout, `-kill-at=queued` stops with an error (no
-status file for a Waiting run), or the queue control fails. A changed status
-encoding could instead mean Queued is never seen; those trials print
-`queued-seen=never`.
-
-### Undocumented env vars in the older modes (an exception)
-
-Fuss's rule is to change Dagu's settings only through documented `DAGU_*`
-env vars. The older modes break it: `-dag=one`, `-dag=two`, the zombie
-control (which runs first by default) and `-measure` set
-`DAGU_PROC_HEARTBEAT_INTERVAL=1s` and `DAGU_PROC_STALE_THRESHOLD=5s`
-(`daguEnv`, `dagu.go`). The zombie control's staged reader uses a 1h stale
-threshold instead (`zombieReader`, `control.go`).
-
-Why: Dagu marks a dead run Failed only after its heartbeat is older than the
-stale threshold, 90s by default. Lowering it makes rule 3 testable in seconds.
-The settings themselves are documented as config-file keys
-(`proc.heartbeat_interval`, `proc.stale_threshold` in Dagu's config schema),
-but their env var form appears only in Dagu's code, not its README. This is
-left as a documented exception rather than changed, because changing those
-modes risks byte-for-byte replay of old `-dag=one` seeds.
-
-The human-task finding does not use them. `-dag=human` runs every Dagu
-command with only `DAGU_HOME` and `DAGU_AUTH_MODE=none` added to the inherited
-environment, and it exits before the zombie control. The issue's shell
-reproducer sets the same two. Both inherit the shell's environment, so a
-`DAGU_PROC_*` already exported there would pass through. Check with
-`env | grep DAGU_` before a run.
+`notes/friction.md` records what real targets forced. `docs/war-stories.md` is the short account of the etcd splice and the repkv dirty read. A prediction written before a run stays local (`notes/*-prediction.md` is gitignored) unless an example README already links to one in the tree. The architecture notes are in `docs/roadmap.md`.

@@ -5,7 +5,7 @@ Point fuss at your binary, a 3-node YAML file, and a seed. The same seed replays
 ## Install
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.2.2
+go install github.com/kriyanshii/fuss@v0.3.0
 ```
 
 From a checkout of this repo: `go build -o fuss .`
@@ -20,7 +20,9 @@ A process that only binds and advertises one `127.0.0.1` port can still take `is
 
 Save this as `fuss.yaml`. The `start` list is your process's argv. Rename the flags and keep the `${...}` values. `${binary}`, `${i}`, `${dir}`, `${data_dir}`, and `${port}` are filled per node. Workers call `${client_addrs}` (the client proxies). The node binds `${client_port}`. Inside `put` and `get`, `${target}`, `${key}`, and `${value}` are that call's target, key, and value.
 
-`value_from` and `error_from` are dotted JSON paths (`kvs.0.value` indexes an array). On a 2xx GET, `value_from` is the returned value; a missing path is an absent read. A present `error_from` (non-empty string, finite number, true, or a non-empty array or object) records `fail` on 2xx as well. Null, `""`, false, or a missing path leaves the call ok. A raw body omits `value_from`.
+`value_from` and `error_from` are dotted JSON paths (`kvs.0.value` indexes an array). `error_from` may be one path or a list; the first present value is the error. `info_on_error_contains` is a list of substrings that record that error as `info` instead of `fail`. On a 2xx GET, `value_from` is the returned value; a missing path is an absent read. A present `error_from` (non-empty string, finite number, true, or a non-empty array or object) records `fail` on 2xx as well, unless a substring matches. Null, `""`, false, or a missing path leaves the call ok. A raw body omits `value_from`. An HTTP `5xx` on a write is `info`. A `4xx` on a write, and any `4xx` or `5xx` on a read, is `fail`.
+
+`cut_link` faults one peer link. `direction: outbound` with `flow: a_to_b` is an asymmetric cut; `direction: both` is a bridge. A non-PASS seed's `summary.txt` names the illegal operation's `target`.
 
 `duration` and `interval` are required once `actions` is set. Fuss draws those actions, then always heals and waits `quiet_period`. `fault_during_inflight: {}` counts across the `-n` run (`min_hits` defaults to 1). Zero hits prints `UNMET_SOMETIMES` and exits 1.
 
@@ -98,7 +100,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kriyanshii/fuss@v0.2.2
+      - uses: kriyanshii/fuss@v0.3.0
         with:
           config: fuss.yaml
           seed: "1"

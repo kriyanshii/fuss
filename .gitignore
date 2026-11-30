@@ -17,6 +17,8 @@ PROJECT_CONTEXT.md
 /examples/nats-kv/nats-server
 /examples/seaweedfs/weed
 /examples/openraft-rocksdb/raft-key-value-rocks
+/examples/openbao/bao
+/examples/oxia/oxia
 
 # Per-run blind predictions. Files already tracked stay tracked.
 /notes/*-prediction.md

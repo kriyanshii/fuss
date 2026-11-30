@@ -29,25 +29,7 @@ YAML fixture (preferred). Needs a Dagu binary on `PATH` (or `./dagu`):
 `complete-again` waits 35s past Dagu's stale lock window, then retries.
 Queue items are counted by nested `dagRun.id`, not the filename.
 
-Older Go path (`-dag=human`):
-
-```bash
-./fuss -target=<path to dagu> -dag=human -kill-at=queued -seed=1 -n=10 -json
-```
-
-Expected result on current Dagu: STRANDED when the kill leaves no queue item.
-
-Older shape (no `-adapter` flag):
-
-```bash
-./fuss -target=/path/to/dagu -dag=one -n=2
-```
-
-Integration tests that need a Dagu binary:
-
-```bash
-go test -run TestDaguIntegration
-```
+The built-in `-dag` and `-adapter=dagu` paths have been removed. Run the YAML fixture above. `-self-check` with no target uses the fake adapter and does not need `dagu` on `PATH`.
 
 ## Limits
 
@@ -59,8 +41,8 @@ these places. It only reads them; it never writes into `DAGU_HOME`.
 
 | What | Read for | File |
 |---|---|---|
-| `status.jsonl` (run status) | timing the kill in `-dag=human -kill-at=queued`; labels in `-kill-at=end`, `-kill-at=stratified` and `-measure` | `measure.go` |
-| `data/queue/*/item_*_<run-id>.json` | the human-task labels, **and** the STRANDED verdict ("no queue item") | `human.go` |
+| `status.jsonl` (run status) | when the YAML scenario decides the kill landed in Queued | `examples/dagu/human.yaml` |
+| `data/queue/*/item_*_<run-id>.json` | the human-task labels, and the STRANDED verdict ("no queue item") | `examples/dagu/human.yaml` |
 
 For `-kill-at=queued`, the status file only decides *when* to kill. Labels and
 verdicts never use it. It also costs a read every millisecond while
@@ -82,11 +64,9 @@ encoding could instead mean Queued is never seen; those trials print
 ### Undocumented env vars in the older modes (an exception)
 
 Fuss's rule is to change Dagu's settings only through documented `DAGU_*`
-env vars. The older modes break it: `-dag=one`, `-dag=two`, the zombie
-control (which runs first by default) and `-measure` set
-`DAGU_PROC_HEARTBEAT_INTERVAL=1s` and `DAGU_PROC_STALE_THRESHOLD=5s`
-(`daguEnv`, `dagu.go`). The zombie control's staged reader uses a 1h stale
-threshold instead (`zombieReader`, `control.go`).
+env vars. The removed Go adapter set
+`DAGU_PROC_HEARTBEAT_INTERVAL=1s` and `DAGU_PROC_STALE_THRESHOLD=5s`.
+The YAML scenario does not.
 
 Why: Dagu marks a dead run Failed only after its heartbeat is older than the
 stale threshold, 90s by default. Lowering it makes rule 3 testable in seconds.

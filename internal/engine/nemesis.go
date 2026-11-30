@@ -1,0 +1,891 @@
+package engine
+
+import (
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/kriyanshii/fuss/proxy"
+)
+
+// nemesisRun is the schedule for one trial: the event log and the recovery clock.
+type nemesisRun struct {
+	Events        []NemesisEvent
+	Done          bool
+	ReadyOK       bool
+	Err           string
+	QuietStarted  time.Time
+	QuietFinished time.Time
+	QuietStartNS  int64
+	QuietEndNS    int64
+	CheckStarted  time.Time
+}
+
+func (rt *topologyRuntime) nemesisEvents() (events []NemesisEvent, ran bool) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.Nemesis == nil {
+		return nil, false
+	}
+	out := make([]NemesisEvent, len(rt.Nemesis.Events))
+	copy(out, rt.Nemesis.Events)
+	return out, true
+}
+
+func (rt *topologyRuntime) recordNemesis(origin time.Time, e NemesisEvent) {
+	e.TimestampNS = time.Since(origin).Nanoseconds()
+	if e.TimestampNS < 0 {
+		e.TimestampNS = 0
+	}
+	rt.mu.Lock()
+	if rt.Nemesis == nil {
+		rt.Nemesis = &nemesisRun{}
+	}
+	rt.Nemesis.Events = append(rt.Nemesis.Events, e)
+	rt.mu.Unlock()
+}
+
+// runNemesis drives the schedule from the trial RNG, then heals, restarts
+// dead nodes, waits quiet_period, and re-checks ready before the caller checks.
+func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
+	rt, ok := t.Data()["topology"].(*topologyRuntime)
+	if !ok || rt == nil {
+		return fmt.Errorf("nemesis: topology is not running")
+	}
+	spec := y.cfg.Nemesis
+	weights := make([]int, len(spec.Actions))
+	for i, a := range spec.Actions {
+		weights[i] = a.Weight
+	}
+	fires := nemesisFireCount(spec.duration, spec.interval)
+	picks := make([]int, fires)
+	for i := range picks {
+		picks[i] = pickWeighted(rng, weights)
+	}
+	rt.mu.Lock()
+	if rt.Nemesis == nil {
+		rt.Nemesis = &nemesisRun{}
+	}
+	rt.mu.Unlock()
+	// origin is scheduleStart for both nemesis_events.json and history.jsonl.
+	origin := time.Now()
+	t.Data()["schedule_start"] = origin
+	if watch := y.startLeaderWatch(t); watch != nil {
+		defer func() {
+			t.Data()["leader_samples"] = watch.finish()
+		}()
+	}
+	var stop func()
+	if y.workloadActive() {
+		var err error
+		stop, err = y.startWorkload(t, rt, rng, origin)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
+	quietStart, quietEnd := scheduleNemesis(spec.warmup, spec.duration, spec.interval, spec.quiet, fires, func(i int) {
+		if i < 0 || i >= len(picks) {
+			return
+		}
+		y.fireNemesis(t, rt, spec.Actions[picks[i]], rng, origin)
+	}, func() {
+		y.nemesisRecover(t, rt, origin)
+	}, func() {
+		if stop != nil {
+			stop()
+		}
+		y.nemesisReady(t, rt)
+	})
+	startNS := quietStart.Sub(origin).Nanoseconds()
+	endNS := quietEnd.Sub(origin).Nanoseconds()
+	if startNS < 0 {
+		startNS = 0
+	}
+	if endNS < startNS {
+		endNS = startNS
+	}
+	rt.mu.Lock()
+	rt.Nemesis.QuietStarted = quietStart
+	rt.Nemesis.QuietFinished = quietEnd
+	rt.Nemesis.QuietStartNS = startNS
+	rt.Nemesis.QuietEndNS = endNS
+	rt.Nemesis.Done = true
+	rt.mu.Unlock()
+	t.Data()["quiet_start_ns"] = startNS
+	t.Data()["quiet_end_ns"] = endNS
+	return nil
+}
+
+// leaderWatch polls node_file values for leader_changed. Samples include a
+// missing file as "", so empty then a leader counts as a change, and a file
+// that never exists does not.
+type leaderWatch struct {
+	mu      sync.Mutex
+	once    sync.Once
+	samples map[string][]string
+	paths   []string
+	stop    chan struct{}
+	done    chan struct{}
+}
+
+func (y *YAMLAdapter) startLeaderWatch(t *BaseTrial) *leaderWatch {
+	var paths []string
+	seen := map[string]bool{}
+	vars := y.vars(t, "")
+	for _, p := range y.cfg.Properties.Sometimes {
+		if p.LeaderChanged == nil {
+			continue
+		}
+		path := expandTemplates(p.LeaderChanged.NodeFile, vars)
+		if path == "" || seen[path] {
+			continue
+		}
+		seen[path] = true
+		paths = append(paths, path)
+	}
+	if len(paths) == 0 {
+		return nil
+	}
+	w := &leaderWatch{
+		samples: map[string][]string{},
+		paths:   paths,
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+	}
+	w.sample()
+	go w.run()
+	return w
+}
+
+func (w *leaderWatch) sample() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	for _, path := range w.paths {
+		v := readLeaderValue(path)
+		seq := w.samples[path]
+		if len(seq) == 0 || seq[len(seq)-1] != v {
+			w.samples[path] = append(seq, v)
+		}
+	}
+}
+
+func readLeaderValue(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	if i := strings.IndexAny(string(b), "\r\n"); i >= 0 {
+		return strings.TrimSpace(string(b)[:i])
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func (w *leaderWatch) run() {
+	defer close(w.done)
+	tick := time.NewTicker(10 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-w.stop:
+			w.sample()
+			return
+		case <-tick.C:
+			w.sample()
+		}
+	}
+}
+
+func (w *leaderWatch) finish() map[string][]string {
+	w.once.Do(func() { close(w.stop) })
+	<-w.done
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	out := make(map[string][]string, len(w.samples))
+	for k, v := range w.samples {
+		out[k] = append([]string(nil), v...)
+	}
+	return out
+}
+
+func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand, origin time.Time) {
+	ev := NemesisEvent{
+		Action:    action.Type,
+		Mode:      action.Mode,
+		Direction: action.Direction,
+		Flow:      action.Flow,
+		Details:   actionDetails(action, ""),
+	}
+	switch action.Type {
+	case "heal_all":
+		y.nemesisHealAll(rt)
+	case "isolate_node":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = []string{nodeName(idx)}
+		ev.Details = actionDetails(action, y.isolateNode(rt, idx, action, rng))
+	case "isolate_client":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = []string{nodeName(idx)}
+		ev.Details = actionDetails(action, y.isolateClient(rt, idx, action, rng))
+	case "partition_halves":
+		targets, details := y.partitionHalves(rt, action, rng)
+		ev.Targets = targets
+		ev.Details = actionDetails(action, details)
+	case "cut_link":
+		targets, details := y.cutLink(t, rt, action, rng)
+		ev.Targets = targets
+		ev.Details = actionDetails(action, details)
+	case "kill_node":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = []string{nodeName(idx)}
+		ev.Details = actionDetails(action, y.killNodeLater(t, rt, idx, action.restartDelay))
+	case "pause_node":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = []string{nodeName(idx)}
+		ev.Details = actionDetails(action, y.pauseNodeFor(rt, idx, action.pauseFor))
+	default:
+		ev.Details = actionDetails(action, "error=unknown action")
+	}
+	rt.recordNemesis(origin, ev)
+}
+
+func actionDetails(a yamlNemesisAction, extra string) string {
+	var parts []string
+	if a.Latency != "" {
+		parts = append(parts, "latency="+a.Latency)
+	}
+	if a.Jitter != "" {
+		parts = append(parts, "jitter="+a.Jitter)
+	}
+	if a.DropRate > 0 {
+		parts = append(parts, fmt.Sprintf("drop_rate=%g", a.DropRate))
+	}
+	if a.Type == "kill_node" && a.RestartDelay != "" {
+		parts = append(parts, "restart_delay="+a.RestartDelay)
+	}
+	if a.Type == "pause_node" && a.PauseDuration != "" {
+		parts = append(parts, "pause_duration="+a.PauseDuration)
+	}
+	if extra != "" {
+		parts = append(parts, extra)
+	}
+	return strings.Join(parts, " ")
+}
+
+func nodeName(i int) string { return "node_" + strconv.Itoa(i) }
+
+func (y *YAMLAdapter) nemesisTarget(t *BaseTrial, action yamlNemesisAction, n int, rng *rand.Rand) (int, error) {
+	switch strings.TrimSpace(action.Target) {
+	case "random":
+		return pickNodeIndex(rng, n), nil
+	case "leader":
+		file := action.NodeFile
+		if strings.TrimSpace(file) == "" {
+			file = y.cfg.Nemesis.NodeFile
+		}
+		path := expandTemplates(file, y.vars(t, ""))
+		return readNodeFile(path)
+	default:
+		idx, err := parseNodeRef(action.Target)
+		if err != nil {
+			return -1, err
+		}
+		if idx < 0 || idx >= n {
+			return -1, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+		}
+		return idx, nil
+	}
+}
+
+func parseNodeRef(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	if strings.HasPrefix(s, "node_") {
+		s = strings.TrimPrefix(s, "node_")
+	}
+	if s == "" {
+		return -1, fmt.Errorf("empty node")
+	}
+	return strconv.Atoi(s)
+}
+
+func readNodeFile(path string) (int, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return -1, fmt.Errorf("node file: %w", err)
+	}
+	line := strings.TrimSpace(string(b))
+	if i := strings.IndexAny(line, "\r\n"); i >= 0 {
+		line = strings.TrimSpace(line[:i])
+	}
+	if line == "" {
+		return -1, fmt.Errorf("node file %s is empty", path)
+	}
+	return parseNodeRef(line)
+}
+
+func faultProfile(a yamlNemesisAction) proxy.FaultProfile {
+	flow := a.Flow
+	if flow == "" {
+		flow = proxy.DirBoth
+	}
+	return proxy.FaultProfile{
+		Mode:      proxy.LinkMode(a.Mode),
+		Latency:   a.latency,
+		Jitter:    a.jitter,
+		DropRate:  a.DropRate,
+		Direction: flow,
+	}
+}
+
+func applyLink(l *proxy.Link, p proxy.FaultProfile, rng *rand.Rand) error {
+	if l == nil {
+		return nil
+	}
+	return l.Apply(p, deriveRand(rng))
+}
+
+func (y *YAMLAdapter) isolateNode(rt *topologyRuntime, idx int, action yamlNemesisAction, rng *rand.Rand) string {
+	links := rt.peerLinkSnap()
+	apply, sourceCut := classifyLinks(links, idx, action.Direction)
+	var notes []string
+	profile := faultProfile(action)
+	for _, l := range apply {
+		if err := applyLink(l.Link, profile, rng); err != nil {
+			notes = append(notes, err.Error())
+		}
+	}
+	if action.Mode == "reset" {
+		for _, l := range sourceCut {
+			l.Link.CutWhere(func(tag int, known bool) bool {
+				return known && tag == idx
+			})
+		}
+	} else if len(sourceCut) > 0 {
+		for _, l := range sourceCut {
+			if err := l.Link.ApplyWhere(func(tag int, known bool) bool {
+				return known && tag == idx
+			}, profile); err != nil {
+				notes = append(notes, err.Error())
+			}
+		}
+	}
+	if len(apply) == 0 && len(sourceCut) == 0 {
+		notes = append(notes, "no peer links")
+	}
+	return strings.Join(notes, " ")
+}
+
+func (y *YAMLAdapter) isolateClient(rt *topologyRuntime, idx int, action yamlNemesisAction, rng *rand.Rand) string {
+	links := rt.clientLinkSnap()
+	n := 0
+	var notes []string
+	profile := faultProfile(action)
+	for _, l := range links {
+		if l.To != idx {
+			continue
+		}
+		n++
+		if err := applyLink(l.Link, profile, rng); err != nil {
+			notes = append(notes, err.Error())
+		}
+	}
+	if n == 0 {
+		notes = append(notes, "no client link")
+	}
+	return strings.Join(notes, " ")
+}
+
+func (y *YAMLAdapter) partitionHalves(rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand) ([]string, string) {
+	n := len(rt.Nodes)
+	minor := pickMinority(rng, n)
+	if len(minor) == 0 {
+		return nil, "skipped single node"
+	}
+	minorSet := map[int]struct{}{}
+	for _, i := range minor {
+		minorSet[i] = struct{}{}
+	}
+	var majority []int
+	for i := 0; i < n; i++ {
+		if _, ok := minorSet[i]; !ok {
+			majority = append(majority, i)
+		}
+	}
+	slices.Sort(minor)
+	links := rt.peerLinkSnap()
+	profile := faultProfile(action)
+	var notes []string
+	applied := 0
+	for _, l := range links {
+		if !partitionLink(l, minorSet, action.Direction) {
+			continue
+		}
+		if l.From < 0 && !setHas(minorSet, l.To) {
+			match := func(tag int, known bool) bool {
+				if !known {
+					return false
+				}
+				_, ok := minorSet[tag]
+				return ok
+			}
+			if action.Mode == "reset" {
+				l.Link.CutWhere(match)
+			} else if err := l.Link.ApplyWhere(match, profile); err != nil {
+				notes = append(notes, err.Error())
+				continue
+			}
+			applied++
+			continue
+		}
+		if err := applyLink(l.Link, profile, rng); err != nil {
+			notes = append(notes, err.Error())
+			continue
+		}
+		applied++
+	}
+	detail := fmt.Sprintf("minority=%s majority=%s links=%d", nodeList(minor), nodeList(majority), applied)
+	if len(notes) > 0 {
+		detail += " " + strings.Join(notes, " ")
+	}
+	names := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		names = append(names, nodeName(i))
+	}
+	return names, detail
+}
+
+// cutLink faults only the peer proxy path between from and to.
+// direction both cuts from->to and to->from. outbound cuts from->to.
+// inbound cuts to->from. Every other peer link and every client link stays up,
+// so with three nodes the third node is still a bridge.
+// Fewer than two nodes records "skipped single node". No selectable peer
+// proxy records "no peer links". Both are non-firing for nemesisActionFired.
+func (y *YAMLAdapter) cutLink(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand) ([]string, string) {
+	n := len(rt.Nodes)
+	if n < 2 {
+		return nil, "skipped single node"
+	}
+	from, to, err := y.cutEndpoints(t, action, n, rng)
+	if err != nil {
+		return nil, "error=" + err.Error()
+	}
+	targets := []string{nodeName(from), nodeName(to)}
+	pair := nodeName(from) + "->" + nodeName(to)
+	links := rt.peerLinkSnap()
+	if len(links) == 0 {
+		return targets, pair + " no peer links"
+	}
+	dir := action.Direction
+	if dir == "" {
+		dir = "both"
+	}
+	var want [][2]int
+	switch dir {
+	case "outbound":
+		want = [][2]int{{from, to}}
+	case "inbound":
+		want = [][2]int{{to, from}}
+	default:
+		want = [][2]int{{from, to}, {to, from}}
+	}
+	profile := faultProfile(action)
+	var notes []string
+	applied := 0
+	for _, w := range want {
+		if y.applyCutPair(rt, links, w[0], w[1], action, profile, rng, &notes) {
+			applied++
+		}
+	}
+	if applied == 0 && len(notes) == 0 {
+		notes = append(notes, "no peer links")
+	}
+	if len(notes) == 0 {
+		return targets, pair
+	}
+	return targets, pair + " " + strings.Join(notes, " ")
+}
+
+// cutEndpoints resolves from, then to, and keeps them different.
+// A random endpoint draws on rng and skips the other end once that end is known.
+func (y *YAMLAdapter) cutEndpoints(t *BaseTrial, action yamlNemesisAction, n int, rng *rand.Rand) (from, to int, err error) {
+	fromSpec := strings.TrimSpace(action.From)
+	toSpec := strings.TrimSpace(action.To)
+	if fromSpec == "" {
+		fromSpec = "random"
+	}
+	if toSpec == "" {
+		toSpec = "random"
+	}
+	toRandom := toSpec == "random"
+	if !toRandom {
+		to, err = y.resolveCutSpec(t, action, toSpec, n)
+		if err != nil {
+			return -1, -1, err
+		}
+	}
+	if fromSpec == "random" {
+		avoid := -1
+		if !toRandom {
+			avoid = to
+		}
+		from = pickOtherNode(rng, n, avoid)
+	} else {
+		from, err = y.resolveCutSpec(t, action, fromSpec, n)
+		if err != nil {
+			return -1, -1, err
+		}
+	}
+	if toRandom {
+		to = pickOtherNode(rng, n, from)
+	}
+	if from == to {
+		return from, to, fmt.Errorf("from equals to")
+	}
+	return from, to, nil
+}
+
+func (y *YAMLAdapter) resolveCutSpec(t *BaseTrial, action yamlNemesisAction, spec string, n int) (int, error) {
+	if spec == "leader" {
+		file := action.NodeFile
+		if strings.TrimSpace(file) == "" {
+			file = y.cfg.Nemesis.NodeFile
+		}
+		idx, err := readNodeFile(expandTemplates(file, y.vars(t, "")))
+		if err != nil {
+			return -1, err
+		}
+		if idx < 0 || idx >= n {
+			return -1, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+		}
+		return idx, nil
+	}
+	idx, err := parseNodeRef(spec)
+	if err != nil {
+		return -1, err
+	}
+	if idx < 0 || idx >= n {
+		return -1, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+	}
+	return idx, nil
+}
+
+// pickOtherNode draws an index in [0, n). avoid < 0 draws any index.
+// Otherwise the draw is uniform over the other n-1 indexes.
+func pickOtherNode(rng *rand.Rand, n, avoid int) int {
+	if n <= 1 || rng == nil {
+		if avoid == 0 && n > 1 {
+			return 1
+		}
+		return 0
+	}
+	if avoid < 0 || avoid >= n {
+		return rng.Intn(n)
+	}
+	idx := rng.Intn(n - 1)
+	if idx >= avoid {
+		idx++
+	}
+	return idx
+}
+
+// applyCutPair faults the directed peer path src->dst.
+// per_pair has its own proxy.Link. per_node_owned tags sockets on the shared
+// inbound proxy and faults only src. A shared proxy without tags cannot name
+// one pair, so it is left untouched.
+func (y *YAMLAdapter) applyCutPair(rt *topologyRuntime, links []*topologyLink, src, dst int, action yamlNemesisAction, profile proxy.FaultProfile, rng *rand.Rand, notes *[]string) bool {
+	for _, l := range links {
+		if l.From == src && l.To == dst {
+			if err := applyLink(l.Link, profile, rng); err != nil {
+				*notes = append(*notes, "error="+err.Error())
+				return false
+			}
+			return true
+		}
+	}
+	if rt.ProxyMode != "per_node_owned" {
+		return false
+	}
+	for _, l := range links {
+		if l.From >= 0 || l.To != dst {
+			continue
+		}
+		l.Link.SetRand(deriveRand(rng))
+		match := func(tag int, known bool) bool { return known && tag == src }
+		// ModeReset on the shared proxy has to refuse one source. ApplyWhere
+		// only overlays a profile and does not refuse new dials, so reset uses
+		// CutWhere. blackhole and degraded stay on the overlay so other sources
+		// keep the healthy link profile. Heal (Apply healthy, both directions)
+		// clears the refuse set, the overlay, and dirty blackhole sockets.
+		if action.Mode == "reset" {
+			l.Link.CutWhere(match)
+			return true
+		}
+		if err := l.Link.ApplyWhere(match, profile); err != nil {
+			*notes = append(*notes, "error="+err.Error())
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+func partitionLink(l *topologyLink, minority map[int]struct{}, direction string) bool {
+	if l == nil || l.Link == nil || l.Kind == "client" {
+		return false
+	}
+	if direction == "" {
+		direction = "both"
+	}
+	fromMin := setHas(minority, l.From)
+	toMin := setHas(minority, l.To)
+	if l.From < 0 {
+		switch direction {
+		case "outbound":
+			return !toMin
+		case "inbound":
+			return toMin
+		default:
+			return true
+		}
+	}
+	cross := fromMin != toMin
+	if !cross {
+		return false
+	}
+	switch direction {
+	case "inbound":
+		return toMin
+	case "outbound":
+		return fromMin
+	default:
+		return true
+	}
+}
+
+func setHas(m map[int]struct{}, i int) bool {
+	_, ok := m[i]
+	return ok
+}
+
+func nodeList(idx []int) string {
+	if len(idx) == 0 {
+		return "-"
+	}
+	names := make([]string, len(idx))
+	for i, n := range idx {
+		names[i] = nodeName(n)
+	}
+	return strings.Join(names, ",")
+}
+
+func classifyLinks(links []*topologyLink, idx int, direction string) (apply, sourceCut []*topologyLink) {
+	if direction == "" {
+		direction = "both"
+	}
+	for _, l := range links {
+		if l == nil || l.Link == nil || l.Kind == "client" {
+			continue
+		}
+		switch direction {
+		case "inbound":
+			if l.To == idx {
+				apply = append(apply, l)
+			}
+		case "outbound":
+			if l.From == idx {
+				apply = append(apply, l)
+			} else if l.From < 0 && l.To != idx {
+				sourceCut = append(sourceCut, l)
+			}
+		default:
+			if l.From == idx || l.To == idx {
+				apply = append(apply, l)
+			} else if l.From < 0 && l.To != idx {
+				sourceCut = append(sourceCut, l)
+			}
+		}
+	}
+	return apply, sourceCut
+}
+
+func (rt *topologyRuntime) peerLinkSnap() []*topologyLink {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make([]*topologyLink, 0, len(rt.Links))
+	for _, l := range rt.Links {
+		if l != nil && l.Link != nil && l.Kind != "client" {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+func (rt *topologyRuntime) clientLinkSnap() []*topologyLink {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make([]*topologyLink, 0, len(rt.ClientLinks))
+	for _, l := range rt.ClientLinks {
+		if l != nil && l.Link != nil {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+func (y *YAMLAdapter) nemesisHealAll(rt *topologyRuntime) {
+	links := append(rt.peerLinkSnap(), rt.clientLinkSnap()...)
+	healthy := proxy.FaultProfile{Mode: proxy.ModeHealthy, Direction: proxy.DirBoth}
+	for _, l := range links {
+		_ = l.Link.Apply(healthy, nil)
+		rt.mu.Lock()
+		l.cut = false
+		l.cutFrom = nil
+		rt.mu.Unlock()
+	}
+}
+
+func (y *YAMLAdapter) nemesisRecover(t *BaseTrial, rt *topologyRuntime, origin time.Time) {
+	y.nemesisHealAll(rt)
+	y.nemesisUnpauseAll(rt)
+	notes := y.nemesisRestartDead(t, rt)
+	detail := "recovery"
+	if notes != "" {
+		detail += " " + notes
+	}
+	rt.recordNemesis(origin, NemesisEvent{Action: "heal_all", Details: detail})
+}
+
+func (y *YAMLAdapter) nemesisUnpauseAll(rt *topologyRuntime) {
+	rt.mu.Lock()
+	var cmds []*exec.Cmd
+	for _, n := range rt.Nodes {
+		if n == nil || !n.paused {
+			continue
+		}
+		n.pauseGen++
+		n.paused = false
+		if n.cmd != nil && n.cmd.Process != nil {
+			cmds = append(cmds, n.cmd)
+		}
+	}
+	rt.mu.Unlock()
+	for _, cmd := range cmds {
+		_ = cmd.Process.Signal(syscall.SIGCONT)
+	}
+}
+
+func (y *YAMLAdapter) nemesisRestartDead(t *BaseTrial, rt *topologyRuntime) string {
+	var notes []string
+	for i := range rt.Nodes {
+		if !y.nodeNeedsRestart(rt, i) {
+			continue
+		}
+		if err := y.restartNode(rt, i, 0, true); err != nil {
+			notes = append(notes, fmt.Sprintf("%s: %s", nodeName(i), err.Error()))
+		}
+	}
+	return strings.Join(notes, " ")
+}
+func (y *YAMLAdapter) killNodeLater(t *BaseTrial, rt *topologyRuntime, idx int, delay time.Duration) string {
+	gen, err := y.killNode(rt, idx)
+	if err != nil {
+		return "error=" + err.Error()
+	}
+	if delay <= 0 {
+		if err := y.restartNode(rt, idx, gen, false); err != nil {
+			return "error=" + err.Error()
+		}
+		return "restarted"
+	}
+	timer := time.AfterFunc(delay, func() {
+		rt.mu.Lock()
+		stopped := rt.Stopped
+		rt.mu.Unlock()
+		if stopped {
+			return
+		}
+		_ = y.restartNode(rt, idx, gen, false)
+	})
+	rt.mu.Lock()
+	if rt.Stopped {
+		rt.mu.Unlock()
+		timer.Stop()
+		return "restart_in=" + delay.String()
+	}
+	rt.restarts = append(rt.restarts, timer)
+	rt.mu.Unlock()
+	return "restart_in=" + delay.String()
+}
+func (y *YAMLAdapter) pauseNodeFor(rt *topologyRuntime, idx int, d time.Duration) string {
+	rt.mu.Lock()
+	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
+		rt.mu.Unlock()
+		return "error=no node"
+	}
+	n := rt.Nodes[idx]
+	cmd := n.cmd
+	if cmd == nil || cmd.Process == nil {
+		rt.mu.Unlock()
+		return "error=no process"
+	}
+	n.pauseGen++
+	gen := n.pauseGen
+	n.paused = true
+	rt.mu.Unlock()
+	if err := cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+		rt.mu.Lock()
+		if n.pauseGen == gen {
+			n.paused = false
+		}
+		rt.mu.Unlock()
+		return "error=" + err.Error()
+	}
+	time.AfterFunc(d, func() {
+		y.contNode(rt, idx, gen)
+	})
+	return ""
+}
+func (y *YAMLAdapter) nemesisReady(t *BaseTrial, rt *topologyRuntime) {
+	timeout := parseYAMLDuration(y.cfg.Topology.Ready.Timeout, 5*time.Second)
+	deadline := time.Now().Add(timeout)
+	ok := true
+	var failed []string
+	for i := range rt.Nodes {
+		if y.waitNodeReadyAlive(t, rt, i, deadline) {
+			continue
+		}
+		ok = false
+		failed = append(failed, nodeName(i))
+	}
+	rt.mu.Lock()
+	if rt.Nemesis == nil {
+		rt.Nemesis = &nemesisRun{}
+	}
+	rt.Nemesis.ReadyOK = ok
+	if !ok {
+		rt.Nemesis.Err = "nodes not ready after quiet_period: " + strings.Join(failed, ",")
+	}
+	rt.mu.Unlock()
+}

@@ -26,10 +26,10 @@ jobs:
     - name: Run go vet
       run: go vet ./...
 
-    # Unit tests only. Tests that need a real Dagu/rqlited binary skip when
-    # those binaries are not on PATH (needDagu / ResolveBinary).
+    # Unit tests. YAML scenarios that need a real target binary skip when
+    # that binary is not on PATH (ResolveBinary).
     - name: Run unit tests
-      run: go test -v -race -coverprofile=coverage.txt -covermode=atomic
+      run: go test -v -race -coverprofile=coverage.txt -covermode=atomic ./...
 
     - name: Upload coverage
       uses: codecov/codecov-action@v3

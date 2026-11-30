@@ -6,6 +6,7 @@ package main
 
 import (
 	"bufio"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -18,6 +19,10 @@ func main() {
 		os.Exit(2)
 	}
 	dir := os.Args[1]
+	if dir == "-version" || dir == "--version" {
+		fmt.Println("hold-test")
+		return
+	}
 	_ = os.MkdirAll(dir, 0o755)
 
 	if len(os.Args) >= 3 && os.Args[2] == "never" {

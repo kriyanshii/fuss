@@ -183,6 +183,31 @@ func TestCheckSet(t *testing.T) {
 	}
 }
 
+func TestCheckSetInfoPutAfterAck(t *testing.T) {
+	ops := []OpRecord{
+		{Op: OpPut, Key: "k", Value: "v0", CallNS: 1, ReturnNS: 5, Status: StatusOK},
+		{Op: OpPut, Key: "k", Value: "v1", CallNS: 10, ReturnNS: 20, Status: StatusOK},
+		{Op: OpPut, Key: "k", Value: "v2", CallNS: 15, ReturnNS: 25, Status: StatusInfo},
+	}
+	if kind, reason := CheckSet(ops, []Observation{{Key: "k", Value: "v2", Status: StatusOK}}); kind != "pass" {
+		t.Fatalf("info value: %s %s", kind, reason)
+	}
+	if kind, reason := CheckSet(ops, []Observation{{Key: "k", Value: "v1", Status: StatusOK}}); kind != "pass" {
+		t.Fatalf("acked value: %s %s", kind, reason)
+	}
+	kind, reason := CheckSet(ops, []Observation{{Key: "k", Value: "v0", Status: StatusOK}})
+	if kind != "fail" || !strings.Contains(reason, "v1") {
+		t.Fatalf("older value: %s %s", kind, reason)
+	}
+	early := []OpRecord{
+		{Op: OpPut, Key: "k", Value: "v2", CallNS: 1, ReturnNS: 8, Status: StatusInfo},
+		{Op: OpPut, Key: "k", Value: "v1", CallNS: 10, ReturnNS: 20, Status: StatusOK},
+	}
+	if kind, reason := CheckSet(early, []Observation{{Key: "k", Value: "v2", Status: StatusOK}}); kind != "fail" {
+		t.Fatalf("info finished before ack started: %s %s", kind, reason)
+	}
+}
+
 func TestCheckEventually(t *testing.T) {
 	ops := []OpRecord{
 		{Process: 1, Op: OpGet, CallNS: 50, Status: StatusOK},

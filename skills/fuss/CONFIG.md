@@ -177,7 +177,9 @@ even when the status is 2xx: a non-empty string, any finite number, true,
 a non-empty array, or a non-empty object. A missing path, null, `""`, or
 false is not an error. `info_on_error_contains` is an optional list of
 substrings. When one matches that error text, the call is `info` instead
-of `fail`.
+of `fail`. A 5xx on `put` or `cas` is `info`: the server failed after
+receiving the request and the write may have committed. A 4xx on `put`
+or `cas` is `fail`. A 4xx or 5xx on `get` is `fail`.
 
 Example:
 

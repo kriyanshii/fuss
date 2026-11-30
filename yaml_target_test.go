@@ -293,6 +293,102 @@ func TestConsulYAMLLoads(t *testing.T) {
 	}
 }
 
+func TestOpenBaoYAMLLoads(t *testing.T) {
+	forward, err := LoadYAMLTarget("examples/openbao/openbao-forward.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	noStandby, err := LoadYAMLTarget("examples/openbao/openbao-no-standby.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forward.cfg.Name != "openbao-forward" || noStandby.cfg.Name != "openbao-no-standby" {
+		t.Fatalf("names %s %s", forward.cfg.Name, noStandby.cfg.Name)
+	}
+	for _, a := range []*YAMLAdapter{forward, noStandby} {
+		topo := a.cfg.Topology
+		if topo.Nodes != 3 || !topo.ClientViaProxy || !topo.Peers.ViaProxy || topo.Peers.PortName != "cluster" || topo.ProxyMode != "per_node_owned" {
+			t.Fatalf("%s topology %+v", a.cfg.Name, topo)
+		}
+		if len(topo.Ports.Names) != 1 || topo.Ports.Names[0] != "cluster" {
+			t.Fatalf("%s ports %+v", a.cfg.Name, topo.Ports.Names)
+		}
+		ready := strings.Join(topo.Ready.Command, " ")
+		if !strings.Contains(ready, "/v1/sys/health?standbyok=true") || topo.Ready.Contains != "initialized" {
+			t.Fatalf("%s ready %v contains %q", a.cfg.Name, topo.Ready.Command, topo.Ready.Contains)
+		}
+		if !strings.Contains(strings.Join(topo.Start, " "), "examples/openbao/start-node.sh") {
+			t.Fatalf("%s start %v", a.cfg.Name, topo.Start)
+		}
+		w := a.cfg.Workload
+		if w.Driver != "http_kv" || w.Workers != 4 || w.Rate != 20 || w.Keyspace != 3 || w.timeout != 2000*time.Millisecond || w.Targets != "${client_addrs}" {
+			t.Fatalf("%s workload %+v timeout %s", a.cfg.Name, w, w.timeout)
+		}
+		if w.Put.Method != "POST" || w.Put.URL != "http://${target}/v1/secret/data/${key}" || w.Put.Body != `{"data":{"v":"${value}"}}` || w.Put.Headers["X-Vault-Token"] != "fuss-root-token" || strings.Join(w.Put.ErrorFrom, ",") != "errors" {
+			t.Fatalf("%s put %+v", a.cfg.Name, w.Put)
+		}
+		if w.Get.Method != "GET" || w.Get.URL != "http://${target}/v1/secret/data/${key}" || w.Get.ValueFrom != "data.data.v" || w.Get.Headers["X-Vault-Token"] != "fuss-root-token" || strings.Join(w.Get.ErrorFrom, ",") != "errors" {
+			t.Fatalf("%s get %+v", a.cfg.Name, w.Get)
+		}
+		n := a.cfg.Nemesis
+		if n.warmup != 4*time.Second || n.duration != 25*time.Second || n.interval != 3*time.Second || n.quiet != 6*time.Second {
+			t.Fatalf("%s nemesis warmup %s duration %s interval %s quiet %s", a.cfg.Name, n.warmup, n.duration, n.interval, n.quiet)
+		}
+		if len(n.Actions) != 6 {
+			t.Fatalf("%s actions %d", a.cfg.Name, len(n.Actions))
+		}
+		got := make([]string, len(n.Actions))
+		for i, act := range n.Actions {
+			got[i] = fmt.Sprintf("%s from=%s to=%s target=%s mode=%s dir=%s flow=%s weight=%d restart=%s pause=%s", act.Type, act.From, act.To, act.Target, act.Mode, act.Direction, act.Flow, act.Weight, act.RestartDelay, act.PauseDuration)
+		}
+		want := []string{
+			"cut_link from=random to=random target= mode=blackhole dir=both flow=both weight=3 restart= pause=",
+			"cut_link from=random to=random target= mode=blackhole dir=outbound flow=both weight=2 restart= pause=",
+			"isolate_node from= to= target=random mode=blackhole dir=both flow=both weight=3 restart= pause=",
+			"kill_node from= to= target=random mode= dir= flow= weight=2 restart=2s pause=",
+			"pause_node from= to= target=random mode= dir= flow= weight=2 restart= pause=2s",
+			"heal_all from= to= target= mode= dir= flow= weight=2 restart= pause=",
+		}
+		if strings.Join(got, "\n") != strings.Join(want, "\n") {
+			t.Fatalf("%s actions\n%s", a.cfg.Name, strings.Join(got, "\n"))
+		}
+		p := a.cfg.Properties
+		if len(p.Always) != 2 || p.Always[0].Name != "porcupine" || p.Always[0].Porcupine.timeout != 10*time.Second || p.Always[1].Name != "set" {
+			t.Fatalf("%s always %+v", a.cfg.Name, p.Always)
+		}
+		if len(p.Eventually) != 1 || p.Eventually[0].Name != "eventually_available" || p.Eventually[0].Eventually.N != 5 {
+			t.Fatalf("%s eventually %+v", a.cfg.Name, p.Eventually)
+		}
+		if len(p.Sometimes) != 5 {
+			t.Fatalf("%s sometimes %d", a.cfg.Name, len(p.Sometimes))
+		}
+		wantSometimes := []string{
+			"fault_during_inflight",
+			"info_ops_observed",
+			"fault_action_fired_cut_link",
+			"fault_action_fired_isolate_node",
+			"fault_action_fired_kill_node",
+		}
+		for i, name := range wantSometimes {
+			if p.Sometimes[i].Name != name || p.Sometimes[i].MinHits != 1 {
+				t.Fatalf("%s sometimes[%d] %+v", a.cfg.Name, i, p.Sometimes[i])
+			}
+		}
+		if p.Sometimes[2].FaultActionFired.Action != "cut_link" || p.Sometimes[3].FaultActionFired.Action != "isolate_node" || p.Sometimes[4].FaultActionFired.Action != "kill_node" {
+			t.Fatalf("%s fault actions %+v", a.cfg.Name, p.Sometimes)
+		}
+	}
+	if forward.cfg.Topology.Start[len(forward.cfg.Topology.Start)-1] != "forward" {
+		t.Fatalf("forward mode %v", forward.cfg.Topology.Start)
+	}
+	if noStandby.cfg.Topology.Start[len(noStandby.cfg.Topology.Start)-1] != "no-standby" {
+		t.Fatalf("no-standby mode %v", noStandby.cfg.Topology.Start)
+	}
+	if strings.Join(forward.cfg.Topology.Start[:len(forward.cfg.Topology.Start)-1], "\n") != strings.Join(noStandby.cfg.Topology.Start[:len(noStandby.cfg.Topology.Start)-1], "\n") {
+		t.Fatal("start arguments drifted")
+	}
+}
+
 func TestSeaweedfsYAMLLoads(t *testing.T) {
 	a, err := LoadYAMLTarget("examples/seaweedfs/seaweedfs.yaml")
 	if err != nil {

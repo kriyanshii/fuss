@@ -1,0 +1,115 @@
+# OpenBao v2.7+ Raft cluster. API is plaintext on ${client_port}. Cluster
+# traffic is TLS on ${port_cluster}; the L4 peer proxy relays it unchanged.
+# cluster_addr is this node's peer proxy. api_addr is this node's client proxy.
+# Listener consistency_missing_header_forward sends header-less reads to the
+# active node. Not run in CI.
+name: openbao-forward
+binary:
+  default: bao
+  extra: ["./examples/openbao/bao"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [cluster]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: cluster
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/openbao/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_cluster}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "${client_addr_0}"
+    - "${client_addr_1}"
+    - "${client_addr_2}"
+    - forward
+  ready:
+    command:
+      - /bin/sh
+      - -c
+      - curl -sf "http://127.0.0.1:${client_port}/v1/sys/health?standbyok=true"
+    contains: initialized
+    timeout: 45s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 6s
+  actions:
+    - type: cut_link
+      mode: blackhole
+      direction: both
+      weight: 3
+    - type: cut_link
+      mode: blackhole
+      direction: outbound
+      weight: 2
+    - type: isolate_node
+      target: random
+      mode: blackhole
+      weight: 3
+    - type: kill_node
+      target: random
+      restart_delay: 2s
+      weight: 2
+    - type: pause_node
+      target: random
+      pause_duration: 2s
+      weight: 2
+    - type: heal_all
+      weight: 2
+workload:
+  driver: http_kv
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${client_addrs}"
+  put:
+    method: POST
+    url: "http://${target}/v1/secret/data/${key}"
+    headers:
+      X-Vault-Token: fuss-root-token
+      Content-Type: application/json
+    body: '{"data":{"v":"${value}"}}'
+    error_from: [errors]
+  get:
+    method: GET
+    url: "http://${target}/v1/secret/data/${key}"
+    headers:
+      X-Vault-Token: fuss-root-token
+    value_from: data.data.v
+    error_from: [errors]
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - info_ops_observed: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: cut_link
+      min_hits: 1
+    - fault_action_fired:
+        action: isolate_node
+      min_hits: 1
+    - fault_action_fired:
+        action: kill_node
+      min_hits: 1

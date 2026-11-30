@@ -53,7 +53,7 @@ The workload uses the filer file API. `/kv/${key}` is a path. It is not the file
 | Write | `PUT /kv/${key}` with the plain value as the body. A stored file is HTTP 201. |
 | Read | `GET /kv/${key}`. The body is the file bytes, so the get has no `value_from`. |
 
-A missing path is HTTP 404 (`ErrNotFound` in `GetOrHeadHandler`). `http_kv` records that get as `ok` with an empty value. Any other 4xx or 5xx is `fail`.
+A missing path is HTTP 404 (`ErrNotFound` in `GetOrHeadHandler`). `http_kv` records that get as `ok` with an empty value. Any other 4xx or 5xx on get is `fail`. A 5xx on put is `info`. A 4xx on put is `fail`.
 
 `eventually_available` takes `n`, not `consecutive_ok`. `n: 5` is the quiet-window streak of `ok` operations. `rate: 20` is the same pace as the other `http_kv` examples.
 

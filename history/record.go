@@ -84,14 +84,19 @@ func (l *Log) Snapshot() []OpRecord {
 
 // ClassifyHTTP maps a completed HTTP response to a history status.
 // 2xx is ok. A GET 404 is a completed read of absence (ok, absent), not a
-// rejected write. Other 4xx and 5xx are fail: the server refused the call.
-// Anything else is indeterminate.
+// rejected write. A 5xx on put or cas is info: the server failed after
+// receiving the request and the write may have committed. A 4xx on put or
+// cas is fail, rejected before commit. A 4xx or 5xx on get is fail: a
+// failed read does not change state. Anything else is indeterminate.
 func ClassifyHTTP(op string, code int) (status string, absent bool) {
 	if code >= 200 && code < 300 {
 		return StatusOK, false
 	}
 	if op == OpGet && code == http.StatusNotFound {
 		return StatusOK, true
+	}
+	if (op == OpPut || op == OpCas) && code >= 500 && code < 600 {
+		return StatusInfo, false
 	}
 	if code >= 400 && code < 600 {
 		return StatusFail, false

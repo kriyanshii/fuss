@@ -497,7 +497,10 @@ type httpCall struct {
 const httpRedirectHops = 5
 
 // applyHTTPOp maps transport errors (timeout, EOF, reset, refused) to info
-// and a received status line through ClassifyHTTP.
+// and a received status line through ClassifyHTTP. A 5xx on put or cas is
+// info there, so a Raft server that answers 500 after the write may have
+// committed is not recorded as a definite failure. info_on_error_contains
+// still applies to a 2xx body; a 5xx put or cas is already info.
 func applyHTTPOp(ctx context.Context, client *http.Client, method, url, body, op string) (status, value string, absent bool) {
 	return applyHTTPCall(ctx, client, httpCall{Method: method, URL: url, Body: body}, op)
 }

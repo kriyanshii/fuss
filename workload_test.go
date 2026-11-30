@@ -36,6 +36,9 @@ func TestHTTPKVStatusMapping(t *testing.T) {
 	mux.HandleFunc("/fail", func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "no", http.StatusInternalServerError)
 	})
+	mux.HandleFunc("/reject", func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no", http.StatusBadRequest)
+	})
 	mux.HandleFunc("/hang", func(w http.ResponseWriter, r *http.Request) {
 		<-r.Context().Done()
 	})
@@ -56,8 +59,20 @@ func TestHTTPKVStatusMapping(t *testing.T) {
 		t.Fatalf("get 404: %s absent=%v", status, absent)
 	}
 	status, _, _ = applyHTTPOp(context.Background(), client, http.MethodPut, srv.URL+"/fail", "v", history.OpPut)
-	if status != history.StatusFail {
+	if status != history.StatusInfo {
 		t.Fatalf("put 500: %s", status)
+	}
+	status, _, _ = applyHTTPOp(context.Background(), client, http.MethodPost, srv.URL+"/fail", "v", history.OpCas)
+	if status != history.StatusInfo {
+		t.Fatalf("cas 500: %s", status)
+	}
+	status, _, _ = applyHTTPOp(context.Background(), client, http.MethodGet, srv.URL+"/fail", "", history.OpGet)
+	if status != history.StatusFail {
+		t.Fatalf("get 500: %s", status)
+	}
+	status, _, _ = applyHTTPOp(context.Background(), client, http.MethodPut, srv.URL+"/reject", "v", history.OpPut)
+	if status != history.StatusFail {
+		t.Fatalf("put 400: %s", status)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
 	defer cancel()

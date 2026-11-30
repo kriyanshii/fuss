@@ -312,8 +312,9 @@ func LatestOK(ops []OpRecord) map[string]OpRecord {
 }
 
 // CheckSet fails when a definitive read-back does not show the latest
-// acknowledged value. A later info write may have overwritten it; an absent
-// read cannot, because info puts do not delete.
+// acknowledged value. An info put or cas that returned after that write
+// started may have committed over it. An older value, or an absent read,
+// is still a lost write: an info put does not delete.
 func CheckSet(ops []OpRecord, obs []Observation) (kind, reason string) {
 	latest := LatestOK(ops)
 	if len(latest) == 0 {
@@ -349,6 +350,10 @@ func CheckSet(ops []OpRecord, obs []Observation) (kind, reason string) {
 	return "pass", ""
 }
 
+// infoCouldOverwrite reports whether an indeterminate put or cas of value
+// returned after the latest acknowledged write of key started. That call
+// may have committed and replaced the acknowledged value. An info write
+// that finished before the acknowledged write started cannot.
 func infoCouldOverwrite(ops []OpRecord, key, value string, latest OpRecord) bool {
 	for _, op := range ops {
 		if op.Key != key || op.Status != StatusInfo {
@@ -357,7 +362,7 @@ func infoCouldOverwrite(ops []OpRecord, key, value string, latest OpRecord) bool
 		if op.Op != OpPut && op.Op != OpCas {
 			continue
 		}
-		if op.Value == value && op.CallNS >= latest.CallNS {
+		if op.Value == value && op.ReturnNS > latest.CallNS {
 			return true
 		}
 	}

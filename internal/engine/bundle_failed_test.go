@@ -28,20 +28,23 @@ func TestFailedBundleSeedDir(t *testing.T) {
 }
 
 func TestSaveFailedBundleFlags(t *testing.T) {
-	if err := validateBundleFlags("/a", "/b", "", 1); err == nil || !strings.Contains(err.Error(), "cannot be set together") {
+	if err := validateBundleFlags("/a", "/b", "", "", 1); err == nil || !strings.Contains(err.Error(), "cannot be set together") {
 		t.Fatal(err)
 	}
-	if err := validateBundleFlags("/a", "", "/r", 1); err == nil {
+	if err := validateBundleFlags("/a", "", "/r", "", 1); err == nil {
 		t.Fatal("save-bundle with replay-bundle was accepted")
 	}
-	if err := validateBundleFlags("", "/b", "/r", 1); err == nil {
+	if err := validateBundleFlags("", "/b", "/r", "", 1); err == nil {
 		t.Fatal("save-failed-bundle with replay-bundle was accepted")
 	}
-	err := validateBundleFlags("/a", "", "", 3)
+	if err := validateBundleFlags("/a", "", "", "/s", 1); err == nil || !strings.Contains(err.Error(), "-shrink-bundle") {
+		t.Fatal(err)
+	}
+	err := validateBundleFlags("/a", "", "", "", 3)
 	if err == nil || err.Error() != "-save-bundle records one seed; -n must be 1" {
 		t.Fatalf("save-bundle -n: %v", err)
 	}
-	if err := validateBundleFlags("", "/b", "", 10); err != nil {
+	if err := validateBundleFlags("", "/b", "", "", 10); err != nil {
 		t.Fatal(err)
 	}
 

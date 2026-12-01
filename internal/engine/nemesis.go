@@ -59,6 +59,9 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 	if !ok || rt == nil {
 		return fmt.Errorf("nemesis: topology is not running")
 	}
+	if fixed, ok := t.Data()["nemesis_fixed"].([]NemesisEvent); ok {
+		return y.runFixedNemesis(t, rt, rng, fixed)
+	}
 	spec := y.cfg.Nemesis
 	weights := make([]int, len(spec.Actions))
 	for i, a := range spec.Actions {
@@ -213,6 +216,154 @@ func (w *leaderWatch) finish() map[string][]string {
 		out[k] = append([]string(nil), v...)
 	}
 	return out
+}
+
+// runFixedNemesis fires events at their recorded timestamp_ns. The weighted
+// table is not drawn. warmup is already inside those timestamps. Recovery,
+// restarts, quiet_period, and the seeded workload still run.
+func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *rand.Rand, events []NemesisEvent) error {
+	rt.mu.Lock()
+	if rt.Nemesis == nil {
+		rt.Nemesis = &nemesisRun{}
+	}
+	rt.mu.Unlock()
+	origin := time.Now()
+	t.Data()["schedule_start"] = origin
+	if watch := y.startLeaderWatch(t); watch != nil {
+		defer func() {
+			t.Data()["leader_samples"] = watch.finish()
+		}()
+	}
+	var stop func()
+	if y.workloadActive() {
+		var err error
+		stop, err = y.startWorkload(t, rt, rng, origin)
+		if err != nil {
+			return err
+		}
+		defer stop()
+	}
+	spec := y.cfg.Nemesis
+	windowEnd := spec.warmup + spec.duration
+	quietStart, quietEnd := scheduleFixedNemesis(origin, windowEnd, spec.quiet, shrinkableFaults(events), func(ev NemesisEvent) {
+		y.replayNemesisEvent(t, rt, ev, rng, origin)
+	}, func() {
+		y.nemesisRecover(t, rt, origin)
+	}, func() {
+		if stop != nil {
+			stop()
+		}
+		y.nemesisReady(t, rt)
+	})
+	startNS := quietStart.Sub(origin).Nanoseconds()
+	endNS := quietEnd.Sub(origin).Nanoseconds()
+	if startNS < 0 {
+		startNS = 0
+	}
+	if endNS < startNS {
+		endNS = startNS
+	}
+	rt.mu.Lock()
+	rt.Nemesis.QuietStarted = quietStart
+	rt.Nemesis.QuietFinished = quietEnd
+	rt.Nemesis.QuietStartNS = startNS
+	rt.Nemesis.QuietEndNS = endNS
+	rt.Nemesis.Done = true
+	rt.mu.Unlock()
+	t.Data()["quiet_start_ns"] = startNS
+	t.Data()["quiet_end_ns"] = endNS
+	return nil
+}
+
+// replayNemesisEvent fires one recorded event at the nodes it names.
+// partition_halves uses the minority list in details. Other actions use
+// the recorded targets so a random draw is not repeated.
+func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev NemesisEvent, rng *rand.Rand, origin time.Time) {
+	action := y.actionForReplay(ev)
+	if ev.Action == "partition_halves" {
+		if minor, ok := minorityFromDetails(ev.Details); ok {
+			targets, details := y.partitionMinority(rt, action, rng, minor)
+			rt.recordNemesis(origin, NemesisEvent{
+				Action:    action.Type,
+				Targets:   targets,
+				Mode:      action.Mode,
+				Direction: action.Direction,
+				Flow:      action.Flow,
+				Details:   actionDetails(action, details),
+			})
+			return
+		}
+	}
+	y.fireNemesis(t, rt, action, rng, origin)
+}
+
+func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
+	var found *yamlNemesisAction
+	for i := range y.cfg.Nemesis.Actions {
+		a := &y.cfg.Nemesis.Actions[i]
+		if a.Type != ev.Action {
+			continue
+		}
+		if found == nil {
+			found = a
+		}
+		if ev.Mode != "" && a.Mode == ev.Mode {
+			found = a
+			break
+		}
+	}
+	var match yamlNemesisAction
+	if found != nil {
+		match = *found
+	} else {
+		match = yamlNemesisAction{Type: ev.Action, Mode: ev.Mode, Direction: ev.Direction, Flow: ev.Flow}
+	}
+	if ev.Mode != "" {
+		match.Mode = ev.Mode
+	}
+	if ev.Direction != "" {
+		match.Direction = ev.Direction
+	}
+	if ev.Flow != "" {
+		match.Flow = ev.Flow
+	}
+	switch ev.Action {
+	case "cut_link":
+		if len(ev.Targets) >= 1 {
+			match.From = ev.Targets[0]
+		}
+		if len(ev.Targets) >= 2 {
+			match.To = ev.Targets[1]
+		}
+	default:
+		if len(ev.Targets) == 1 {
+			match.Target = ev.Targets[0]
+		}
+	}
+	return match
+}
+
+// minorityFromDetails reads "minority=node_0,node_1" from a partition event.
+func minorityFromDetails(details string) ([]int, bool) {
+	for _, field := range strings.Fields(details) {
+		rest, ok := strings.CutPrefix(field, "minority=")
+		if !ok {
+			continue
+		}
+		if rest == "" {
+			return nil, true
+		}
+		var idx []int
+		for _, name := range strings.Split(rest, ",") {
+			n, err := parseNodeRef(name)
+			if err != nil {
+				return nil, false
+			}
+			idx = append(idx, n)
+		}
+		return idx, true
+	}
+	return nil, false
 }
 
 func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand, origin time.Time) {
@@ -419,8 +570,11 @@ func (y *YAMLAdapter) isolateClient(rt *topologyRuntime, idx int, action yamlNem
 }
 
 func (y *YAMLAdapter) partitionHalves(rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand) ([]string, string) {
+	return y.partitionMinority(rt, action, rng, pickMinority(rng, len(rt.Nodes)))
+}
+
+func (y *YAMLAdapter) partitionMinority(rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand, minor []int) ([]string, string) {
 	n := len(rt.Nodes)
-	minor := pickMinority(rng, n)
 	if len(minor) == 0 {
 		return nil, "skipped single node"
 	}

@@ -466,6 +466,10 @@ type yamlControl struct {
 type YAMLAdapter struct {
 	path string
 	cfg  yamlTarget
+	// replaySchedule, when non-nil, is fired at each event's timestamp_ns
+	// instead of drawing from the weighted action table. An empty slice
+	// still runs warmup, recovery, and quiet_period.
+	replaySchedule *[]NemesisEvent
 }
 
 func LoadYAMLTarget(path string) (*YAMLAdapter, error) {

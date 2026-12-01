@@ -77,6 +77,9 @@ func (y *YAMLAdapter) Init(seed int64, dir, binaryPath string) (AdapterTrial, er
 		return nil, err
 	}
 	t.Data()["data_dir"] = dataDir
+	if y.replaySchedule != nil {
+		t.Data()["nemesis_fixed"] = append([]NemesisEvent(nil), (*y.replaySchedule)...)
+	}
 	return t, nil
 }
 func (y *YAMLAdapter) Start(at AdapterTrial, log *os.File) (*exec.Cmd, error) {

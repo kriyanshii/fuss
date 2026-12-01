@@ -584,3 +584,279 @@ func replaySavedBundle(dir string, json bool) int {
 	bundleRun.pinNode = adapter.isolatePinsNode()
 	return runAdapter(adapter, "", b.Seed, 1, true, "")
 }
+
+// shrinkableFaults is the event list ddmin may delete. The trailing recovery
+// heal_all always runs after the window, so it is not a candidate fault.
+func shrinkableFaults(events []NemesisEvent) []NemesisEvent {
+	var out []NemesisEvent
+	for _, ev := range events {
+		if ev.Action == "heal_all" && strings.Contains(ev.Details, "recovery") {
+			continue
+		}
+		out = append(out, ev)
+	}
+	return out
+}
+
+type shrinkObservation struct {
+	facts replayFacts
+	dir   string
+}
+
+type shrinkReport struct {
+	before int
+	after  int
+	trials int
+	kept   []NemesisEvent
+	out    string
+}
+
+type shrinkInput struct {
+	out          string
+	scenarioPath string
+	binaryPath   string
+	targetName   string
+	seed         int64
+	verdict      string
+	faults       []NemesisEvent
+}
+
+func loadNemesisEvents(dir string) ([]NemesisEvent, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "nemesis_events.json"))
+	if err != nil {
+		return nil, fmt.Errorf("shrink bundle: nemesis_events.json: %w", err)
+	}
+	var events []NemesisEvent
+	if err := json.Unmarshal(b, &events); err != nil {
+		return nil, fmt.Errorf("shrink bundle: nemesis_events.json: %w", err)
+	}
+	return events, nil
+}
+
+func shrinkSavedBundle(dir, out, targetFlag string, attempts int, json bool) int {
+	if attempts < 1 {
+		fatal(fmt.Errorf("-shrink-attempts must be at least 1"))
+	}
+	b, err := openReplayBundle(dir)
+	if err != nil {
+		fatal(err)
+	}
+	if b.Verdict == "" || b.Verdict == "PASS" {
+		fatal(fmt.Errorf("shrink bundle: verdict %q is not a failure", b.Verdict))
+	}
+	events, err := loadNemesisEvents(dir)
+	if err != nil {
+		fatal(err)
+	}
+	if out == "" {
+		out = dir + "-shrunk"
+	}
+	scenario := filepath.Join(dir, "scenario.yaml")
+	adapter, err := LoadYAMLTarget(scenario)
+	if err != nil {
+		fatal(err)
+	}
+	bin, source, err := adapter.ResolveBinary(targetFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fuss:", err)
+		return exitSetup
+	}
+	fmt.Fprintf(os.Stderr, "fuss: %s = %s (from %s)\n", adapter.Name(), bin, source)
+	jsonOut = json
+	in := shrinkInput{
+		out:          out,
+		scenarioPath: scenario,
+		binaryPath:   bin,
+		targetName:   b.Target.Name,
+		seed:         b.Seed,
+		verdict:      b.Verdict,
+		faults:       shrinkableFaults(events),
+	}
+	if in.targetName == "" {
+		in.targetName = adapter.Name()
+	}
+	rep, err := executeShrink(in, attempts, func(events []NemesisEvent) (string, shrinkObservation, error) {
+		return adapter.runShrinkTrial(b.Seed, bin, events)
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "fuss: shrink: %s\n", err)
+		return exitFail
+	}
+	printShrinkReport(rep)
+	return exitPass
+}
+
+func (y *YAMLAdapter) runShrinkTrial(seed int64, bin string, events []NemesisEvent) (string, shrinkObservation, error) {
+	cp := append([]NemesisEvent(nil), events...)
+	y.replaySchedule = &cp
+	defer func() { y.replaySchedule = nil }()
+	result, err := runAdapterTrial(y, seed, bin, true)
+	if result != nil && result.dir != "" && err != nil {
+		os.RemoveAll(result.dir)
+	}
+	if err != nil {
+		return "", shrinkObservation{}, err
+	}
+	return result.verdict, shrinkObservation{facts: collectReplayFacts(result, bin), dir: result.dir}, nil
+}
+
+func executeShrink(in shrinkInput, attempts int, run func([]NemesisEvent) (string, shrinkObservation, error)) (shrinkReport, error) {
+	kept, obs, trials, err := shrinkEvents(in.faults, attempts, in.verdict, run)
+	if obs.dir != "" {
+		defer os.RemoveAll(obs.dir)
+	}
+	if err != nil {
+		return shrinkReport{}, err
+	}
+	if err := writeReplayBundle(in.out, in.scenarioPath, in.binaryPath, in.targetName, in.seed, obs.facts); err != nil {
+		return shrinkReport{}, err
+	}
+	if obs.dir != "" {
+		if err := copyTrialLog(in.out, obs.dir); err != nil {
+			return shrinkReport{}, err
+		}
+	}
+	return shrinkReport{before: len(in.faults), after: len(kept), trials: trials, kept: kept, out: in.out}, nil
+}
+
+func shrinkEvents(faults []NemesisEvent, attempts int, verdict string, run func([]NemesisEvent) (string, shrinkObservation, error)) ([]NemesisEvent, shrinkObservation, int, error) {
+	ok, best, trials, err := shrinkTry(faults, attempts, verdict, run)
+	if err != nil {
+		dropShrinkDir(best)
+		return nil, shrinkObservation{}, trials, err
+	}
+	if !ok {
+		dropShrinkDir(best)
+		return nil, shrinkObservation{}, trials, fmt.Errorf("original schedule did not reproduce %s in %d attempts", verdict, attempts)
+	}
+	current := append([]NemesisEvent(nil), faults...)
+	gran := 2
+	for len(current) >= 2 {
+		parts := gran
+		if parts > len(current) {
+			parts = len(current)
+		}
+		chunks := splitFaults(current, parts)
+		accepted := false
+		for i := range chunks {
+			ok, got, n, err := shrinkTry(concatExcept(chunks, i), attempts, verdict, run)
+			trials += n
+			if err != nil {
+				dropShrinkDir(best)
+				dropShrinkDir(got)
+				return nil, shrinkObservation{}, trials, err
+			}
+			if !ok {
+				dropShrinkDir(got)
+				continue
+			}
+			dropShrinkDir(best)
+			current = concatExcept(chunks, i)
+			best = got
+			if gran > 2 {
+				gran--
+			}
+			accepted = true
+			break
+		}
+		if accepted {
+			continue
+		}
+		if parts >= len(current) {
+			break
+		}
+		gran *= 2
+	}
+	return current, best, trials, nil
+}
+
+func shrinkTry(events []NemesisEvent, attempts int, verdict string, run func([]NemesisEvent) (string, shrinkObservation, error)) (bool, shrinkObservation, int, error) {
+	var last shrinkObservation
+	ran := 0
+	var runErr error
+	for i := 0; i < attempts; i++ {
+		got, obs, err := run(append([]NemesisEvent(nil), events...))
+		ran++
+		if err != nil {
+			dropShrinkDir(obs)
+			runErr = err
+			continue
+		}
+		if got == verdict {
+			dropShrinkDir(last)
+			return true, obs, ran, nil
+		}
+		dropShrinkDir(last)
+		last = obs
+	}
+	if runErr != nil && last.facts.Verdict == "" && last.dir == "" {
+		return false, last, ran, runErr
+	}
+	return false, last, ran, nil
+}
+
+func dropShrinkDir(obs shrinkObservation) {
+	if obs.dir != "" {
+		os.RemoveAll(obs.dir)
+	}
+}
+
+func splitFaults(events []NemesisEvent, parts int) [][]NemesisEvent {
+	if parts < 1 {
+		parts = 1
+	}
+	if parts > len(events) {
+		parts = len(events)
+	}
+	n := len(events)
+	base := n / parts
+	extra := n % parts
+	out := make([][]NemesisEvent, 0, parts)
+	i := 0
+	for p := 0; p < parts; p++ {
+		sz := base
+		if p < extra {
+			sz++
+		}
+		if sz == 0 {
+			continue
+		}
+		out = append(out, events[i:i+sz])
+		i += sz
+	}
+	return out
+}
+
+func concatExcept(chunks [][]NemesisEvent, skip int) []NemesisEvent {
+	var out []NemesisEvent
+	for i, chunk := range chunks {
+		if i == skip {
+			continue
+		}
+		out = append(out, chunk...)
+	}
+	return out
+}
+
+func printShrinkReport(rep shrinkReport) {
+	say("shrunk %d faults -> %d faults in %d trials\n", rep.before, rep.after, rep.trials)
+	lines := make([]string, len(rep.kept))
+	for i, ev := range rep.kept {
+		lines[i] = formatShrinkEvent(ev)
+		say("  %s\n", lines[i])
+	}
+	say("wrote %s\n", rep.out)
+	emit(map[string]any{
+		"type":   "shrink",
+		"before": rep.before,
+		"after":  rep.after,
+		"trials": rep.trials,
+		"out":    rep.out,
+		"events": lines,
+	})
+}
+
+func formatShrinkEvent(ev NemesisEvent) string {
+	return fmt.Sprintf("%s targets=%s mode=%s direction=%s flow=%s",
+		ev.Action, strings.Join(ev.Targets, ","), ev.Mode, ev.Direction, ev.Flow)
+}

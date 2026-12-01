@@ -1,8 +1,10 @@
 package engine
 
 import (
+	"cmp"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"time"
 )
 
@@ -65,6 +67,40 @@ func scheduleNemesis(warmup, duration, interval, quiet time.Duration, fires int,
 		}
 	}
 	if wait := time.Until(window.Add(duration)); wait > 0 {
+		time.Sleep(wait)
+	}
+	if recover != nil {
+		recover()
+	}
+	quietStart = time.Now()
+	if quiet > 0 {
+		time.Sleep(quiet)
+	}
+	quietEnd = time.Now()
+	if ready != nil {
+		ready()
+	}
+	return quietStart, quietEnd
+}
+
+// scheduleFixedNemesis fires events at timestamp_ns from origin, then waits
+// until windowEnd (warmup plus duration) before recover, quiet, and ready.
+// Recovery is not one of events. The caller still runs it here.
+func scheduleFixedNemesis(origin time.Time, windowEnd, quiet time.Duration, events []NemesisEvent, fire func(NemesisEvent), recover func(), ready func()) (quietStart, quietEnd time.Time) {
+	ordered := append([]NemesisEvent(nil), events...)
+	slices.SortStableFunc(ordered, func(a, b NemesisEvent) int {
+		return cmp.Compare(a.TimestampNS, b.TimestampNS)
+	})
+	for _, ev := range ordered {
+		due := origin.Add(time.Duration(ev.TimestampNS))
+		if wait := time.Until(due); wait > 0 {
+			time.Sleep(wait)
+		}
+		if fire != nil {
+			fire(ev)
+		}
+	}
+	if wait := time.Until(origin.Add(windowEnd)); wait > 0 {
 		time.Sleep(wait)
 	}
 	if recover != nil {

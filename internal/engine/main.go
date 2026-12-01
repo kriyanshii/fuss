@@ -36,6 +36,9 @@ func Main(args []string) int {
 	saveFailedBundle := fs.String("save-failed-bundle", "", "for each non-PASS seed, write a replay bundle under <dir>/seed-<seed>/")
 	exportEDN := fs.String("export-edn", "", "after one seed, write a Jepsen history.edn for the trial")
 	replayBundlePath := fs.String("replay-bundle", "", "replay a saved bundle and print the acknowledgement, applied partition, and read")
+	shrinkBundle := fs.String("shrink-bundle", "", "delta-debug a failure bundle down to the smallest nemesis schedule that still reproduces its verdict")
+	shrinkOut := fs.String("shrink-out", "", "directory for the shrunk bundle (default: <shrink-bundle>-shrunk)")
+	shrinkAttempts := fs.Int("shrink-attempts", 3, "replays of each candidate schedule before it is rejected")
 
 	seed := fs.Int64("seed", 1, "first seed; the same seed replays the same run")
 	n := fs.Int("n", 1, "number of seeds to run, starting at -seed")
@@ -54,8 +57,14 @@ func Main(args []string) int {
 		return exitSetup
 	}
 
-	if err := validateBundleFlags(*saveBundle, *saveFailedBundle, *replayBundlePath, *n); err != nil {
+	if err := validateBundleFlags(*saveBundle, *saveFailedBundle, *replayBundlePath, *shrinkBundle, *n); err != nil {
 		fatal(err)
+	}
+	if *shrinkBundle != "" {
+		if *targetConfig != "" || *adapterName != "" {
+			fatal(fmt.Errorf("-shrink-bundle loads the scenario from the bundle"))
+		}
+		return shrinkSavedBundle(*shrinkBundle, *shrinkOut, *target, *shrinkAttempts, *jsonFlag)
 	}
 	if *replayBundlePath != "" {
 		if *targetConfig != "" || *adapterName != "" {
@@ -136,7 +145,10 @@ func runHarnessControls(seed int64, names []string) int {
 
 // validateBundleFlags rejects combinations that would write or replay
 // more than one bundle shape. -save-bundle stays limited to a single seed.
-func validateBundleFlags(save, failed, replay string, n int) error {
+func validateBundleFlags(save, failed, replay, shrink string, n int) error {
+	if shrink != "" && (save != "" || failed != "" || replay != "") {
+		return fmt.Errorf("-shrink-bundle cannot be combined with -save-bundle, -save-failed-bundle, or -replay-bundle")
+	}
 	if replay != "" && save != "" {
 		return fmt.Errorf("-save-bundle and -replay-bundle cannot be set together")
 	}

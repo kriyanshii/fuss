@@ -908,6 +908,8 @@ check:
     - else: PASS
 `
 
+// This fixture compares scheduled link selections. The bridge tests exercise
+// traffic through the links, so these nodes only need to publish readiness.
 const cutLinkSeedYAML = `
 name: cut-seed
 binary:
@@ -918,7 +920,7 @@ topology:
   data_dir: "${dir}/node${i}"
   peers: { via_proxy: true }
   ports: { base: 0 }
-  start: ["${binary}", "${data_dir}", "${port}", "${peers}"]
+  start: ["${binary}", "${data_dir}"]
   ready:
     file: "${data_dir}/ready"
     contains: READY

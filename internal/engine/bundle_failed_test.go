@@ -161,18 +161,12 @@ func TestSaveFailedBundleSkipsPassWritesFail(t *testing.T) {
 		t.Fatalf("stdout missing failure slice:\n%s", stdout)
 	}
 
-	bin := buildFuss(t)
-	replay := exec.Command(bin, "-replay-bundle", filepath.Join(bugDir, "seed-1"))
-	replayOut, err := replay.CombinedOutput()
-	var ee *exec.ExitError
-	if err != nil && !errors.As(err, &ee) {
-		t.Fatalf("replay: %v\n%s", err, replayOut)
+	code, stdout, stderr = callCLI(t, "-replay-bundle", filepath.Join(bugDir, "seed-1"))
+	if code != exitPass && code != exitFail {
+		t.Fatalf("replay exit %d\n%s\n%s", code, stdout, stderr)
 	}
-	if ee != nil && ee.ExitCode() == exitSetup {
-		t.Fatalf("replay did not load\n%s", replayOut)
-	}
-	if !strings.Contains(string(replayOut), "verdict:") {
-		t.Fatalf("replay output:\n%s", replayOut)
+	if !strings.Contains(stdout, "verdict: NONLINEARIZABLE") {
+		t.Fatalf("replay output:\n%s", stdout)
 	}
 }
 

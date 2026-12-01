@@ -44,3 +44,24 @@ func TestWriteEDN(t *testing.T) {
 		t.Fatalf("invoke count\n%s", edn)
 	}
 }
+
+func TestWriteEDNSameTimestampAndEscapes(t *testing.T) {
+	ops := []OpRecord{
+		{Op: OpGet, Key: "k", Value: "a\n\r\t\x01", CallNS: 1, ReturnNS: 1, Status: StatusOK},
+		{Op: "custom", Key: "k", CallNS: 1, ReturnNS: 1, Status: StatusInfo},
+	}
+	nemesis := []NemesisRecord{{TimestampNS: 1, Action: "heal_all", Targets: []string{"a", "b"}}}
+	got := strings.Split(strings.TrimSpace(string(WriteEDN(ops, nemesis))), "\n")
+	want := []string{
+		"[",
+		`{:type :info, :f :nemesis, :value {:action "heal_all", :targets ["a" "b"]}, :process :nemesis, :time 1}`,
+		`{:type :invoke, :f :get, :value "k", :process 0, :time 1}`,
+		`{:type :invoke, :f "custom", :value ["k" ""], :process 0, :time 1}`,
+		`{:type :ok, :f :get, :value ["k" "a\n\r\t\u0001"], :process 0, :time 1}`,
+		`{:type :info, :f "custom", :value ["k" ""], :process 0, :time 1}`,
+		"]",
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("EDN output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

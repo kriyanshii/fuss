@@ -1,0 +1,175 @@
+package engine
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type cliExit int
+
+func callCLI(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	restoreBundleGlobals(t)
+	oldExit := exitProcess
+	t.Cleanup(func() { exitProcess = oldExit })
+	exitProcess = func(code int) { panic(cliExit(code)) }
+	return captureOutput(t, func() (code int) {
+		defer func() {
+			if failure := recover(); failure != nil {
+				if status, ok := failure.(cliExit); ok {
+					code = int(status)
+				} else {
+					panic(failure)
+				}
+			}
+		}()
+		return Main(args)
+	})
+}
+
+func TestCLIRejectsInvalidFlags(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "missing")
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"unknown flag", []string{"-bogus"}, "flag provided but not defined"},
+		{"save and replay", []string{"-save-bundle", "out", "-replay-bundle", "saved"}, "cannot be set together"},
+		{"save and shrink", []string{"-save-bundle", "out", "-shrink-bundle", "saved"}, "cannot be combined"},
+		{"save multiple seeds", []string{"-save-bundle", "out", "-n", "2"}, "-n must be 1"},
+		{"replay with config", []string{"-replay-bundle", "saved", "-target-config", "scenario.yaml"}, "loads the scenario from the bundle"},
+		{"shrink with adapter", []string{"-shrink-bundle", "saved", "-adapter", "fake"}, "loads the scenario from the bundle"},
+		{"export multiple seeds", []string{"-export-edn", "out", "-n", "2"}, "-n must be 1"},
+		{"adapter with config", []string{"-adapter", "fake", "-target-config", "scenario.yaml"}, "cannot be set together"},
+		{"missing scenario", []string{"-target-config", missing}, "target-config " + missing},
+		{"unknown adapter", []string{"-adapter", "unregistered-adapter"}, "unknown adapter"},
+		{"bundle without YAML", []string{"-adapter", "fake", "-save-bundle", "out"}, "-save-bundle needs a YAML target"},
+		{"failed bundle without YAML", []string{"-adapter", "fake", "-save-failed-bundle", "out"}, "-save-failed-bundle needs a YAML target"},
+		{"removed Dagu flags", []string{"-kill-at", "file"}, "built-in Dagu adapter was removed"},
+		{"no target", []string{"-self-check=false"}, "no target"},
+		{"unknown control", []string{"-control", "unsupported"}, "unknown -control"},
+		{"missing replay", []string{"-replay-bundle", missing}, "replay bundle"},
+		{"missing shrink input", []string{"-shrink-bundle", missing}, "replay bundle"},
+		{"invalid attempts", []string{"-shrink-bundle", missing, "-shrink-attempts=0"}, "must be at least 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := callCLI(t, tc.args...)
+			if code != exitSetup || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("exit=%d stdout=%q stderr=%q, want setup error containing %q", code, stdout, stderr, tc.want)
+			}
+		})
+	}
+}
+
+func TestCLIJSONControlUsesFakeAdapter(t *testing.T) {
+	code, stdout, stderr := callCLI(t, "-control=stranded", "-json", "-seed=42")
+	var got struct {
+		Type string
+		Name string
+		Seed int
+		OK   bool
+	}
+	if err := json.Unmarshal([]byte(stdout), &got); err != nil {
+		t.Fatalf("control output %q: %v", stdout, err)
+	}
+	if code != exitPass || got.Type != "control" || got.Name != "stranded" || got.Seed != 42 || !got.OK {
+		t.Fatalf("exit=%d control=%+v stderr=%q", code, got, stderr)
+	}
+}
+
+const bundleScenario = `
+name: bundle-fixture
+binary: {default: /bin/sh}
+args: ["-c", "echo fixture log"]
+start: {wait_exit: true}
+kill:
+  at: delay
+  delay: {min_ms: 0, max_ms: 1}
+check:
+  rules:
+    - else: FAIL
+`
+
+func TestCLIShrinkBundleValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, verdict, events, want string
+		tamper                      bool
+	}{
+		{name: "scenario edited", verdict: "FAIL", tamper: true, want: "scenario.yaml checksum"},
+		{name: "passing bundle", verdict: "PASS", want: "is not a failure"},
+		{name: "missing events", verdict: "FAIL", want: "nemesis_events.json"},
+		{name: "invalid events", verdict: "FAIL", events: "{", want: "unexpected end of JSON"},
+		{name: "missing target binary", verdict: "FAIL", events: "[]", want: "no binary"},
+		{name: "invalid scenario", verdict: "FAIL", events: "[]", want: "name is required"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "bundle")
+			body := bundleScenario
+			if tc.name == "invalid scenario" {
+				body = "{}"
+			}
+			scenario := writeYAML(t, body)
+			if err := writeReplayBundle(dir, scenario, "/bin/sh", "bundle-fixture", 4, replayFacts{Verdict: tc.verdict}); err != nil {
+				t.Fatal(err)
+			}
+			if tc.tamper {
+				if err := os.WriteFile(filepath.Join(dir, "scenario.yaml"), []byte(body+"\n# edited\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.events != "" {
+				if err := os.WriteFile(filepath.Join(dir, "nemesis_events.json"), []byte(tc.events), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			out := dir + "-shrunk"
+			code, stdout, stderr := callCLI(t, "-shrink-bundle", dir, "-target", filepath.Join(dir, "missing"))
+			if code != exitSetup || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("exit=%d stdout=%q stderr=%q, want setup error containing %q", code, stdout, stderr, tc.want)
+			}
+			if _, err := os.Stat(out); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("invalid input produced an output bundle: %v", err)
+			}
+		})
+	}
+}
+
+func TestCLISaveExportAndShrinkMinimalFailure(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	scenario := writeYAML(t, bundleScenario)
+	dir := t.TempDir()
+	saved, edn := filepath.Join(dir, "saved"), filepath.Join(dir, "history.edn")
+	t.Run("save and export", func(t *testing.T) {
+		code, stdout, stderr := callCLI(t, "-target-config", scenario, "-kill=false", "-seed=17", "-save-bundle", saved, "-export-edn", edn)
+		if code != exitFail || !strings.Contains(stdout, "seed=17 FAIL") {
+			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if got := string(readTestFile(t, edn)); got != "[\n]\n" {
+			t.Fatalf("empty history EDN = %q", got)
+		}
+	})
+	if err := writeNemesisEvents(saved, []NemesisEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	t.Run("shrink", func(t *testing.T) {
+		code, stdout, stderr := callCLI(t, "-shrink-bundle", saved, "-shrink-attempts=1")
+		if code != exitPass || !strings.Contains(stdout, "shrunk 0 faults -> 0 faults in 1 trials") {
+			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		got, err := openReplayBundle(saved + "-shrunk")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Verdict != "FAIL" || got.Seed != 17 {
+			t.Errorf("shrunk bundle has verdict %q, seed %d", got.Verdict, got.Seed)
+		}
+		if got := string(readTestFile(t, filepath.Join(saved+"-shrunk", "target.log"))); got != "fixture log\n" {
+			t.Errorf("shrunk target log = %q", got)
+		}
+	})
+}

@@ -164,10 +164,12 @@ func validateBundleFlags(save, failed, replay, shrink string, n int) error {
 	return nil
 }
 
+var exitProcess = os.Exit
+
 func fatal(err error) {
 	reapTrackedProcs()
 	fmt.Fprintln(os.Stderr, "fuss:", err)
-	os.Exit(exitSetup)
+	exitProcess(exitSetup)
 }
 
 // runWithAdapter runs trials using the new adapter interface and returns a Fuss exit code.

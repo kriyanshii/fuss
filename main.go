@@ -10,6 +10,8 @@ import (
 	"github.com/kriyanshii/fuss/internal/engine"
 )
 
+var exitProcess = os.Exit
+
 func main() {
-	os.Exit(engine.Main(os.Args[1:]))
+	exitProcess(engine.Main(os.Args[1:]))
 }

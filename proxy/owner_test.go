@@ -74,9 +74,50 @@ func TestOwnerPIDClosedSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	c, pid := startOwnerChild(t, ln)
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(exe)
+	cmd.Env = append(os.Environ(), "PROXY_OWNER_DIAL="+ln.Addr().String())
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = stdin.Close()
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+	})
+	if tl, ok := ln.(*net.TCPListener); ok {
+		_ = tl.SetDeadline(time.Now().Add(10 * time.Second))
+		defer tl.SetDeadline(time.Time{})
+	}
+	c, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
 	remote := c.RemoteAddr()
+	pid := cmd.Process.Pid
+	// Closing stdin lets the child finish io.Copy and close its socket.
+	// Closing only the accepted conn leaves that client port in the table.
+	_ = stdin.Close()
 	_ = c.Close()
+	waitDone := make(chan struct{})
+	go func() {
+		_, _ = cmd.Process.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("child did not exit after stdin closed")
+	}
+
 	deadline := time.Now().Add(2 * time.Second)
 	var last error
 	for time.Now().Before(deadline) {

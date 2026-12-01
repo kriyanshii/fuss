@@ -2,6 +2,7 @@ package engine
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -450,7 +451,8 @@ func (y *YAMLAdapter) ownedTagger(rt *topologyRuntime, to int, listen string) fu
 			rt.addUnknown(unknownOwner{To: to, Listen: listen})
 			return 0, false
 		}
-		for attempt := 0; attempt < 3; attempt++ {
+		var last error
+		for attempt := 0; attempt < 8; attempt++ {
 			pids, by := rt.nodePIDs()
 			if len(pids) == 0 {
 				return -1, true
@@ -461,9 +463,15 @@ func (y *YAMLAdapter) ownedTagger(rt *topologyRuntime, to int, listen string) fu
 					return idx, true
 				}
 			}
-			if attempt+1 < 3 {
-				time.Sleep(15 * time.Millisecond)
+			last = err
+			if attempt+1 < 8 {
+				time.Sleep(20 * time.Millisecond)
 			}
+		}
+		// A socket that is already gone was not a foreign owner. Recording it
+		// as unknown makes a later cut look unproven after a slow lookup.
+		if errors.Is(last, proxy.ErrOwnerGone) {
+			return 0, false
 		}
 		rt.addUnknown(unknownOwner{To: to, Listen: listen, Remote: remote.String()})
 		return 0, false

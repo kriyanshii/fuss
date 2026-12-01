@@ -102,12 +102,15 @@ func acceptPings(ln net.Listener) {
 }
 
 func pingOnce(addr string) bool {
-	c, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+	// Stay up long enough for the proxy to read the client pid. A 200ms
+	// deadline expired on a loaded CI runner before OwnerPID ran, and the
+	// vanished socket was then treated as an unknown owner.
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		return false
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(200 * time.Millisecond))
+	_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 	if _, err := c.Write([]byte("PING\n")); err != nil {
 		return false
 	}

@@ -45,6 +45,8 @@ type Log struct {
 	ops    []OpRecord
 }
 
+// NewLog records operations against origin. origin is the trial scheduleStart,
+// the same epoch the nemesis log uses.
 func NewLog(origin time.Time) *Log {
 	return &Log{origin: origin}
 }
@@ -62,6 +64,7 @@ func (l *Log) Now() int64 {
 	return ns
 }
 
+// Append adds one completed operation. A nil log drops it.
 func (l *Log) Append(op OpRecord) {
 	if l == nil {
 		return
@@ -71,6 +74,7 @@ func (l *Log) Append(op OpRecord) {
 	l.mu.Unlock()
 }
 
+// Snapshot returns a copy of the operations recorded so far.
 func (l *Log) Snapshot() []OpRecord {
 	if l == nil {
 		return nil

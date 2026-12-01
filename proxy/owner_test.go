@@ -1,11 +1,13 @@
 package proxy_test
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -54,9 +56,37 @@ func TestOwnerPID(t *testing.T) {
 	if got := ownerPID(t, c2.RemoteAddr(), pids); got != pid2 {
 		t.Fatalf("conn2 owner=%d want %d", got, pid2)
 	}
-	if _, err := proxy.OwnerPID(c1.RemoteAddr(), []int{pid2}); err == nil {
+	_, err = proxy.OwnerPID(c1.RemoteAddr(), []int{pid2})
+	if err == nil {
 		t.Fatal("expected error when the owner pid is absent")
 	}
+	if errors.Is(err, proxy.ErrOwnerGone) {
+		t.Fatal("a live socket owned by another pid is not a vanished socket")
+	}
+}
+
+func TestOwnerPIDClosedSocket(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("vanished sockets are distinct from foreign owners only via /proc/net/tcp")
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	c, pid := startOwnerChild(t, ln)
+	remote := c.RemoteAddr()
+	_ = c.Close()
+	deadline := time.Now().Add(2 * time.Second)
+	var last error
+	for time.Now().Before(deadline) {
+		_, last = proxy.OwnerPID(remote, []int{pid})
+		if errors.Is(last, proxy.ErrOwnerGone) {
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("closed socket: %v", last)
 }
 
 func ownerPID(t *testing.T, remote net.Addr, pids []int) int {

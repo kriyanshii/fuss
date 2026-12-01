@@ -1,3 +1,5 @@
+[![Go Reference](https://pkg.go.dev/badge/github.com/kriyanshii/fuss.svg)](https://pkg.go.dev/github.com/kriyanshii/fuss)
+
 # fuss
 
 Test a real distributed system against a documented guarantee. Define the cluster, fault, and check in one scenario file, then replay the run.

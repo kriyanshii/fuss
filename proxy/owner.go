@@ -14,6 +14,11 @@ import (
 	"strings"
 )
 
+// ErrOwnerGone means the client socket was not in the kernel table.
+// The peer already closed, or the accept was looked up before the row existed.
+// It is not evidence that some other process owns the connection.
+var ErrOwnerGone = errors.New("proxy: owner socket is gone")
+
 // OwnerPID returns the pid in pids that owns the client socket of an accepted
 // loopback TCP connection. remote is that connection's remote address.
 // It returns an error when that owner is not exactly one of pids.
@@ -94,7 +99,7 @@ func ownerLinux(port int, pids []int) (int, error) {
 		return 0, err
 	}
 	if len(inodes) == 0 {
-		return 0, fmt.Errorf("proxy: no PID owns local port %d", port)
+		return 0, fmt.Errorf("%w: local port %d", ErrOwnerGone, port)
 	}
 	var found []int
 	for _, pid := range pids {

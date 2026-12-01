@@ -5,20 +5,40 @@ Tiny three-node replicated KV for Fuss scenarios. Stdlib only.
 - Client HTTP: `PUT /k/{key}`, `GET /k/{key}`, `GET /leader`
 - Peer TCP through Fuss proxies when `topology.peers.via_proxy` is set
 - `-mode=correct`: the leader acks a PUT only after every follower has stored it
-- `-mode=bug`: the leader acks a PUT immediately and does not replicate it
+- `-mode=bug`: the leader acks a PUT before replication. The isolate fixture holds replication behind a file gate.
 
 `repkv.yaml` and `repkv-bug.yaml` are the isolate scenarios CI runs: one acknowledged write, a cut of `node_0`, then a read from a surviving leader. `repkv-http.yaml` and `repkv-http-bug.yaml` drive the same binaries with the core `http_kv` workload, one isolate nemesis, and the core `porcupine` and `eventually_available` checkers.
+
+## Reading `repkv-bug.yaml`
+
+The [bug scenario](repkv-bug.yaml) plants an early acknowledgement. Node 0 returns success before its followers have stored the write. The driver holds replication until Fuss has cut the leader's links, so the surviving leader can take over without the acknowledged value.
+
+1. `topology` starts three nodes with proxied peer links. The driver waits for `node_0` to be leader and sends a PUT for `${seed}-0`.
+2. After HTTP 200, the driver records `ack <key>` in `runs.txt` and writes `NOW` to `cut_now`.
+3. `fault.after.file` matches that marker and `fault.isolate` cuts the peer links to and from `node_0`. The driver waits for `isolate_applied.json` before releasing the replication gate. Its `drive_done` marker lets the trial leave the hold process and enter the check.
+4. `check.command` runs `repkv -verify`. It checks the applied cut, finds a surviving node that reports itself leader, and reads the key from that node.
+
+The rules map the verifier's output to a verdict. Fuss also requires evidence that the isolate took effect.
+
+| Verifier output | Rule verdict |
+| --- | --- |
+| `LOST WRITE` with `read_from=node_1` or `node_2`, `leader=self`, `after_cut=yes`, and `value_missing=yes` | `LOST WRITE` |
+| `PASS` with `read_from=node_1` or `node_2`, `leader=self`, and `after_cut=yes` | `PASS` |
+| Output containing `UNKNOWN`, such as `UNKNOWN reason=read_error` | `UNKNOWN` |
+| Output matching none of those rules | `FAIL` |
+
+`fault:` gives this scenario one cut tied to the acknowledgement marker. A `nemesis:` runs a seeded schedule of actions and ends with recovery and a quiet period. The HTTP history scenarios use that schedule. The configuration accepts one form per scenario.
+
+Run both isolate scenarios from the repository root with the same seeds:
 
 ```sh
 go build -o examples/repkv/repkv ./examples/repkv
 go build -o fuss .
 ./fuss -target-config=examples/repkv/repkv.yaml -n=10 -seed=1 -json
 ./fuss -target-config=examples/repkv/repkv-bug.yaml -n=10 -seed=1 -json
-./fuss -target-config=examples/repkv/repkv-http.yaml -n=1 -seed=1 -json -save-bundle=/tmp/repkv-ok
-./fuss -target-config=examples/repkv/repkv-http-bug.yaml -n=1 -seed=1 -json -save-bundle=/tmp/repkv-bug
 ```
 
-The isolate correct mode exits 0 with `PASS`. The isolate bug mode exits 1 with `LOST WRITE`. The http bug bundle contains `history.jsonl`, `nemesis_events.json`, `history.edn`, and `porcupine.html`.
+In [correct mode](repkv.yaml), the leader waits for every follower before acknowledging. The expected result is `PASS` and exit 0. In bug mode, the expected result is `LOST WRITE` and exit 1. Compare `evidence.isolate` for the cut and `evidence.check.out` for the read. See the [verdict reference](../../docs/verdicts.md).
 
 ## Replay
 
@@ -46,6 +66,15 @@ target's own exit status for bug mode is 1, because the verdict is LOST WRITE.
 the path is explicit.
 
 ## Client history
+
+To generate bundles with the core HTTP workload and history checkers, run:
+
+```sh
+./fuss -target-config=examples/repkv/repkv-http.yaml -n=1 -seed=1 -json -save-bundle=/tmp/repkv-ok
+./fuss -target-config=examples/repkv/repkv-http-bug.yaml -n=1 -seed=1 -json -save-bundle=/tmp/repkv-bug
+```
+
+The HTTP bug bundle contains `history.jsonl`, `nemesis_events.json`, `history.edn`, and `porcupine.html`.
 
 `history.sh` runs the existing after-ack scenario once and writes a JSONL
 history. Each client operation is two lines with the same `id`: `phase` `start`

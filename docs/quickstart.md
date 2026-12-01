@@ -82,6 +82,8 @@ fuss -target-config=fuss.yaml -n=5 -seed=1 -save-failed-bundle ./runs
 | 2 | Setup failed (the YAML, the binary, or the flags). The message starts with `fuss:`. |
 | 3 | A `controls` entry failed. No seeds ran. |
 
+See the [verdict reference](verdicts.md) for trial verdicts, `UNKNOWN` diagnostics, and `UNMET_SOMETIMES`.
+
 On a failure, open `./runs/seed-<N>/summary.txt` (the nonlinearizable slice, present when the verdict is `NONLINEARIZABLE`), then `porcupine.html` (also written when Porcupine times out), then `history.jsonl` and `nemesis_events.json` (one clock). Replay that directory:
 
 ```bash

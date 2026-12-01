@@ -19,7 +19,7 @@ Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart
 
 ## Zero-root, CI-native fault injection
 
-fuss tests unmodified distributed system binaries under reproducible network and process faults on a laptop or in standard CI—with no root, no iptables, no Docker-in-Docker, and no JVM/Clojure setup.
+fuss tests unmodified distributed system binaries under reproducible network and process faults on a laptop or in standard CI, without root, iptables, Docker-in-Docker, or a JVM/Clojure setup.
 
 It does not replace a full-stack deterministic hypervisor like [Antithesis](https://antithesis.com/) (target goroutines, clocks, and disk I/O remain non-deterministic), nor does it replace multi-host [Jepsen](https://github.com/jepsen-io/jepsen) clusters. Instead, fuss gives you a single static Go binary for seeded, reproducible black-box fault injection with built-in [Porcupine](https://github.com/anishathalye/porcupine) linearizability checking and failure bundles.
 
@@ -28,7 +28,7 @@ It does not replace a full-stack deterministic hypervisor like [Antithesis](http
 - **Zero-root L4 chaos proxy** (`proxy/`): Routes peer-to-peer and client-to-node (`client_via_proxy: true`) TCP traffic in userspace using PID-attributed sockets (`per_node_owned`). Supports reset (close + refuse), blackhole (discard bytes so peers hit read deadlines, closing dirty sockets on Heal()), and degraded (seeded one-way latency, jitter, and chunk drops) with independent direction (`both`, `inbound`, `outbound`) and byte flow (`both`, `a_to_b`, `b_to_a`).
 - **Composable YAML nemesis:** Runs a seeded schedule (warmup → weighted `isolate_node`, `isolate_client`, `partition_halves`, `kill_node` + restart, `pause_node`, `heal_all` → mandatory `heal_all` + `quiet_period` + ready re-probe) while concurrent `http_kv` or `exec_op` workers hammer the cluster.
 - **Unified histories and [Porcupine](https://github.com/anishathalye/porcupine) traces:** Records client operations (`ok`, `fail`, and open-ended `info` timeouts) in `history.jsonl` and Jepsen-compatible `history.edn` on the same monotonic `scheduleStart` clock as `nemesis_events.json`. Any `NONLINEARIZABLE` or checker-timeout run automatically emits `porcupine.html`.
-- **Property telemetry (ALWAYS / EVENTUALLY / SOMETIMES):** Enforces safety (`porcupine`, `set`) and post-recovery liveness (`eventually_available`), and fails `-n > 1` runs (`UNMET_SOMETIMES`) if targeted fault windows like `fault_during_inflight` or `fault_action_fired` hit 0 times.
+- **Property telemetry (ALWAYS / EVENTUALLY / SOMETIMES)** enforces safety (`porcupine`, `set`) and post-recovery liveness (`eventually_available`). A run reports `UNMET_SOMETIMES` when a required observation falls short of `min_hits`.
 - **CI-ready failure bundles:** `-save-failed-bundle <dir>` captures `history.jsonl`, `history.edn`, `nemesis_events.json`, `porcupine.html`, `target.log`, `scenario.yaml`, and `bundle.json` under `<dir>/seed-<seed>/` for any non-PASS trial, ready for `-replay-bundle`. `-save-bundle` still records one seed, so `-n` must be 1.
 
 ### Verified runs on real systems
@@ -50,7 +50,60 @@ It does not replace a full-stack deterministic hypervisor like [Antithesis](http
 
 These rows are the runs already recorded on this machine. The etcd serializable `NONLINEARIZABLE` is the documented stale range, not a claim that etcd broke linearizable reads. The hraftd counts are one `-n 5` from seed 1, not a 10-replay of one state. The `rqlite-http.yaml` row is seed 1: `kill_node` fired, and `isolate_node` was not drawn. The `rqlite-stress.yaml` row is one `-n 50` from seed 1 on rqlited v10.7.4: 49 `PASS`, seed 9 `UNAVAILABLE` because `eventually_available` hit 49, `acks` 18531. The nats `-n 5` rows are from seed 1 after the quiet recheck kept `${port_monitor}`. The nats isolate row is one `-n 10` of `nats-kv-no-direct-isolate.yaml`. The Oxia warn row is one `-n 10` from seed 1 (`--log-level warn`): seed 4 `NONLINEARIZABLE`. The Oxia info rows are seed 4 alone, then seeds 1–10, then seeds 11–30, all with `OXIA_LOG_LEVEL=info`. The OpenBao and OpenRaft rows are one `-n 10` from seed 1 each. The SeaweedFS row is one `-n 5` from seed 1 of the one-filer scenario. Seed 2's `UNKNOWN` is the run whose `porcupine.html` was kept; `set` passed on all five seeds.
 
-### Quick example
+## Faults Fuss can inject
+
+### Network faults
+
+Network actions affect TCP traffic routed through Fuss proxies. Enable `topology.peers.via_proxy` for peer links or `topology.client_via_proxy` for client links.
+
+| Action | Effect |
+| --- | --- |
+| `isolate_node` | Faults the peer links to and from one node, as selected by `direction`. |
+| `isolate_client` | Faults the client proxy for one node and leaves its peer links up. |
+| `partition_halves` | Splits the nodes into a seeded minority and the remaining nodes, then faults peer links between the groups. |
+| `cut_link` | Faults the selected peer paths between `from` and `to`. Other peer and client links stay up. Use `per_pair` or `per_node_owned` for pair selection. |
+| `heal_all` | Restores healthy forwarding on all peer and client proxies. Healing closes sockets that discarded bytes during a blackhole. |
+
+- **`mode`** selects the behavior. A two-way `reset` closes open sockets and refuses new ones. `blackhole` discards bytes while leaving sockets open. `degraded` applies latency, seeded jitter, or seeded drops of forwarded byte chunks.
+- **`direction`** selects which peer links receive the fault. For `cut_link`, `outbound` picks `from` → `to`, `inbound` picks `to` → `from`, and `both` picks both links.
+- **`flow`** selects the byte direction on each chosen link. `a_to_b` is dialer to upstream, `b_to_a` is upstream to dialer, and `both` is the default. On a shared `per_node_owned` proxy, a source-specific `reset` closes and refuses whole sockets for that source. Use `blackhole` or `degraded` for a one-way fault there.
+
+### Process faults and file triggers
+
+| Action or trigger | Effect |
+| --- | --- |
+| `kill_node` | Sends `SIGKILL` to one node and restarts it after `restart_delay`. Omit the delay for an immediate restart. |
+| `pause_node` | Sends `SIGSTOP` to one node and schedules `SIGCONT` after `pause_duration`. End-of-schedule recovery also resumes paused nodes. |
+| `fault.after.file` | Waits until a file matches the configured glob and contains the marker, then applies the one-shot `fault.isolate` or `fault.pause`. |
+| `kill.at: file` | Uses the matching file and marker to time the trial's `SIGKILL`. For a topology, this ends the runner's hold process so the trial can enter its check. Use `kill.at: delay` for a seeded delay. |
+
+For node-targeted nemesis actions, set `target` to an explicit index such as `"0"` or `node_0`, use `random` for a seeded draw, or use `leader` with a `node_file` on the action or nemesis. `cut_link` takes these selectors in `from` and `to`. A one-shot isolate can use a fixed `node` or read the target from `node_file` when its trigger fires.
+
+### Not supported yet
+
+Disk I/O errors, disk corruption, and host power loss are outside Fuss's fault model. Network faults are limited to the TCP traffic routed through its proxies.
+
+## Which promise, which scenario
+
+Pick a scenario that exercises the documented promise on the fault you care about. The last column shows what the check reports when it detects the indicated failure.
+
+| Promise | Scenario | Check | Verdict on failure |
+| --- | --- | --- | --- |
+| An acknowledged write survives isolation of the leader. | [repkv planted bug](examples/repkv/repkv-bug.yaml) | Read the key from the surviving leader after a verified cut. See the [scenario walkthrough](examples/repkv/README.md#reading-repkv-bugyaml). | `LOST WRITE` |
+| A linearizable read from a partitioned minority cannot return stale data. | [etcd linearizable reads](examples/etcd/etcd-linearizable.yaml) | Run Porcupine on the read and write history. | `NONLINEARIZABLE` |
+| An old leader cannot serve stale reads after a new leader commits a write. | [Oxia](examples/oxia/oxia.yaml) | Run Porcupine across operations on the old and new leaders. | `NONLINEARIZABLE` |
+| Operations succeed again after faults heal and nodes recover. | [rqlite stress](examples/rqlite/rqlite-stress.yaml) | Require the configured streak of successful calls during `quiet_period`. | `UNAVAILABLE` |
+| An acknowledged write survives a process crash and restart. | [toykv process crash](examples/toykv/toykv.yaml) | Read each acknowledged key after restart. | `LOST WRITE` |
+| A completed human task resumes its workflow exactly once. | [Dagu human task](examples/dagu/human.yaml) | Count downstream starts and check the run's status and queue entry. | `DOUBLE-RESUME`, `STRANDED`, or `NO-RESUME` |
+| An acknowledged write survives a storage device error or corruption. | n/a | n/a | n/a |
+| An acknowledged write survives sudden host power loss. | n/a | n/a | n/a |
+
+## Verdicts
+
+Each seed gets a verdict for its configured check. `UNKNOWN` means the trial could not establish the result.
+See the [verdict reference](docs/verdicts.md) for meanings, reason codes, precedence, and `UNMET_SOMETIMES`.
+
+## Quick example
 
 ```bash
 # Run 5 seeded trials and save bundles only for failing seeds

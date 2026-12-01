@@ -5,6 +5,7 @@
 /examples/rqlite/rqlited
 /examples/rqlite/rqlite
 /examples/rqlite/rqbench
+/coverage.out
 
 __pycache__/
 *.pyc

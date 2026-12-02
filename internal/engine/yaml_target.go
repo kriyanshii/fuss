@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kriyanshii/fuss/internal/crashfs"
 	"github.com/kriyanshii/fuss/proxy"
 )
 
@@ -59,7 +60,19 @@ func (y *YAMLAdapter) ResolveBinary(targetFlag string) (string, string, error) {
 	return abs, "PATH", nil
 }
 
+func (y *YAMLAdapter) checkCrashFSSupport() error {
+	if y.cfg.Topology.CrashFS {
+		if err := crashfs.CheckSupport(); err != nil {
+			return fmt.Errorf("topology.crash_fs: %w", err)
+		}
+	}
+	return nil
+}
+
 func (y *YAMLAdapter) Init(seed int64, dir, binaryPath string) (AdapterTrial, error) {
+	if err := y.checkCrashFSSupport(); err != nil {
+		return nil, err
+	}
 	t := NewBaseTrial(seed, dir, binaryPath, "fuss-"+y.cfg.Name)
 	if err := os.MkdirAll(t.Home(), 0o755); err != nil {
 		return nil, err
@@ -1119,22 +1132,27 @@ func (y *YAMLAdapter) checkAcks(t *BaseTrial) CheckResult {
 	}
 
 	t.Data()["workload"] = false
-	log, err := os.Create(filepath.Join(t.Dir(), "check.log"))
-	if err != nil {
-		return CheckResult{Verdict: "FAIL", Evidence: len(acked), Problems: []error{fmt.Errorf("check log: %w", err)}}
-	}
-	defer log.Close()
-
-	cmd, err := y.Start(t, log)
-	if err != nil {
-		return CheckResult{Verdict: "FAIL", Evidence: len(acked), Problems: []error{fmt.Errorf("restart: %w", err)}}
-	}
-	defer func() {
-		if cmd.Process != nil {
-			cmd.Process.Kill()
-			cmd.Wait()
+	if live, _ := t.Data()["topology"].(*topologyRuntime); !y.cfg.Topology.CrashFS || live == nil {
+		log, err := os.Create(filepath.Join(t.Dir(), "check.log"))
+		if err != nil {
+			return CheckResult{Verdict: "FAIL", Evidence: len(acked), Problems: []error{fmt.Errorf("check log: %w", err)}}
 		}
-	}()
+		defer log.Close()
+
+		cmd, err := y.Start(t, log)
+		if err != nil {
+			return CheckResult{Verdict: "FAIL", Evidence: len(acked), Problems: []error{fmt.Errorf("restart: %w", err)}}
+		}
+		if rt, _ := t.Data()["topology"].(*topologyRuntime); rt != nil && rt != live {
+			defer y.stopTopology(rt)
+		}
+		defer func() {
+			if cmd.Process != nil {
+				cmd.Process.Kill()
+				cmd.Wait()
+			}
+		}()
+	}
 
 	h := y.cfg.Check.HTTP
 	method := h.Method

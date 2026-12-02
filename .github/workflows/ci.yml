@@ -32,7 +32,20 @@ jobs:
       run: go test -race ./examples/...
 
     - name: Run core tests with coverage
-      run: go test -race -covermode=atomic -coverprofile=coverage.out . ./proxy ./history ./internal/engine
+      run: go test -race -count=1 -covermode=atomic -coverprofile=coverage.out . ./proxy ./history ./internal/crashfs ./internal/engine
+
+    - name: Verify Linux crashfs FUSE tests
+      run: |
+        set -o pipefail
+        echo "Checking rootless FUSE prerequisites (uid=$(id -u)):"
+        ls -l /dev/fuse || true
+        which fusermount3 fusermount || true
+        go test -v -race -count=1 ./internal/crashfs ./internal/engine -run 'TestMountedCrashFS|TestPowerCut|TestCrashFS' | tee fuse-tests.log
+        if grep -q -- '--- SKIP:' fuse-tests.log; then
+          echo "::warning::Some Linux FUSE crashfs tests were SKIPPED (check /dev/fuse and fusermount3 availability above)."
+        else
+          echo "Linux crashfs FUSE tests ran without skips."
+        fi
 
     - name: Upload coverage
       uses: codecov/codecov-action@v5

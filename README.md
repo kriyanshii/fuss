@@ -10,12 +10,12 @@ How a checker can report a pass that the history does not support: [Three ways c
 
 Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md).
 
-### v0.5.0
+### v0.6.0
 
-- Native `resp_kv` (Redis RESP2) workload driver speaks `SET`/`GET` over TCP with zero external dependencies and supports `info_on_error_contains`.
-- `eventually_available` supports `min_ok` (total quiet-window successes, allowing interleaved follower rejections) alongside or instead of consecutive streak `n`.
-- GitHub Actions (`kriyanshii/fuss@v0.5.0`) downloads and SHA256-verifies the prebuilt GoReleaser binary automatically, so non-Go repos (Rust, C++, Python) do not need a Go toolchain (with automatic `go build` fallback on branches/SHAs).
-- Includes `-shrink-bundle <dir>`, versioned compare-and-set (`vcas`), and the `bank` workload (`history.CheckBank`) from `v0.4.0`.
+- **Rootless Linux `power_cut` durability testing (`topology.crash_fs: true`):** Per-node FUSE simulated page cache (`internal/crashfs/`) buffers unsynced writes and truncations in memory until `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`, freezes mutating handlers while killing and draining process groups, and discards unsynced state on cut. Supports `scope: single` (default), `majority` (`floor(N/2)+1`), and `all` (simultaneous cluster outage), with exact target-set `-shrink-bundle` replay.
+- **Native `resp_kv` & `min_ok`:** Zero-dependency Redis RESP2 driver (`SET`/`GET`, `info_on_error_contains`) and `eventually_available` `min_ok` (total quiet-window successes alongside or instead of consecutive streak `n`).
+- **Zero-Go GitHub Actions (`kriyanshii/fuss@v0.6.0`):** Automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repos (Rust, C++, Python) need no Go toolchain (with automatic `go build` fallback on branches/SHAs).
+- Includes `-shrink-bundle <dir>`, versioned compare-and-set (`vcas`), and the `bank` workload (`history.CheckBank`).
 
 ## Zero-root, CI-native fault injection
 
@@ -26,7 +26,7 @@ It does not replace a full-stack deterministic hypervisor like [Antithesis](http
 ### What fuss provides
 
 - **Zero-root L4 chaos proxy** (`proxy/`): Routes peer-to-peer and client-to-node (`client_via_proxy: true`) TCP traffic in userspace using PID-attributed sockets (`per_node_owned`). Supports reset (close + refuse), blackhole (discard bytes so peers hit read deadlines, closing dirty sockets on Heal()), and degraded (seeded one-way latency, jitter, and chunk drops) with independent direction (`both`, `inbound`, `outbound`) and byte flow (`both`, `a_to_b`, `b_to_a`).
-- **Composable YAML nemesis:** Runs a seeded schedule (warmup → weighted `isolate_node`, `isolate_client`, `partition_halves`, `cut_link`, `kill_node` + restart, `pause_node`, `heal_all` → mandatory `heal_all` + `quiet_period` + ready re-probe) while concurrent `http_kv`, `resp_kv` (native Redis/RESP2), or `exec_op` workers hammer the cluster.
+- **Composable YAML nemesis:** Runs a seeded schedule (warmup → weighted `isolate_node`, `isolate_client`, `partition_halves`, `cut_link`, `kill_node` + restart, `power_cut` on Linux rootless FUSE, `pause_node`, `heal_all` → mandatory `heal_all` + `quiet_period` + ready re-probe) while concurrent `http_kv`, `resp_kv` (native Redis/RESP2), or `exec_op` workers hammer the cluster.
 - **Unified histories and [Porcupine](https://github.com/anishathalye/porcupine) traces:** Records client operations (`ok`, `fail`, and open-ended `info` timeouts) in `history.jsonl` and Jepsen-compatible `history.edn` on the same monotonic `scheduleStart` clock as `nemesis_events.json`. Any `NONLINEARIZABLE` or checker-timeout run automatically emits `porcupine.html`.
 - **Property telemetry (ALWAYS / EVENTUALLY / SOMETIMES)** enforces safety (`porcupine`, `set`, `bank`) and post-recovery liveness (`eventually_available` with consecutive streak `n` and/or total successes `min_ok`). A run reports `UNMET_SOMETIMES` when a required observation falls short of `min_hits`.
 - **CI-ready failure bundles:** `-save-failed-bundle <dir>` captures `history.jsonl`, `history.edn`, `nemesis_events.json`, `porcupine.html`, `target.log`, `scenario.yaml`, and `bundle.json` under `<dir>/seed-<seed>/` for any non-PASS trial, ready for `-replay-bundle`. `-save-bundle` still records one seed, so `-n` must be 1.
@@ -37,6 +37,8 @@ It does not replace a full-stack deterministic hypervisor like [Antithesis](http
 | --- | --- | --- | --- | --- |
 | [etcd v3.7.4](https://github.com/etcd-io/etcd) | `etcd-serializable.yaml` | blackhole and reset (`client_via_proxy`) | `NONLINEARIZABLE` (`porcupine.html`) | Documented stale reads on a partitioned minority under a serializable range |
 | [etcd v3.7.4](https://github.com/etcd-io/etcd) | `etcd-linearizable.yaml` | blackhole and reset (`client_via_proxy`) | `PASS` | Linearizable reads block or time out (`info`) rather than returning stale data |
+| [etcd v3.7.4](https://github.com/etcd-io/etcd) | [`etcd-power-cut.yaml`](examples/etcd/etcd-power-cut.yaml) (`scope: all`, `-n 3`, Linux FUSE) | simultaneous 3-node `power_cut` (`--wal-dir` on `crashfs`) | 3/3 `PASS` | `1,083` / `1,073` / `1,091` `acks`; `dropped_files=3`, `dropped_bytes=0` per cluster cut (`fsync`ed WAL preserved every acknowledged write) |
+| [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | [`nats-kv-power-cut.yaml`](examples/nats-kv/nats-kv-power-cut.yaml) (`scope: all`, `-n 3`, Linux FUSE) | simultaneous 3-node `power_cut` (`allow_direct: false`, default `sync_interval`) | 3/3 `NONLINEARIZABLE` | `88` `acks` before cut 1; cut 1 dropped 37 dirty files / 37.8–41.6 KB (47.5–51.2 KB total per seed), losing acknowledged writes across the cluster outage (`porcupine` 0/3, `set` 0/3; single-node `power_cut` passed 3/3 via surviving 2-node quorum) |
 | [otoolep/hraftd](https://github.com/otoolep/hraftd) | `hraftd.yaml` (`-n 5`) | blackhole, `partition_halves`, `kill_node` | 3× `NONLINEARIZABLE`, 2× `UNKNOWN` (`nodes_not_ready`) | Uncoordinated local GET stale reads, and a follower `-join` restart that is not ready when node 0 is down |
 | [rqlite v10.7.4](https://github.com/rqlite/rqlite) | `rqlite-http.yaml` | `kill_node` (`fault_during_inflight` hit) | `PASS` | The seed recovered and the HTTP history stayed linearizable |
 | [rqlite v10.7.4](https://github.com/rqlite/rqlite) | `rqlite-stress.yaml` (`-n 50`) | blackhole `isolate_node`, degraded isolate, `partition_halves`, `pause_node`, `kill_node` | 49 `PASS`; seed 9 `UNAVAILABLE` | `acks` 18531. `porcupine` 50/50, `set` 50/50, `eventually_available` 49/50. `fault_during_inflight` 50/50, `isolate_node` 49/50, `pause_node` 43/50, `kill_node` 40/50 |
@@ -86,9 +88,22 @@ Network actions affect TCP traffic routed through Fuss proxies. Enable `topology
 
 For node-targeted nemesis actions, set `target` to an explicit index such as `"0"` or `node_0`, use `random` for a seeded draw, or use `leader` with a `node_file` on the action or nemesis. `cut_link` takes these selectors in `from` and `to`. A one-shot isolate can use a fixed `node` or read the target from `node_file` when its trigger fires.
 
+### Durability faults (Linux, rootless FUSE)
+
+Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesystem (`/dev/fuse` + `fusermount3`/`fusermount`, no `sudo`) at each node's `${data_dir}`. See [internal/crashfs/README.md](internal/crashfs/README.md) for full semantics.
+
+| Action | Effect |
+| --- | --- |
+| `power_cut` | Freezes the targeted mount(s), kills and drains each targeted node's process group, discards unsynced regular-file writes and truncations (bytes not persisted via `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`), unfreezes, and restarts the node(s) after `restart_delay`. |
+
+- **`scope`** selects blast radius: `single` (default, one node via `target`), `majority` (`floor(N/2)+1` running nodes simultaneously), or `all` (all running nodes simultaneously, simulating a rack/cluster power outage).
+- **Caveats (stated plainly):**
+  - Directory and metadata operations (`create`, `rename`, `unlink`, `link`) pass straight through to the backing directory; `crashfs` models regular-file data and length loss, not directory-entry loss, torn writes, or writeback reordering.
+  - Files open with `FOPEN_DIRECT_IO` and `CAP_DIRECT_IO_ALLOW_MMAP` disabled so the kernel cannot serve stale page-cache data after a cut. `MAP_SHARED` `mmap` engines (`bbolt`, LMDB) fail with `ENODEV` if placed directly on the mount; when the target has a separate WAL flag, put the WAL on `${data_dir}` and keep `mmap` files outside it (for example on `etcd`: `--wal-dir "${data_dir}/wal"` and `--data-dir "${dir}/etcd-data-${i}"`).
+
 ### Not supported yet
 
-Disk I/O errors, disk corruption, and host power loss are outside Fuss's fault model. Network faults are limited to the TCP traffic routed through its proxies.
+Disk I/O errors (`EIO` injection), silent disk corruption, torn writes / writeback reordering, directory-entry loss, and `MAP_SHARED` `mmap` files directly on `crashfs` are outside Fuss's fault model. Network faults are limited to the TCP traffic routed through its proxies.
 
 ## Which promise, which scenario
 
@@ -103,7 +118,7 @@ Pick a scenario that exercises the documented promise on the fault you care abou
 | An acknowledged write survives a process crash and restart. | [toykv process crash](examples/toykv/toykv.yaml) | Read each acknowledged key after restart. | `LOST WRITE` |
 | A completed human task resumes its workflow exactly once. | [Dagu human task](examples/dagu/human.yaml) | Count downstream starts and check the run's status and queue entry. | `DOUBLE-RESUME`, `STRANDED`, or `NO-RESUME` |
 | An acknowledged write survives a storage device error or corruption. | n/a | n/a | n/a |
-| An acknowledged write survives sudden host power loss. | n/a | n/a | n/a |
+| An acknowledged write survives sudden power loss (unsynced writes discarded, Linux FUSE). | [etcd WAL control](examples/etcd/etcd-power-cut.yaml) / [NATS JetStream KV](examples/nats-kv/nats-kv-power-cut.yaml) | Run Porcupine and `set` after `power_cut` (`scope: single`, `majority`, or `all`). | `NONLINEARIZABLE` or `LOST WRITE` |
 
 ## Verdicts
 
@@ -215,7 +230,7 @@ Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill r
 ## Five minutes
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.5.0
+go install github.com/kriyanshii/fuss@v0.6.0
 ```
 
 Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
@@ -259,10 +274,10 @@ Do not write into the target's data dir. Fuss does not. The demo server is
 
 ## In CI
 
-Other repos can call this composite action from a workflow. Pin the release—`kriyanshii/fuss@v0.5.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
+Other repos can call this composite action from a workflow. Pin the release—`kriyanshii/fuss@v0.6.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
 
 ```yaml
-    - uses: kriyanshii/fuss@v0.5.0
+    - uses: kriyanshii/fuss@v0.6.0
       with:
         config: path/to/your.yaml
         target: ./your-binary

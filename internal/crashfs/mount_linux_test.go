@@ -1,0 +1,418 @@
+//go:build linux
+
+package crashfs
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"golang.org/x/sys/unix"
+)
+
+func TestMountedCrashFS(t *testing.T) {
+	device, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
+	if err != nil {
+		t.Skipf("/dev/fuse unavailable: %v", err)
+	}
+	device.Close()
+	backingDir, mountDir := t.TempDir(), t.TempDir()
+	mount, err := Mount(backingDir, mountDir+"/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := mount.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	assertMounted(t, mountDir, true)
+	path := filepath.Join(mountDir, "file")
+	backing := filepath.Join(backingDir, "file")
+
+	t.Run("close discards on power cut", func(t *testing.T) {
+		f := openFile(t, path, os.O_CREATE|os.O_RDWR, 0o600)
+		writeString(t, f, "unflushed")
+		checkSize(t, f, 9)
+		checkFile(t, path, "unflushed")
+		checkFile(t, backing, "")
+		closeFile(t, f)
+		if got := mount.DropDirty(); got != (DropStats{Files: 1, Bytes: 9}) {
+			t.Fatalf("drop = %+v", got)
+		}
+		checkFile(t, path, "")
+	})
+
+	t.Run("fsync persists, truncation is volatile", func(t *testing.T) {
+		f := openFile(t, path, os.O_WRONLY, 0)
+		writeString(t, f, "durable")
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		closeFile(t, f)
+		if got := mount.DropDirty(); got != (DropStats{}) {
+			t.Fatalf("drop = %+v", got)
+		}
+		checkFile(t, path, "durable")
+		checkFile(t, backing, "durable")
+
+		f = openFile(t, path, os.O_RDWR|os.O_TRUNC, 0)
+		checkSize(t, f, 0)
+		if err := f.Truncate(3); err != nil {
+			t.Fatal(err)
+		}
+		closeFile(t, f)
+		checkFile(t, path, "\x00\x00\x00")
+		checkFile(t, backing, "durable")
+		if got := mount.DropDirty(); got != (DropStats{Files: 1}) {
+			t.Fatalf("drop = %+v", got)
+		}
+		checkFile(t, path, "durable")
+	})
+
+	t.Run("rename preserves pending data and fdatasync", func(t *testing.T) {
+		dir := filepath.Join(mountDir, "dir")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		f := openFile(t, path, os.O_WRONLY|os.O_APPEND, 0)
+		writeString(t, f, "+")
+		newPath := filepath.Join(dir, "new")
+		if err := os.Rename(path, newPath); err != nil {
+			t.Fatal(err)
+		}
+		checkFile(t, newPath, "durable+")
+		checkFile(t, filepath.Join(backingDir, "dir", "new"), "durable")
+		if err := unix.Fdatasync(int(f.Fd())); err != nil {
+			t.Fatal(err)
+		}
+		closeFile(t, f)
+		mount.DropDirty()
+		checkFile(t, newPath, "durable+")
+		if err := os.Remove(newPath); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(backingDir, "dir", "new")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("backing after unlink: %v", err)
+		}
+	})
+
+	t.Run("synchronous opens", func(t *testing.T) {
+		for _, flag := range []int{syscall.O_SYNC, syscall.O_DSYNC} {
+			f := openFile(t, path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC|flag, 0o600)
+			writeString(t, f, "sync")
+			checkFile(t, backing, "sync")
+			closeFile(t, f)
+			if got := mount.DropDirty(); got != (DropStats{}) {
+				t.Fatalf("drop = %+v", got)
+			}
+			checkFile(t, path, "sync")
+			f = openFile(t, path, os.O_RDWR|flag, 0)
+			if err := f.Truncate(1); err != nil {
+				t.Fatal(err)
+			}
+			closeFile(t, f)
+			checkFile(t, path, "s")
+			if got := mount.DropDirty(); got != (DropStats{Files: 1}) {
+				t.Fatalf("drop after truncate = %+v", got)
+			}
+			checkFile(t, path, "sync")
+		}
+	})
+
+	t.Run("concurrent drop fences old writes", func(t *testing.T) {
+		f := openFile(t, path, os.O_WRONLY, 0)
+		defer closeFile(t, f)
+		var writers sync.WaitGroup
+		for i := range 12 {
+			writers.Go(func() {
+				if _, err := f.WriteAt([]byte{'x'}, int64(i)); err != nil && !errors.Is(err, syscall.EIO) {
+					t.Errorf("write during cut: %v", err)
+				}
+			})
+		}
+		mount.DropDirty()
+		writers.Wait()
+		if _, err := f.WriteAt([]byte("late"), 0); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("write from pre-cut handle: %v", err)
+		}
+		checkFile(t, path, "sync")
+		checkFile(t, backing, "sync")
+	})
+
+	t.Run("statx overlays dirty size and handles open-unlinked files", func(t *testing.T) {
+		p := filepath.Join(mountDir, "statx-file")
+		f := openFile(t, p, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		writeString(t, f, "unsynced-statx")
+
+		var stx unix.Statx_t
+		if err := unix.Statx(unix.AT_FDCWD, p, 0, unix.STATX_SIZE|unix.STATX_BLOCKS|unix.STATX_MTIME, &stx); err != nil {
+			t.Fatalf("path statx failed: %v", err)
+		}
+		if stx.Size != uint64(len("unsynced-statx")) {
+			t.Fatalf("path statx size = %d; want %d", stx.Size, len("unsynced-statx"))
+		}
+		if stx.Blocks == 0 {
+			t.Fatalf("path statx blocks = 0 for dirty file")
+		}
+
+		// Unlink while open: AT_EMPTY_PATH statx must still succeed with dirty size.
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		var fdStx unix.Statx_t
+		if err := unix.Statx(int(f.Fd()), "", unix.AT_EMPTY_PATH, unix.STATX_SIZE|unix.STATX_BLOCKS, &fdStx); err != nil {
+			t.Fatalf("open-unlinked statx failed: %v", err)
+		}
+		if fdStx.Size != uint64(len("unsynced-statx")) {
+			t.Fatalf("open-unlinked statx size = %d; want %d", fdStx.Size, len("unsynced-statx"))
+		}
+		closeFile(t, f)
+		// Wait briefly for async FUSE_RELEASE and verify Release evicted the
+		// unlinked dirty inode without needing DropDirty.
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			mount.cache.mu.Lock()
+			n := len(mount.cache.dirty)
+			mount.cache.mu.Unlock()
+			if n == 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		mount.cache.mu.Lock()
+		remaining := len(mount.cache.dirty)
+		mount.cache.mu.Unlock()
+		if remaining != 0 {
+			t.Fatalf("dirty entries remaining after closing open-unlinked file = %d; want 0", remaining)
+		}
+		if got := mount.DropDirty(); got != (DropStats{}) {
+			t.Fatalf("drop after closing open-unlinked dirty file = %+v; want zero", got)
+		}
+	})
+
+	t.Run("evict unreachable dirty files on unlink and rename overwrite", func(t *testing.T) {
+		tmp := filepath.Join(mountDir, "dirty-temp")
+		f := openFile(t, tmp, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		writeString(t, f, "ephemeral")
+		closeFile(t, f)
+		if err := os.Remove(tmp); err != nil {
+			t.Fatal(err)
+		}
+		if got := mount.DropDirty(); got != (DropStats{}) {
+			t.Fatalf("drop after unlink of closed dirty file = %+v; want zero", got)
+		}
+
+		// Overwriting a closed dirty file via Rename also evicts it.
+		victim := filepath.Join(mountDir, "victim")
+		vf := openFile(t, victim, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		writeString(t, vf, "dirty-victim")
+		closeFile(t, vf)
+
+		repl := filepath.Join(mountDir, "replacement")
+		rf := openFile(t, repl, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		writeString(t, rf, "clean")
+		if err := rf.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		closeFile(t, rf)
+
+		if err := os.Rename(repl, victim); err != nil {
+			t.Fatal(err)
+		}
+		if got := mount.DropDirty(); got != (DropStats{}) {
+			t.Fatalf("drop after rename overwrite of dirty file = %+v; want zero", got)
+		}
+		checkFile(t, victim, "clean")
+		if err := os.Remove(victim); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("hard link exposes dirty size and data", func(t *testing.T) {
+		src := filepath.Join(mountDir, "link-src")
+		dst := filepath.Join(mountDir, "link-dst")
+		f := openFile(t, src, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		writeString(t, f, "dirty-link-data")
+		closeFile(t, f)
+
+		if err := os.Link(src, dst); err != nil {
+			t.Fatal(err)
+		}
+		st, err := os.Stat(dst)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Size() != int64(len("dirty-link-data")) {
+			t.Fatalf("hardlink stat size = %d; want %d", st.Size(), len("dirty-link-data"))
+		}
+		var stx unix.Statx_t
+		if err := unix.Statx(unix.AT_FDCWD, dst, 0, unix.STATX_SIZE, &stx); err != nil {
+			t.Fatal(err)
+		}
+		if stx.Size != uint64(len("dirty-link-data")) {
+			t.Fatalf("hardlink statx size = %d; want %d", stx.Size, len("dirty-link-data"))
+		}
+		checkFile(t, dst, "dirty-link-data")
+
+		// Unlinking one name keeps dirty data because nlink is still 1.
+		if err := os.Remove(src); err != nil {
+			t.Fatal(err)
+		}
+		checkFile(t, dst, "dirty-link-data")
+		if got := mount.DropDirty(); got != (DropStats{Files: 1, Bytes: int64(len("dirty-link-data"))}) {
+			t.Fatalf("drop with remaining hardlink = %+v", got)
+		}
+		checkFile(t, dst, "")
+		if err := os.Remove(dst); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("freeze blocks mutating handlers during power cut", func(t *testing.T) {
+		fp := filepath.Join(mountDir, "frozen-file")
+		f := openFile(t, fp, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
+		writeString(t, f, "durable-before-freeze")
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
+
+		mount.Freeze()
+		if _, err := f.WriteAt([]byte("nope"), 0); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("write while frozen = %v; want EIO", err)
+		}
+		if _, err := os.OpenFile(fp, os.O_WRONLY|os.O_TRUNC, 0); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("open(O_TRUNC) while frozen = %v; want EIO", err)
+		}
+		if err := os.Truncate(fp, 0); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("truncate while frozen = %v; want EIO", err)
+		}
+		if _, err := os.OpenFile(filepath.Join(mountDir, "new-frozen"), os.O_CREATE|os.O_WRONLY, 0o600); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("create while frozen = %v; want EIO", err)
+		}
+		if err := os.Link(fp, filepath.Join(mountDir, "link-frozen")); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("link while frozen = %v; want EIO", err)
+		}
+		if err := os.Rename(fp, filepath.Join(mountDir, "renamed-frozen")); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("rename while frozen = %v; want EIO", err)
+		}
+		if err := os.Remove(fp); !errors.Is(err, syscall.EIO) {
+			t.Fatalf("unlink while frozen = %v; want EIO", err)
+		}
+
+		if got := mount.DropDirty(); got != (DropStats{}) {
+			t.Fatalf("drop while frozen = %+v; want zero", got)
+		}
+		mount.Unfreeze()
+		closeFile(t, f)
+
+		checkFile(t, fp, "durable-before-freeze")
+		checkFile(t, filepath.Join(backingDir, "frozen-file"), "durable-before-freeze")
+		if err := os.Remove(fp); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	if err := mount.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertMounted(t, mountDir, false)
+	entries, err := os.ReadDir(mountDir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("underlying mount dir: %v, %v", entries, err)
+	}
+	if _, err := Mount(backingDir, backingDir+"/"); err == nil {
+		t.Fatal("accepted same backing and mount dir")
+	}
+	assertMounted(t, backingDir, false)
+}
+
+func TestPreCancelledFileWriteLeavesCacheClean(t *testing.T) {
+	c := pageCache{}
+	f := cacheFile{cache: &c}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if n, errno := f.Write(ctx, []byte("cancelled"), 0); n != 0 || errno != syscall.EIO {
+		t.Fatalf("cancelled write = %d, %v", n, errno)
+	}
+	if n, errno := f.Write(context.Background(), nil, 0); n != 0 || errno != fs.OK {
+		t.Fatalf("empty write = %d, %v", n, errno)
+	}
+	if got := c.discard(); got != (DropStats{}) {
+		t.Fatalf("drop = %+v", got)
+	}
+}
+
+func assertMounted(t *testing.T, path string, want bool) {
+	t.Helper()
+	mounted, err := isMounted(path)
+	if err != nil || mounted != want {
+		t.Fatalf("mounted at %s = %t, %v; want %t", path, mounted, err, want)
+	}
+}
+
+func checkFile(t *testing.T, path, want string) {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil || string(b) != want {
+		t.Fatalf("read %s = %q, %v; want %q", path, b, err, want)
+	}
+}
+
+func openFile(t *testing.T, path string, flags int, mode os.FileMode) *os.File {
+	t.Helper()
+	f, err := os.OpenFile(path, flags, mode)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	return f
+}
+
+func writeString(t *testing.T, f *os.File, s string) {
+	t.Helper()
+	if n, err := f.WriteString(s); err != nil || n != len(s) {
+		t.Fatalf("write %q = %d, %v", s, n, err)
+	}
+}
+
+func closeFile(t *testing.T, f *os.File) {
+	t.Helper()
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func checkSize(t *testing.T, f *os.File, want int64) {
+	t.Helper()
+	st, err := f.Stat()
+	if err != nil || st.Size() != want {
+		t.Fatalf("stat = %v, %v; want size %d", st, err, want)
+	}
+}
+
+func TestMountedCrashFSCloseBusyMount(t *testing.T) {
+	device, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
+	if err != nil {
+		t.Skipf("/dev/fuse unavailable: %v", err)
+	}
+	device.Close()
+	backing, dir := t.TempDir(), t.TempDir()
+	mount, err := Mount(backing, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mount.Close()
+	f := openFile(t, dir, os.O_RDONLY, 0)
+	if err := mount.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertMounted(t, dir, false)
+	closeFile(t, f)
+}

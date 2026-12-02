@@ -360,13 +360,32 @@ If any node is not ready within `topology.ready.timeout`, the check verdict
 is `UNKNOWN` (never `PASS`). At the end of `CheckNamed`, every node gets
 `SIGTERM`, then `SIGKILL` after `topology.stop_grace`. Trial JSON evidence
 includes `topology`: each node's `i`, `pid`, `port`, `data_dir`,
-`start_time`, `ready`, `stop`, and `exit_status`.
+`start_time`, `ready`, `stop`, and `exit_status` (plus `backing_dir` when
+`topology.crash_fs` is true).
 
 **`topology.nodes`** (int, default: `0`). Count of peer processes. `0` or
 absent disables topology. Example: `nodes: 3`
 
 **`topology.data_dir`** (string, default: `${dir}/node${i}`). Expanded per
-node and created before start. Example: `data_dir: "${dir}/node${i}"`
+node and created before start. When `topology.crash_fs` is true, each node's
+`data_dir` must be a fresh subdirectory inside `${dir}` and serves as that
+node's FUSE mount point. Example: `data_dir: "${dir}/node${i}"`
+
+**`topology.crash_fs`** (bool, default: `false`). Mounts a rootless per-node
+FUSE crash filesystem at each node's `${data_dir}`, backed by a private
+directory under `${dir}/.crashfs-*` (reported per node as
+`evidence.topology[].backing_dir`). Unsynced writes and truncations stay in
+memory until `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`, and are discarded by
+the `power_cut` nemesis action. Requires Linux, accessible `/dev/fuse`, and
+`fusermount3` or `fusermount`. Rejected when `topology.nodes` is `0`.
+Because `crashfs` opens files with `FOPEN_DIRECT_IO` and disables
+`CAP_DIRECT_IO_ALLOW_MMAP` to prevent stale kernel page-cache reads after a
+cut, `mmap`-backed engines such as `bbolt` or LMDB fail with `ENODEV` if
+placed directly on `${data_dir}`. When the target exposes a separate WAL
+flag, put the WAL on `${data_dir}` and keep the `mmap`-backed directory
+outside it (for example on `etcd`: `--wal-dir "${data_dir}/wal"` and
+`--data-dir "${dir}/etcd-data-${i}"`).
+Example: `crash_fs: true`
 
 **`topology.ports.base`** (int, default: `0`). When `0`, each node gets a
 free `127.0.0.1` port. When greater than zero, node `i` uses `base + i`.
@@ -513,7 +532,34 @@ re-checks ready. `heal_all` restores every peer and client proxy link to
 healthy, including sockets that discarded bytes under `blackhole`.
 
 Actions: `isolate_node`, `isolate_client`, `partition_halves`, `cut_link`,
-`kill_node`, `pause_node`, `heal_all`. `weight` defaults to 1.
+`kill_node`, `power_cut`, `pause_node`, `heal_all`. `weight` defaults to 1.
+
+**`power_cut`** requires `topology.crash_fs: true`, Linux, accessible
+`/dev/fuse`, and `fusermount3` or `fusermount`. It freezes the targeted
+mount(s), kills each targeted node's process group and drains it, discards
+unsynced file writes and truncations, unfreezes, and restarts the node(s) at
+the same `${data_dir}` after `restart_delay`.
+
+- `scope`: `single` (default), `majority` (`floor(N/2)+1` running nodes,
+  seeded random subset), or `all` (all running nodes simultaneously, for
+  cluster/rack outages). Unknown values are rejected at load.
+- `target`: required when `scope` is `single` (same values as `kill_node`:
+  `random`, `leader`, or a node index); rejected when `scope` is `majority`
+  or `all`.
+
+The event's `details` includes `scope`, `restart_delay`, and aggregated
+`dropped_files` and `dropped_bytes`. A cut that discarded no dirty files
+(`dropped_files=0`) still appears in `summary.txt` but does not satisfy
+`fault_action_fired` or `fault_during_inflight`. Replay and `-shrink-bundle`
+re-run the exact recorded `targets` list and `restart_delay`.
+
+Examples:
+- `{ type: power_cut, target: random, restart_delay: 250ms }`
+- `{ type: power_cut, scope: majority, restart_delay: 1s }`
+- `{ type: power_cut, scope: all, restart_delay: 1s }`
+
+See [crash filesystem semantics](../../internal/crashfs/README.md) for
+the file and directory behavior.
 
 **`cut_link`** faults one peer pair and leaves every other peer link and every
 client link up. With three nodes, `direction: both` is a bridge: `from` and

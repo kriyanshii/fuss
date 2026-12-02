@@ -5,7 +5,7 @@ Point fuss at your binary, a 3-node YAML file, and a seed. The same seed replays
 ## Install
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.5.0
+go install github.com/kriyanshii/fuss@v0.6.0
 ```
 
 Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
@@ -16,7 +16,7 @@ From a checkout of this repo: `go build -o fuss .`
 
 `isolate_node` and `partition_halves` put fuss proxies on the peer path. Bind peers on `127.0.0.1:${port}` and advertise `${node_proxy_addr_i}`. That variable is set when `peers.via_proxy` is true and `proxy_mode` is `per_node` or `per_node_owned` (`per_node` `isolate_node` needs `direction: inbound`; `per_node_owned` keeps the default `both`). The default `per_pair` mode has no single advertise address: node `i` dials `${peer_addr_j}`, which is empty when `j` is `i`.
 
-A process that only binds and advertises one `127.0.0.1` port can still take `isolate_client` (requires `client_via_proxy: true`), `kill_node`, and `pause_node`.
+A process that only binds and advertises one `127.0.0.1` port can still take `isolate_client` (requires `client_via_proxy: true`), `kill_node`, `pause_node`, and (on Linux with `/dev/fuse` and `topology.crash_fs: true`) `power_cut` (`scope: single`, `majority`, or `all`).
 
 ## Minimal `fuss.yaml`
 
@@ -121,7 +121,7 @@ Workers alternate transfers and snapshot reads. After the quiet period, Fuss rea
 
 ## GitHub Actions
 
-`kriyanshii/fuss@v0.5.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repositories (Rust, C++, Python) do not need a Go toolchain. When pinned to a branch or commit SHA (or if a release asset is unavailable), the action falls back to `go build`.
+`kriyanshii/fuss@v0.6.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repositories (Rust, C++, Python) do not need a Go toolchain. When pinned to a branch or commit SHA (or if a release asset is unavailable), the action falls back to `go build`.
 
 `action.yml` inputs are `config` (required), `seed` (default `"1"`), `n` (default `"10"`), `target` (optional; passed as `-target`), `expected-verdict` (default `PASS`), and `version` (optional `v*` release tag override). The action runs `-target-config`, `-seed`, `-n`, and `-json`. Exit 2 or 3 fails the step. Any trial `verdict` other than `expected-verdict` fails it too.
 
@@ -135,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kriyanshii/fuss@v0.5.0
+      - uses: kriyanshii/fuss@v0.6.0
         with:
           config: fuss.yaml
           seed: "1"

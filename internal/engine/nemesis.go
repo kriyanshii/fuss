@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/kriyanshii/fuss/internal/crashfs"
 	"github.com/kriyanshii/fuss/proxy"
 )
 
@@ -40,7 +41,11 @@ func (rt *topologyRuntime) nemesisEvents() (events []NemesisEvent, ran bool) {
 }
 
 func (rt *topologyRuntime) recordNemesis(origin time.Time, e NemesisEvent) {
-	e.TimestampNS = time.Since(origin).Nanoseconds()
+	rt.recordNemesisAt(origin, time.Now(), e)
+}
+
+func (rt *topologyRuntime) recordNemesisAt(origin, when time.Time, e NemesisEvent) {
+	e.TimestampNS = when.Sub(origin).Nanoseconds()
 	if e.TimestampNS < 0 {
 		e.TimestampNS = 0
 	}
@@ -296,7 +301,41 @@ func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev N
 			return
 		}
 	}
+	if ev.Action == "power_cut" && len(ev.Targets) > 0 {
+		indices, err := parseTargetIndices(ev.Targets, len(rt.Nodes))
+		when := time.Now()
+		replayEv := NemesisEvent{
+			Action:  action.Type,
+			Targets: append([]string(nil), ev.Targets...),
+		}
+		if err != nil {
+			replayEv.Details = actionDetails(action, "error="+err.Error())
+		} else {
+			replayEv.Details = actionDetails(action, y.powerCutNodes(rt, indices, action.restartDelay))
+		}
+		rt.recordNemesisAt(origin, when, replayEv)
+		return
+	}
 	y.fireNemesis(t, rt, action, rng, origin)
+}
+
+func parseTargetIndices(targets []string, n int) ([]int, error) {
+	indices := make([]int, 0, len(targets))
+	seen := make(map[int]bool, len(targets))
+	for _, name := range targets {
+		idx, err := parseNodeRef(name)
+		if err != nil {
+			return nil, err
+		}
+		if idx < 0 || idx >= n {
+			return nil, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+		}
+		if !seen[idx] {
+			seen[idx] = true
+			indices = append(indices, idx)
+		}
+	}
+	return indices, nil
 }
 
 func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
@@ -328,6 +367,16 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 	}
 	if ev.Flow != "" {
 		match.Flow = ev.Flow
+	}
+	if ev.Action == "power_cut" {
+		if scope := nemesisDetail(ev.Details, "scope"); scope != "" {
+			match.Scope = scope
+		} else if match.Scope == "" {
+			match.Scope = "single"
+		}
+		if delay, err := time.ParseDuration(nemesisDetail(ev.Details, "restart_delay")); err == nil && delay >= 0 {
+			match.restartDelay = delay
+		}
 	}
 	switch ev.Action {
 	case "cut_link":
@@ -368,7 +417,17 @@ func minorityFromDetails(details string) ([]int, bool) {
 	return nil, false
 }
 
+func nemesisDetail(details, key string) string {
+	for _, field := range strings.Fields(details) {
+		if name, value, ok := strings.Cut(field, "="); ok && name == key {
+			return value
+		}
+	}
+	return ""
+}
+
 func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand, origin time.Time) {
+	when := time.Now()
 	ev := NemesisEvent{
 		Action:    action.Type,
 		Mode:      action.Mode,
@@ -411,6 +470,18 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 		}
 		ev.Targets = []string{nodeName(idx)}
 		ev.Details = actionDetails(action, y.killNodeLater(t, rt, idx, action.restartDelay))
+	case "power_cut":
+		indices, err := y.powerCutTargetIndices(t, rt, action, rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = make([]string, len(indices))
+		for i, idx := range indices {
+			ev.Targets[i] = nodeName(idx)
+		}
+		when = time.Now()
+		ev.Details = actionDetails(action, y.powerCutNodes(rt, indices, action.restartDelay))
 	case "pause_node":
 		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
 		if err != nil {
@@ -422,7 +493,11 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 	default:
 		ev.Details = actionDetails(action, "error=unknown action")
 	}
-	rt.recordNemesis(origin, ev)
+	if action.Type == "power_cut" {
+		rt.recordNemesisAt(origin, when, ev)
+	} else {
+		rt.recordNemesis(origin, ev)
+	}
 }
 
 func actionDetails(a yamlNemesisAction, extra string) string {
@@ -435,6 +510,13 @@ func actionDetails(a yamlNemesisAction, extra string) string {
 	}
 	if a.DropRate > 0 {
 		parts = append(parts, fmt.Sprintf("drop_rate=%g", a.DropRate))
+	}
+	if a.Type == "power_cut" {
+		scope := a.Scope
+		if scope == "" {
+			scope = "single"
+		}
+		parts = append(parts, "scope="+scope, "restart_delay="+a.restartDelay.String())
 	}
 	if a.Type == "kill_node" && a.RestartDelay != "" {
 		parts = append(parts, "restart_delay="+a.RestartDelay)
@@ -926,6 +1008,17 @@ func (y *YAMLAdapter) nemesisRecover(t *BaseTrial, rt *topologyRuntime, origin t
 	y.nemesisHealAll(rt)
 	y.nemesisUnpauseAll(rt)
 	notes := y.nemesisRestartDead(t, rt)
+	rt.mu.Lock()
+	var pending []<-chan struct{}
+	for _, node := range rt.Nodes {
+		if node != nil && node.powerCutDone != nil {
+			pending = append(pending, node.powerCutDone)
+		}
+	}
+	rt.mu.Unlock()
+	for _, done := range pending {
+		<-done
+	}
 	detail := "recovery"
 	if notes != "" {
 		detail += " " + notes
@@ -965,35 +1058,173 @@ func (y *YAMLAdapter) nemesisRestartDead(t *BaseTrial, rt *topologyRuntime) stri
 	return strings.Join(notes, " ")
 }
 func (y *YAMLAdapter) killNodeLater(t *BaseTrial, rt *topologyRuntime, idx int, delay time.Duration) string {
-	gen, err := y.killNode(rt, idx)
+	gen, err := y.killNode(rt, idx, false)
 	if err != nil {
 		return "error=" + err.Error()
 	}
+	return y.scheduleNodeRestart(rt, idx, gen, delay)
+}
+
+func (y *YAMLAdapter) powerCutTargetIndices(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand) ([]int, error) {
+	scope := action.Scope
+	if scope == "" {
+		scope = "single"
+	}
+	switch scope {
+	case "single":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			return nil, err
+		}
+		return []int{idx}, nil
+	case "majority", "all":
+		rt.mu.Lock()
+		var running []int
+		if !rt.Stopped {
+			for i, n := range rt.Nodes {
+				if n != nil && !n.dead && !n.restarting && n.powerCutDone == nil && n.cmd != nil && n.cmd.Process != nil && n.waitDone != nil {
+					running = append(running, i)
+				}
+			}
+		}
+		totalNodes := len(rt.Nodes)
+		rt.mu.Unlock()
+		if len(running) == 0 {
+			return nil, fmt.Errorf("no running topology nodes")
+		}
+		if scope == "all" {
+			return running, nil
+		}
+		want := totalNodes/2 + 1
+		if want > len(running) {
+			want = len(running)
+		}
+		perm := rng.Perm(len(running))
+		picked := make([]int, want)
+		for i := 0; i < want; i++ {
+			picked[i] = running[perm[i]]
+		}
+		slices.Sort(picked)
+		return picked, nil
+	default:
+		return nil, fmt.Errorf("unknown power_cut scope %q", scope)
+	}
+}
+
+func (y *YAMLAdapter) powerCutNode(rt *topologyRuntime, idx int, delay time.Duration) string {
+	return y.powerCutNodes(rt, []int{idx}, delay)
+}
+
+func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay time.Duration) string {
+	if len(indices) == 0 {
+		return "error=no running topology nodes"
+	}
+	mounts := make([]nodeCrashFS, len(indices))
+	for i, idx := range indices {
+		if idx < 0 || idx >= len(rt.crashMounts) || rt.crashMounts[idx] == nil {
+			return "error=no crashfs mount"
+		}
+		mounts[i] = rt.crashMounts[idx]
+	}
+	for _, m := range mounts {
+		m.Freeze()
+	}
+	unfrozen := false
+	defer func() {
+		if !unfrozen {
+			for _, m := range mounts {
+				m.Unfreeze()
+			}
+		}
+	}()
+
+	gens := make([]int, len(indices))
+	errs := make([]error, len(indices))
+	if len(indices) == 1 {
+		gens[0], errs[0] = y.killNode(rt, indices[0], true)
+	} else {
+		var wg sync.WaitGroup
+		for i, idx := range indices {
+			wg.Add(1)
+			go func(i, idx int) {
+				defer wg.Done()
+				gens[i], errs[i] = y.killNode(rt, idx, true)
+			}(i, idx)
+		}
+		wg.Wait()
+	}
+
+	killedCount := 0
+	var firstErr error
+	for _, err := range errs {
+		if err == nil {
+			killedCount++
+		} else if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if killedCount == 0 {
+		return "error=" + firstErr.Error()
+	}
+
+	rt.mu.Lock()
+	if rt.Stopped {
+		rt.mu.Unlock()
+		return "error=topology stopped"
+	}
+	var total crashfs.DropStats
+	for i, m := range mounts {
+		if errs[i] == nil {
+			st := m.DropDirty()
+			total.Files += st.Files
+			total.Bytes += st.Bytes
+		}
+	}
+	rt.mu.Unlock()
+
+	for _, m := range mounts {
+		m.Unfreeze()
+	}
+	unfrozen = true
+
+	if len(indices) == 1 {
+		return fmt.Sprintf("dropped_files=%d dropped_bytes=%d %s", total.Files, total.Bytes,
+			y.scheduleNodeRestart(rt, indices[0], gens[0], delay))
+	}
+	restartStatus := "restarted"
+	if delay > 0 {
+		restartStatus = "restart_in=" + delay.String()
+	}
+	for i, idx := range indices {
+		if errs[i] != nil {
+			continue
+		}
+		if res := y.scheduleNodeRestart(rt, idx, gens[i], delay); strings.HasPrefix(res, "error=") && !strings.HasPrefix(restartStatus, "error=") {
+			restartStatus = res
+		}
+	}
+	return fmt.Sprintf("dropped_files=%d dropped_bytes=%d %s", total.Files, total.Bytes, restartStatus)
+}
+
+func (y *YAMLAdapter) scheduleNodeRestart(rt *topologyRuntime, idx, gen int, delay time.Duration) string {
 	if delay <= 0 {
 		if err := y.restartNode(rt, idx, gen, false); err != nil {
 			return "error=" + err.Error()
 		}
 		return "restarted"
 	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.Stopped {
+		return "error=topology stopped"
+	}
 	timer := time.AfterFunc(delay, func() {
-		rt.mu.Lock()
-		stopped := rt.Stopped
-		rt.mu.Unlock()
-		if stopped {
-			return
-		}
 		_ = y.restartNode(rt, idx, gen, false)
 	})
-	rt.mu.Lock()
-	if rt.Stopped {
-		rt.mu.Unlock()
-		timer.Stop()
-		return "restart_in=" + delay.String()
-	}
 	rt.restarts = append(rt.restarts, timer)
-	rt.mu.Unlock()
 	return "restart_in=" + delay.String()
 }
+
 func (y *YAMLAdapter) pauseNodeFor(rt *topologyRuntime, idx int, d time.Duration) string {
 	rt.mu.Lock()
 	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {

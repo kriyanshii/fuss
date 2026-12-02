@@ -599,8 +599,9 @@ func shrinkableFaults(events []NemesisEvent) []NemesisEvent {
 }
 
 type shrinkObservation struct {
-	facts replayFacts
-	dir   string
+	facts         replayFacts
+	dir           string
+	unmountFailed bool
 }
 
 type shrinkReport struct {
@@ -678,6 +679,10 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts int, json bool) int
 	if err != nil {
 		fatal(err)
 	}
+	if err := adapter.checkCrashFSSupport(); err != nil {
+		fmt.Fprintln(os.Stderr, "fuss:", err)
+		return exitSetup
+	}
 	bin, source, err := adapter.ResolveBinary(targetFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fuss:", err)
@@ -713,20 +718,22 @@ func (y *YAMLAdapter) runShrinkTrial(seed int64, bin string, events []NemesisEve
 	y.replaySchedule = &cp
 	defer func() { y.replaySchedule = nil }()
 	result, err := runAdapterTrial(y, seed, bin, true)
-	if result != nil && result.dir != "" && err != nil {
+	if result != nil && result.dir != "" && err != nil && !result.unmountFailed {
 		os.RemoveAll(result.dir)
 	}
 	if err != nil {
 		return "", shrinkObservation{}, err
 	}
-	return result.verdict, shrinkObservation{facts: collectReplayFacts(result, bin), dir: result.dir}, nil
+	return result.verdict, shrinkObservation{
+		facts:         collectReplayFacts(result, bin),
+		dir:           result.dir,
+		unmountFailed: result.unmountFailed,
+	}, nil
 }
 
 func executeShrink(in shrinkInput, attempts int, run func([]NemesisEvent) (string, shrinkObservation, error)) (shrinkReport, error) {
 	kept, obs, trials, err := shrinkEvents(in.faults, attempts, in.verdict, run)
-	if obs.dir != "" {
-		defer os.RemoveAll(obs.dir)
-	}
+	defer dropShrinkDir(obs)
 	if err != nil {
 		return shrinkReport{}, err
 	}
@@ -834,7 +841,7 @@ func shrinkTry(events []NemesisEvent, attempts int, verdict string, run func([]N
 }
 
 func dropShrinkDir(obs shrinkObservation) {
-	if obs.dir != "" {
+	if obs.dir != "" && !obs.unmountFailed {
 		os.RemoveAll(obs.dir)
 	}
 }

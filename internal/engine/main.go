@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"flag"
 	"fmt"
 	"math/rand"
@@ -202,6 +203,13 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 	}
 	fmt.Fprintf(os.Stderr, "fuss: %s = %s (from %s)\n", adapter.Name(), bin, source)
 
+	if y, ok := adapter.(*YAMLAdapter); ok {
+		if err := y.checkCrashFSSupport(); err != nil {
+			fmt.Fprintln(os.Stderr, "fuss:", err)
+			return exitSetup
+		}
+	}
+
 	// Run specific control if requested
 	if control != "" {
 		if err := adapter.RunControl(control, seed, bin); err != nil {
@@ -351,7 +359,7 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 			}
 			failedBundles = append(failedBundles, failedDest)
 		}
-		if result.verdict == "PASS" {
+		if result.verdict == "PASS" && !result.unmountFailed {
 			os.RemoveAll(result.dir)
 		}
 	}
@@ -431,6 +439,7 @@ type adapterTrialResult struct {
 	porcupineHTML []byte
 	properties    []PropertyOutcome
 	summary       string
+	unmountFailed bool
 }
 
 // trialRecord is one -json trial line. reason sits next to verdict.
@@ -475,21 +484,8 @@ func trialRecord(mode string, seed int64, result *adapterTrialResult) map[string
 	return rec
 }
 
-// reapStarted stops a topology started by this trial, then kills and reaps cmd.
-// WaitBeforeKill can fail after Start. The hold process (sleep for a topology,
-// or the target itself) is not on the nemesis process list, so an early return
-// has to signal it here or it keeps running.
-func reapStarted(adapter Adapter, at AdapterTrial, cmd *exec.Cmd, done <-chan error) {
-	if y, ok := adapter.(*YAMLAdapter); ok && at != nil {
-		if rt, ok := at.Data()["topology"].(*topologyRuntime); ok {
-			y.stopTopology(rt)
-		}
-	}
-	reapCmd(cmd, done)
-}
-
 // reapCmd signals cmd and waits until the goroutine blocked in Cmd.Wait returns.
-func reapCmd(cmd *exec.Cmd, done <-chan error) {
+func reapCmd(cmd *exec.Cmd, done <-chan struct{}) {
 	if cmd != nil && cmd.Process != nil {
 		_ = kill(cmd)
 	}
@@ -543,20 +539,53 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 		result.delay = time.Duration(minMS+rng.Intn(span)) * time.Millisecond
 	}
 
-	// Start target
+	// Start target and publish the teardown inputs to the interrupt handler.
 	start := time.Now()
-	cmd, err := adapter.Start(at, log)
+	y, _ := adapter.(*YAMLAdapter)
+	var cmd *exec.Cmd
+	var rt *topologyRuntime
+	var done chan struct{}
+	started := make(chan struct{})
+	startCtx, cancelStart := context.WithCancel(context.Background())
+	defer cancelStart()
+	if bt, ok := at.(*BaseTrial); ok {
+		bt.Data()["start_ctx"] = startCtx
+	}
+	if y != nil && y.cfg.Topology.CrashFS {
+		defer watchCrashTrialInterrupt(dir, started, cancelStart, func() error {
+			reapCmd(cmd, done)
+			return y.stopTopology(rt)
+		})()
+	}
+	func() {
+		defer close(started)
+		defer func() { rt, _ = at.Data()["topology"].(*topologyRuntime) }()
+		cmd, err = adapter.Start(at, log)
+		if err == nil {
+			done = make(chan struct{})
+			go func() {
+				_ = cmd.Wait()
+				close(done)
+			}()
+		}
+	}()
 	if err != nil {
+		// Preserve the directory if an unmount failed during startup cleanup.
+		keepDir = rt != nil && rt.stopErr != nil
 		return nil, fmt.Errorf("start: %w", err)
 	}
+	if rt != nil && y != nil {
+		defer func() {
+			if stopErr := y.stopTopology(rt); stopErr != nil {
+				keepDir = true
+			}
+		}()
+	}
 
-	// Wait in background
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
 	reaped := false
 	defer func() {
 		if !reaped {
-			reapStarted(adapter, at, cmd, done)
+			reapCmd(cmd, done)
 		}
 	}()
 
@@ -620,7 +649,15 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 			result.verdict = "PASS"
 		}
 	}
-	if rt, ok := at.Data()["topology"].(*topologyRuntime); ok {
+	if rt != nil && y != nil {
+		if err := y.stopTopology(rt); err != nil {
+			result.unmountFailed = true
+			result.problems = append(result.problems, err)
+			if result.verdict == "PASS" {
+				result.verdict = "UNKNOWN"
+				result.reason = "crashfs_unmount"
+			}
+		}
 		result.topology = rt.evidence()
 		result.isolate = rt.isolateEvidence()
 		result.pause = rt.pauseEvidence()

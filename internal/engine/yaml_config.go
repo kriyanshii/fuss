@@ -36,6 +36,7 @@ type yamlTarget struct {
 // yamlTopology starts N peer processes for one trial. Empty Nodes means no topology.
 type yamlTopology struct {
 	Nodes          int           `yaml:"nodes"`
+	CrashFS        bool          `yaml:"crash_fs"`
 	DataDir        string        `yaml:"data_dir"`
 	Ports          yamlTopoPorts `yaml:"ports"`
 	Peers          yamlTopoPeers `yaml:"peers"`
@@ -189,6 +190,7 @@ func (n yamlNemesis) active() bool { return len(n.Actions) > 0 }
 type yamlNemesisAction struct {
 	Type          string  `yaml:"type"`
 	Target        string  `yaml:"target"`
+	Scope         string  `yaml:"scope"`
 	From          string  `yaml:"from"`
 	To            string  `yaml:"to"`
 	NodeFile      string  `yaml:"node_file"`
@@ -571,6 +573,9 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 			return nil, fmt.Errorf("target-config %s: steps[%q].delay %q: %w", path, st.Name, st.Delay, err)
 		}
 	}
+	if cfg.Topology.CrashFS && cfg.Topology.Nodes <= 0 {
+		return nil, fmt.Errorf("target-config %s: topology.crash_fs requires topology.nodes", path)
+	}
 	if err := validateNemesis(path, &cfg); err != nil {
 		return nil, err
 	}
@@ -734,7 +739,7 @@ func validateProperties(path string, cfg *yamlTarget) error {
 
 func knownNemesisAction(action string) bool {
 	switch action {
-	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "pause_node", "heal_all":
+	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "heal_all":
 		return true
 	default:
 		return false
@@ -833,10 +838,24 @@ func parseNemesisDuration(path, field, raw string, allowEmpty bool) (time.Durati
 }
 
 func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) error {
-	switch a.Type {
-	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "pause_node", "heal_all":
-	default:
+	if !knownNemesisAction(a.Type) {
 		return fmt.Errorf("target-config %s: nemesis action type %q is not supported", path, a.Type)
+	}
+	if a.Type == "power_cut" && !cfg.Topology.CrashFS {
+		return fmt.Errorf("target-config %s: power_cut requires topology.crash_fs: true", path)
+	}
+	if strings.TrimSpace(a.Scope) != "" {
+		if a.Type != "power_cut" {
+			return fmt.Errorf("target-config %s: nemesis %s does not support scope", path, a.Type)
+		}
+		a.Scope = strings.ToLower(strings.TrimSpace(a.Scope))
+		switch a.Scope {
+		case "single", "majority", "all":
+		default:
+			return fmt.Errorf("target-config %s: power_cut scope %q not supported (single, majority, or all)", path, a.Scope)
+		}
+	} else if a.Type == "power_cut" {
+		a.Scope = "single"
 	}
 	if a.Weight <= 0 {
 		a.Weight = 1
@@ -887,7 +906,7 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.jitter, err = optionalNemesisDuration(path, "jitter", a.Jitter); err != nil {
 		return err
 	}
-	if a.Type == "kill_node" {
+	if a.Type == "kill_node" || a.Type == "power_cut" {
 		if a.restartDelay, err = optionalNemesisDuration(path, "restart_delay", a.RestartDelay); err != nil {
 			return err
 		}
@@ -907,6 +926,14 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	case "isolate_node", "isolate_client", "kill_node", "pause_node":
 		if err := validateNemesisTarget(path, cfg, a); err != nil {
 			return err
+		}
+	case "power_cut":
+		if a.Scope == "single" {
+			if err := validateNemesisTarget(path, cfg, a); err != nil {
+				return err
+			}
+		} else if strings.TrimSpace(a.Target) != "" {
+			return fmt.Errorf("target-config %s: power_cut scope %q does not accept target", path, a.Scope)
 		}
 	case "cut_link":
 		if err := validateCutLink(path, cfg, a); err != nil {

@@ -1,0 +1,405 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kriyanshii/fuss/history"
+	"github.com/kriyanshii/fuss/internal/crashfs"
+)
+
+const powerCutYAML = `
+name: power-cut
+topology:
+  nodes: 1
+  crash_fs: %t
+  start: ["/bin/sleep", "60"]
+nemesis:
+  duration: 50ms
+  interval: 30ms
+  actions:
+    - { type: power_cut, target: "0", restart_delay: 30ms, weight: 2 }
+properties:
+  sometimes:
+    - name: dropped_dirty
+      fault_action_fired: {action: power_cut}
+`
+
+func TestPowerCutValidationAndHostSupport(t *testing.T) {
+	_, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(powerCutYAML, false)))
+	if err == nil || !strings.Contains(err.Error(), "power_cut requires topology.crash_fs: true") {
+		t.Fatalf("disabled crashfs: %v", err)
+	}
+	y, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(powerCutYAML, true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := y.cfg.Nemesis.Actions[0]
+	if !y.cfg.Topology.CrashFS || a.restartDelay != 30*time.Millisecond || a.Weight != 2 {
+		t.Fatalf("parsed action: %+v", a)
+	}
+	if err := crashfs.CheckSupport(); errors.Is(err, crashfs.ErrPowerCutUnsupported) {
+		if code := runAdapter(y, "/bin/sh", 1, 1, true, ""); code != exitSetup {
+			t.Fatalf("unsupported crashfs returned %d", code)
+		}
+	}
+}
+
+func TestPowerCutNoOpDoesNotMeetSometimes(t *testing.T) {
+	y, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(powerCutYAML, true)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	trial := NewBaseTrial(1, t.TempDir(), "/bin/sh", "power-cut")
+	rt := &topologyRuntime{Nodes: []*topologyNode{{Index: 0}}}
+	trial.Data()["topology"] = rt
+	y.fireNemesis(trial, rt, y.cfg.Nemesis.Actions[0], rand.New(rand.NewSource(1)), time.Now())
+	if evs, _ := rt.nemesisEvents(); len(evs) != 1 || !strings.Contains(evs[0].Details, "error=no crashfs mount") {
+		t.Fatalf("missing mount events: %+v", evs)
+	}
+	rt.Nemesis.Events = append(rt.Nemesis.Events,
+		NemesisEvent{Action: "power_cut", Targets: []string{"node_0"}, Details: "dropped_files=0 dropped_bytes=0 restarted"})
+	outcomes, _ := y.evalProperties(trial)
+	tallies := y.propertyTallies()
+	observeProperties(tallies, outcomes)
+	if got := unmetSometimes(tallies, false); len(got) != 1 || got[0].Hits != 0 {
+		t.Fatalf("no-op cuts counted: %+v", tallies)
+	}
+	rt.Nemesis.Events = append(rt.Nemesis.Events,
+		NemesisEvent{Action: "power_cut", Targets: []string{"node_0"}, Details: "dropped_files=1 dropped_bytes=0 restarted"})
+	outcomes, _ = y.evalProperties(trial)
+	if len(outcomes) != 1 || !outcomes[0].Hit {
+		t.Fatalf("size-only cut missed: %+v", outcomes)
+	}
+}
+
+func TestCrashFSTopologyMountPath(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "node0")
+	if err := makeTopologyMountDir(root, dir+"/"); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeTopologyMountDir(root, dir); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("reused mount dir: %v", err)
+	}
+	if err := makeTopologyMountDir(root, root+"/"); err == nil {
+		t.Fatal("accepted the trial root as a mount")
+	}
+	outside := t.TempDir()
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeTopologyMountDir(root, filepath.Join(link, "node")); err == nil {
+		t.Fatal("accepted mount path through a symlink outside the trial")
+	}
+}
+
+func TestDurabilityChecksRequireWritesAndPreserveSafetySummary(t *testing.T) {
+	quiet := &yamlEventuallyCheck{N: 1}
+	if cr, _ := runCoreChecks(coreSpec{ops: []history.OpRecord{{Op: history.OpGet, Status: history.StatusOK}}, set: true}); cr.Verdict != "FAIL" {
+		t.Fatalf("zero writes: %+v", cr)
+	}
+	var bankBalance int64 = 100
+	bank := yamlBankCheck{Accounts: 2, InitialBalance: &bankBalance}
+	read := history.OpRecord{Op: history.OpReadAll, Status: history.StatusOK, Balances: map[string]int64{"0": 100, "1": 100}}
+	if cr, _ := runCoreChecks(coreSpec{ops: []history.OpRecord{read}, bank: &bank, bankFinalReads: []history.OpRecord{read}}); cr.Verdict != "FAIL" || cr.Reason != "bank_no_transfers" {
+		t.Fatalf("zero transfers: %+v", cr)
+	}
+
+	ops := []history.OpRecord{
+		{Process: 1, Op: history.OpPut, Key: "k", Value: "v", Status: history.StatusOK, CallNS: 1, ReturnNS: 2},
+		{Process: 2, Op: history.OpGet, Key: "k", Status: history.StatusOK, CallNS: 4, ReturnNS: 5},
+	}
+	obs := []history.Observation{{Key: "k", Status: history.StatusOK, Absent: true}}
+	tests := []struct {
+		name, verdict, summary string
+		spec                   coreSpec
+	}{
+		{"porcupine", "NONLINEARIZABLE", "NONLINEARIZABLE", coreSpec{ops: ops, porcupine: true, porcupineTimeout: time.Second}},
+		{"set", "LOST WRITE", "acknowledged", coreSpec{ops: ops, obs: obs, set: true}},
+		{"bank", "FAIL", "bank_conservation", coreSpec{bank: &bank, ops: []history.OpRecord{
+			{Op: history.OpReadAll, Status: history.StatusOK, Balances: map[string]int64{"0": 100, "1": 99}},
+		}}},
+	}
+	scenario := writeYAML(t, "name: durability\n")
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := tc.spec
+			spec.eventually = quiet
+			spec.quietStart, spec.quietEnd = 10, 20
+			cr, _ := runCoreChecks(spec)
+			if cr.Verdict != tc.verdict || !strings.Contains(cr.Summary, tc.summary) {
+				t.Fatalf("safety verdict: %+v", cr)
+			}
+			out := filepath.Join(t.TempDir(), "bundle")
+			facts := replayFacts{Verdict: cr.Verdict, FailureSummary: cr.Summary}
+			if err := writeReplayBundle(out, scenario, "/bin/sh", "durability", 1, facts); err != nil {
+				t.Fatal(err)
+			}
+			if text := string(readTestFile(t, filepath.Join(out, "summary.txt"))); !strings.Contains(text, tc.summary) {
+				t.Fatalf("summary = %q", text)
+			}
+		})
+	}
+}
+
+type fakeCrashFS struct {
+	calls []string
+}
+
+func (f *fakeCrashFS) Freeze()                    { f.calls = append(f.calls, "freeze") }
+func (f *fakeCrashFS) Unfreeze()                  { f.calls = append(f.calls, "unfreeze") }
+func (f *fakeCrashFS) DropDirty() crashfs.DropStats { f.calls = append(f.calls, "drop"); return crashfs.DropStats{} }
+func (f *fakeCrashFS) Close() error               { f.calls = append(f.calls, "close"); return nil }
+
+func TestPowerCutFreezeUnfreezeOnError(t *testing.T) {
+	y := &YAMLAdapter{}
+	fake := &fakeCrashFS{}
+	rt := &topologyRuntime{
+		Nodes:       []*topologyNode{{Index: 0}},
+		crashMounts: []nodeCrashFS{fake},
+	}
+	// Node has no killable process -> killNode fails; Unfreeze must still run.
+	detail := y.powerCutNode(rt, 0, 0)
+	if !strings.Contains(detail, "error=") {
+		t.Fatalf("expected error detail, got %q", detail)
+	}
+	want := []string{"freeze", "unfreeze"}
+	if !slices.Equal(fake.calls, want) {
+		t.Fatalf("calls = %v; want %v", fake.calls, want)
+	}
+}
+
+func TestWaitTopologyReadyCancelsPromptly(t *testing.T) {
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{
+		Ready: yamlTopoReady{File: "${dir}/never-exists", Timeout: "60s"},
+	}}}
+	node := &topologyNode{Index: 0, waitDone: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	err := y.waitTopologyReady(ctx, node, map[string]string{"dir": t.TempDir()}, 60*time.Second)
+	elapsed := time.Since(start)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v; want context.Canceled", err)
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("waitTopologyReady took %v after cancel", elapsed)
+	}
+}
+
+func TestShrinkSkipsRemoveAllWhenUnmountFailed(t *testing.T) {
+	// Direct unit check on dropShrinkDir.
+	mountedDir := filepath.Join(t.TempDir(), "still-mounted")
+	if err := os.Mkdir(mountedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dropShrinkDir(shrinkObservation{dir: mountedDir, unmountFailed: true})
+	if _, err := os.Stat(mountedDir); err != nil {
+		t.Fatalf("dropShrinkDir removed dir with unmountFailed=true: %v", err)
+	}
+	dropShrinkDir(shrinkObservation{dir: mountedDir, unmountFailed: false})
+	if _, err := os.Stat(mountedDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("dropShrinkDir kept dir with unmountFailed=false: %v", err)
+	}
+
+	// End-to-end executeShrink check: neither rejected nor kept unmountFailed dirs are removed.
+	scenario := writeYAML(t, "name: shrink-unmount\n")
+	out := filepath.Join(t.TempDir(), "shrunk-out")
+	var preserved []string
+	var calls int
+	_, err := executeShrink(shrinkInput{
+		out:          out,
+		scenarioPath: scenario,
+		binaryPath:   "/bin/sh",
+		targetName:   "shrink-unmount",
+		seed:         1,
+		verdict:      "FAIL",
+		faults: []NemesisEvent{
+			{Action: "power_cut", Targets: []string{"node_0"}},
+			{Action: "power_cut", Targets: []string{"node_1"}},
+		},
+	}, 1, func(events []NemesisEvent) (string, shrinkObservation, error) {
+		calls++
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "target.log"), []byte("log\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		preserved = append(preserved, dir)
+		verdict := "PASS"
+		if calls == 1 {
+			verdict = "FAIL"
+		}
+		return verdict, shrinkObservation{
+			facts:         replayFacts{Verdict: verdict, HasNemesis: true, Nemesis: events},
+			dir:           dir,
+			unmountFailed: true,
+		}, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preserved) < 2 {
+		t.Fatalf("expected multiple shrink trials, got %d", len(preserved))
+	}
+	for _, dir := range preserved {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("executeShrink deleted unmountFailed dir %s: %v", dir, err)
+		}
+	}
+}
+
+func TestPowerCutZeroDropAppearsInSummaryButNotSometimes(t *testing.T) {
+	ops := []history.OpRecord{
+		{Process: 1, Op: history.OpPut, Key: "k", Value: "v1", Status: history.StatusOK, CallNS: 10, ReturnNS: 20},
+		{Process: 2, Op: history.OpGet, Key: "k", Value: "", Status: history.StatusOK, CallNS: 30, ReturnNS: 40},
+	}
+	zeroCut := NemesisEvent{
+		TimestampNS: 15,
+		Action:      "power_cut",
+		Targets:     []string{"node_0"},
+		Details:     "dropped_files=0 dropped_bytes=0 restarted",
+	}
+	errCut := NemesisEvent{
+		TimestampNS: 16,
+		Action:      "power_cut",
+		Targets:     []string{"node_0"},
+		Details:     "error=no crashfs mount",
+	}
+	events := []NemesisEvent{zeroCut, errCut}
+
+	// SOMETIMES coverage must still reject dropped_files=0.
+	if faultActionFired(events, "power_cut") {
+		t.Fatal("zero-drop power_cut satisfied fault_action_fired")
+	}
+	if faultDuringInflight(ops, events) {
+		t.Fatal("zero-drop power_cut satisfied fault_during_inflight")
+	}
+
+	// summary.txt must include the executed zero-drop power_cut (with dropped_files/dropped_bytes)
+	// and exclude the errored power_cut.
+	overlap := overlappingNemesis(events, ops)
+	if len(overlap) != 1 || overlap[0].TimestampNS != 15 {
+		t.Fatalf("overlappingNemesis = %+v; want only zero-drop event", overlap)
+	}
+	cr, _ := runCoreChecks(coreSpec{
+		ops:              ops,
+		nemesis:          events,
+		porcupine:        true,
+		porcupineTimeout: time.Second,
+	})
+	if cr.Verdict != "NONLINEARIZABLE" {
+		t.Fatalf("verdict = %+v; want NONLINEARIZABLE", cr)
+	}
+	if !strings.Contains(cr.Summary, "action=power_cut targets=node_0") ||
+		!strings.Contains(cr.Summary, "dropped_files=0 dropped_bytes=0") {
+		t.Fatalf("summary missing zero-drop power_cut details:\n%s", cr.Summary)
+	}
+	if strings.Contains(cr.Summary, "timestamp_ns=16") {
+		t.Fatalf("summary included errored power_cut:\n%s", cr.Summary)
+	}
+}
+
+func TestPowerCutScopeValidation(t *testing.T) {
+	base := `
+name: scope-val
+topology:
+  nodes: 3
+  crash_fs: true
+  start: ["/bin/sleep", "60"]
+nemesis:
+  duration: 50ms
+  interval: 30ms
+  actions:
+    - %s
+`
+	valid := []struct {
+		name      string
+		action    string
+		wantScope string
+	}{
+		{"default single", `{ type: power_cut, target: "0" }`, "single"},
+		{"explicit single", `{ type: power_cut, scope: single, target: random }`, "single"},
+		{"majority", `{ type: power_cut, scope: majority, restart_delay: 100ms }`, "majority"},
+		{"all", `{ type: power_cut, scope: all, restart_delay: 100ms }`, "all"},
+	}
+	for _, tc := range valid {
+		t.Run(tc.name, func(t *testing.T) {
+			y, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(base, tc.action)))
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got := y.cfg.Nemesis.Actions[0].Scope; got != tc.wantScope {
+				t.Fatalf("scope = %q; want %q", got, tc.wantScope)
+			}
+		})
+	}
+
+	invalid := []struct {
+		name    string
+		action  string
+		wantErr string
+	}{
+		{"unknown scope", `{ type: power_cut, scope: rack }`, `power_cut scope "rack" not supported`},
+		{"majority with target", `{ type: power_cut, scope: majority, target: "0" }`, `does not accept target`},
+		{"all with target", `{ type: power_cut, scope: all, target: random }`, `does not accept target`},
+		{"scope on kill_node", `{ type: kill_node, scope: all, target: "0" }`, `does not support scope`},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(base, tc.action)))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v; want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestPowerCutScopeSummaryAndSometimes(t *testing.T) {
+	ops := []history.OpRecord{
+		{Process: 1, Op: history.OpPut, Key: "k", Value: "v1", Status: history.StatusOK, CallNS: 10, ReturnNS: 20},
+		{Process: 2, Op: history.OpGet, Key: "k", Value: "", Status: history.StatusOK, CallNS: 30, ReturnNS: 40},
+	}
+
+	zeroAll := []NemesisEvent{{
+		TimestampNS: 15,
+		Action:      "power_cut",
+		Targets:     []string{"node_0", "node_1", "node_2"},
+		Details:     "scope=all restart_delay=1s dropped_files=0 dropped_bytes=0 restart_in=1s",
+	}}
+	if faultActionFired(zeroAll, "power_cut") || faultDuringInflight(ops, zeroAll) {
+		t.Fatal("zero-drop scope=all satisfied SOMETIMES")
+	}
+	cr, _ := runCoreChecks(coreSpec{ops: ops, nemesis: zeroAll, porcupine: true, porcupineTimeout: time.Second})
+	if !strings.Contains(cr.Summary, "action=power_cut targets=node_0,node_1,node_2") ||
+		!strings.Contains(cr.Summary, "scope=all dropped_files=0 dropped_bytes=0") {
+		t.Fatalf("summary missing scope=all fields:\n%s", cr.Summary)
+	}
+
+	dirtyMajority := []NemesisEvent{{
+		TimestampNS: 15,
+		Action:      "power_cut",
+		Targets:     []string{"node_0", "node_2"},
+		Details:     "scope=majority restart_delay=1s dropped_files=4 dropped_bytes=128 restart_in=1s",
+	}}
+	if !faultActionFired(dirtyMajority, "power_cut") || !faultDuringInflight(ops, dirtyMajority) {
+		t.Fatal("dirty scope=majority did not satisfy SOMETIMES")
+	}
+	cr, _ = runCoreChecks(coreSpec{ops: ops, nemesis: dirtyMajority, porcupine: true, porcupineTimeout: time.Second})
+	if !strings.Contains(cr.Summary, "action=power_cut targets=node_0,node_2") ||
+		!strings.Contains(cr.Summary, "scope=majority dropped_files=4 dropped_bytes=128") {
+		t.Fatalf("summary missing scope=majority fields:\n%s", cr.Summary)
+	}
+}

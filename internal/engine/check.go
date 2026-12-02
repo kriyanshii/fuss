@@ -6,6 +6,7 @@ import (
 	"maps"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -57,7 +58,8 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 		}
 	}
 	setKind, setReason := "pass", ""
-	if spec.set {
+	noWrites := spec.set && len(history.LatestOK(spec.ops)) == 0
+	if spec.set && !noWrites {
 		setKind, setReason = history.CheckSet(spec.ops, spec.obs)
 	}
 	evKind, evReason := "pass", ""
@@ -73,9 +75,13 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	case spec.set && setKind == "fail":
 		verdict, reason = "LOST WRITE", "lost_write"
 		problems = append(problems, fmt.Errorf("set: %s", setReason))
+		summary = fmt.Sprintf("LOST WRITE: %s\n", setReason)
 	case bank.Verdict == "FAIL":
 		verdict, reason, summary = bank.Verdict, bank.Reason, bank.Summary
 		problems = append(problems, bank.Problems...)
+	case noWrites:
+		verdict, reason = "FAIL", "no_acknowledged_writes"
+		problems = append(problems, fmt.Errorf("set: no write succeeded"))
 	case evKind == "fail":
 		verdict, reason = "UNAVAILABLE", "eventually_available"
 		problems = append(problems, fmt.Errorf("eventually_available: %s", evReason))
@@ -170,6 +176,7 @@ func checkBankHistory(spec coreSpec) CheckResult {
 		return CheckResult{
 			Verdict:  "FAIL",
 			Reason:   "bank_no_transfers",
+			Summary:  "FAIL reason=bank_no_transfers\n",
 			Problems: []error{fmt.Errorf("bank_no_transfers: no transfer succeeded")},
 		}
 	}
@@ -215,8 +222,20 @@ func formatNemesisSummary(b *strings.Builder, events []NemesisEvent) {
 		b.WriteString("(none)\n")
 	} else {
 		for _, ev := range events {
-			fmt.Fprintf(b, "timestamp_ns=%d action=%s targets=%s mode=%s direction=%s\n",
+			fmt.Fprintf(b, "timestamp_ns=%d action=%s targets=%s mode=%s direction=%s",
 				ev.TimestampNS, ev.Action, strings.Join(ev.Targets, ","), ev.Mode, ev.Direction)
+			if ev.Action == "power_cut" {
+				if scope := nemesisDetail(ev.Details, "scope"); scope != "" {
+					fmt.Fprintf(b, " scope=%s", scope)
+				}
+				if files := nemesisDetail(ev.Details, "dropped_files"); files != "" {
+					fmt.Fprintf(b, " dropped_files=%s", files)
+				}
+				if bytes := nemesisDetail(ev.Details, "dropped_bytes"); bytes != "" {
+					fmt.Fprintf(b, " dropped_bytes=%s", bytes)
+				}
+			}
+			b.WriteByte('\n')
 		}
 	}
 }
@@ -262,7 +281,7 @@ func overlappingNemesis(events []NemesisEvent, ops []history.OpRecord) []Nemesis
 	var out []NemesisEvent
 	flushed := false
 	for _, ev := range sorted {
-		if !nemesisActionFired(ev) {
+		if !nemesisActionExecuted(ev) {
 			continue
 		}
 		if ev.TimestampNS < start {
@@ -313,18 +332,17 @@ func faultDuringInflight(ops []history.OpRecord, events []NemesisEvent) bool {
 
 func isFaultAction(action string) bool {
 	switch action {
-	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "pause_node":
+	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node":
 		return true
 	default:
 		return false
 	}
 }
 
-// nemesisActionFired is false when the action was skipped or failed before it
-// changed anything. "error=" covers target and kill failures. "no peer links"
-// and "no client link" are isolates that cut nothing. "skipped single node"
-// is a partition that had no minority to cut.
-func nemesisActionFired(ev NemesisEvent) bool {
+// nemesisActionExecuted is false when the action was skipped or failed before
+// running. It includes power_cut events that killed and restarted a node even
+// when dropped_files == 0 so summary.txt still records the restart.
+func nemesisActionExecuted(ev NemesisEvent) bool {
 	if ev.Action == "" {
 		return false
 	}
@@ -334,6 +352,22 @@ func nemesisActionFired(ev NemesisEvent) bool {
 		strings.Contains(d, "no client link") ||
 		strings.Contains(d, "skipped single node") {
 		return false
+	}
+	if ev.Action == "power_cut" {
+		return len(ev.Targets) >= 1
+	}
+	return true
+}
+
+// nemesisActionFired is false when the action was skipped, failed, or was a
+// no-op for SOMETIMES coverage (such as power_cut with dropped_files == 0).
+func nemesisActionFired(ev NemesisEvent) bool {
+	if !nemesisActionExecuted(ev) {
+		return false
+	}
+	if ev.Action == "power_cut" {
+		files, err := strconv.Atoi(nemesisDetail(ev.Details, "dropped_files"))
+		return err == nil && files > 0
 	}
 	return true
 }
@@ -407,6 +441,10 @@ func (y *YAMLAdapter) finishCheck(t *BaseTrial, base CheckResult) CheckResult {
 	t.Data()["properties"] = outcomes
 	var result CheckResult
 	switch {
+	case base.Verdict == "UNAVAILABLE" && (prop.Verdict == "NONLINEARIZABLE" || prop.Verdict == "LOST WRITE" ||
+		(prop.Verdict == "FAIL" && strings.HasPrefix(prop.Reason, "bank_"))):
+		result = prop
+		result.Problems = append(result.Problems, base.Problems...)
 	case base.Verdict != "" && base.Verdict != "PASS":
 		result = base
 	case prop.Verdict != "" && prop.Verdict != "PASS":

@@ -47,15 +47,12 @@ nemesis:
     - {type: pause_node, target: random, pause_duration: 2s, weight: 2}
     - {type: heal_all, weight: 2}
 workload:
-  driver: exec_op
+  driver: resp_kv
   workers: 3
   rate: 15
   keyspace: 3
   timeout: 2000ms
   targets: "${node_proxy_addr_0},${node_proxy_addr_1},${node_proxy_addr_2}"
-  exec:
-    put: [/bin/sh, examples/uhaha/kv-op.sh, set, "${target}", "${key}", "${value}"]
-    get: [/bin/sh, examples/uhaha/kv-op.sh, get, "${target}", "${key}"]
 properties:
   always:
     - porcupine: {timeout: 20s}

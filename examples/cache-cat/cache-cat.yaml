@@ -44,15 +44,12 @@ nemesis:
     - {type: kill_node, target: random, restart_delay: 2s, weight: 2}
     - {type: heal_all, weight: 2}
 workload:
-  driver: exec_op
+  driver: resp_kv
   workers: 3
   rate: 15
   keyspace: 3
   timeout: 2000ms
   targets: "${client_addrs}"
-  exec:
-    put: [/bin/sh, examples/cache-cat/kv-op.sh, set, "${target}", "${key}", "${value}"]
-    get: [/bin/sh, examples/cache-cat/kv-op.sh, get, "${target}", "${key}"]
 properties:
   always:
     - porcupine: {timeout: 20s}

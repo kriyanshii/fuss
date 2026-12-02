@@ -41,9 +41,8 @@ func TestCacheCatScenario(t *testing.T) {
 		t.Fatalf("unexpected actions: %+v", n.Actions)
 	}
 	w := cfg.Workload
-	if w.Driver != "exec_op" || w.Targets != "${client_addrs}" || w.timeout != 2*time.Second ||
-		!slices.Equal(w.Exec.Put, []string{"/bin/sh", "examples/cache-cat/kv-op.sh", "set", "${target}", "${key}", "${value}"}) ||
-		!slices.Equal(w.Exec.Get, []string{"/bin/sh", "examples/cache-cat/kv-op.sh", "get", "${target}", "${key}"}) {
+	if w.Driver != "resp_kv" || w.Targets != "${client_addrs}" || w.timeout != 2*time.Second ||
+		len(w.Exec.Put) != 0 || len(w.Exec.Get) != 0 {
 		t.Fatalf("unexpected workload: %+v", w)
 	}
 	p := cfg.Properties

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -597,5 +599,215 @@ func TestErrorFromStringOrSlice(t *testing.T) {
 	status, val, absent, _ := applyHTTPCall(context.Background(), client, getCall, history.OpGet)
 	if status != history.StatusFail || absent || val != "" {
 		t.Fatalf("get not ready: %s %q absent=%v", status, val, absent)
+	}
+}
+
+func readRESPCommand(r *bufio.Reader) ([]string, error) {
+	line, err := r.ReadString('\n')
+	if err != nil {
+		return nil, err
+	}
+	if len(line) < 3 || line[0] != '*' || !strings.HasSuffix(line, "\r\n") {
+		return nil, fmt.Errorf("bad array header: %q", line)
+	}
+	n, err := strconv.Atoi(line[1 : len(line)-2])
+	if err != nil || n <= 0 {
+		return nil, fmt.Errorf("bad array count: %q", line)
+	}
+	args := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		hdr, err := r.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		if len(hdr) < 3 || hdr[0] != '$' || !strings.HasSuffix(hdr, "\r\n") {
+			return nil, fmt.Errorf("bad bulk header: %q", hdr)
+		}
+		sz, err := strconv.Atoi(hdr[1 : len(hdr)-2])
+		if err != nil || sz < 0 {
+			return nil, fmt.Errorf("bad bulk len: %q", hdr)
+		}
+		buf := make([]byte, sz+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		if buf[sz] != '\r' || buf[sz+1] != '\n' {
+			return nil, fmt.Errorf("missing CRLF")
+		}
+		args = append(args, string(buf[:sz]))
+	}
+	return args, nil
+}
+
+func startFakeRESPServer(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	var (
+		mu    sync.Mutex
+		store = map[string]string{}
+		wg    sync.WaitGroup
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			wg.Add(1)
+			go func(c net.Conn) {
+				defer wg.Done()
+				defer c.Close()
+				args, err := readRESPCommand(bufio.NewReader(c))
+				if err != nil || len(args) < 2 {
+					return
+				}
+				cmd, key := strings.ToUpper(args[0]), args[1]
+				switch key {
+				case "eof":
+					return
+				case "hang":
+					<-done
+					return
+				case "err-try":
+					_, _ = io.WriteString(c, "-TRY 127.0.0.1:6379\r\n")
+					return
+				case "err-generic":
+					_, _ = io.WriteString(c, "-ERR write failed: not leader\r\n")
+					return
+				case "err-ambig":
+					_, _ = io.WriteString(c, "-ERR leadership lost while committing\r\n")
+					return
+				}
+				switch cmd {
+				case "SET":
+					if len(args) != 3 {
+						_, _ = io.WriteString(c, "-ERR wrong arity\r\n")
+						return
+					}
+					mu.Lock()
+					store[key] = args[2]
+					mu.Unlock()
+					_, _ = io.WriteString(c, "+OK\r\n")
+				case "GET":
+					mu.Lock()
+					val, ok := store[key]
+					mu.Unlock()
+					if !ok {
+						_, _ = io.WriteString(c, "$-1\r\n")
+						return
+					}
+					_, _ = fmt.Fprintf(c, "$%d\r\n%s\r\n", len(val), val)
+				default:
+					_, _ = io.WriteString(c, "-ERR unknown command\r\n")
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+		wg.Wait()
+	})
+	return ln.Addr().String()
+}
+
+func TestRESPKVDriver(t *testing.T) {
+	addr := startFakeRESPServer(t)
+	ctx := context.Background()
+	infoSubstrs := []string{"leadership lost"}
+
+	// SET +OK
+	status, val, absent := applyRESPOp(ctx, addr, history.OpPut, "k0", "v1-0", time.Second, infoSubstrs)
+	if status != history.StatusOK || val != "" || absent {
+		t.Fatalf("SET +OK: status=%s val=%q absent=%v", status, val, absent)
+	}
+	// GET existing value
+	status, val, absent = applyRESPOp(ctx, addr, history.OpGet, "k0", "", time.Second, infoSubstrs)
+	if status != history.StatusOK || val != "v1-0" || absent {
+		t.Fatalf("GET value: status=%s val=%q absent=%v", status, val, absent)
+	}
+	// GET missing key ($-1) -> absent ok
+	status, val, absent = applyRESPOp(ctx, addr, history.OpGet, "missing", "", time.Second, infoSubstrs)
+	if status != history.StatusOK || val != "" || !absent {
+		t.Fatalf("GET nil: status=%s val=%q absent=%v", status, val, absent)
+	}
+	// -TRY / -ERR -> fail
+	status, _, _ = applyRESPOp(ctx, addr, history.OpPut, "err-try", "v", time.Second, infoSubstrs)
+	if status != history.StatusFail {
+		t.Fatalf("SET -TRY: status=%s", status)
+	}
+	status, _, _ = applyRESPOp(ctx, addr, history.OpGet, "err-generic", "", time.Second, infoSubstrs)
+	if status != history.StatusFail {
+		t.Fatalf("GET -ERR: status=%s", status)
+	}
+	// info_on_error_contains -> info on put, fail on get
+	status, _, _ = applyRESPOp(ctx, addr, history.OpPut, "err-ambig", "v", time.Second, infoSubstrs)
+	if status != history.StatusInfo {
+		t.Fatalf("SET info_on_error_contains: status=%s", status)
+	}
+	status, _, _ = applyRESPOp(ctx, addr, history.OpGet, "err-ambig", "", time.Second, infoSubstrs)
+	if status != history.StatusFail {
+		t.Fatalf("GET matching info_on_error_contains should still fail: status=%s", status)
+	}
+	// EOF -> info
+	status, _, _ = applyRESPOp(ctx, addr, history.OpPut, "eof", "v", time.Second, infoSubstrs)
+	if status != history.StatusInfo {
+		t.Fatalf("EOF: status=%s", status)
+	}
+	// Timeout -> info
+	status, _, _ = applyRESPOp(ctx, addr, history.OpGet, "hang", "", 40*time.Millisecond, infoSubstrs)
+	if status != history.StatusInfo {
+		t.Fatalf("timeout: status=%s", status)
+	}
+
+	// End-to-end YAML workload + post-quiet readBack + CheckSet
+	cfgPath := writeYAML(t, fmt.Sprintf(`name: resp-fixture
+topology: {nodes: 1}
+nemesis: {duration: 1s, interval: 1s, actions: [{type: heal_all}]}
+workload:
+  driver: resp_kv
+  workers: 2
+  rate: 80
+  keyspace: 2
+  timeout: 500ms
+  targets: %q
+  info_on_error_contains: ["leadership lost"]
+check:
+  set: {}
+`, addr))
+	y, err := LoadYAMLTarget(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bt := NewBaseTrial(7, t.TempDir(), "", "acks")
+	stop, err := y.startWorkload(bt, nil, rand.New(rand.NewSource(7)), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(120 * time.Millisecond)
+	stop()
+
+	log, _ := bt.Data()["history"].(*history.Log)
+	ops := log.Snapshot()
+	if len(ops) == 0 {
+		t.Fatal("expected recorded resp_kv ops")
+	}
+	for _, op := range ops {
+		if op.Target != addr {
+			t.Fatalf("op missing target %q: %+v", addr, op)
+		}
+	}
+	obs := y.readBack(bt, log, []string{addr})
+	if len(obs) == 0 {
+		t.Fatal("expected post-quiet read-back observations")
+	}
+	if kind, msg := history.CheckSet(log.Snapshot(), obs); kind != "pass" {
+		t.Fatalf("CheckSet = %s (%s)", kind, msg)
 	}
 }

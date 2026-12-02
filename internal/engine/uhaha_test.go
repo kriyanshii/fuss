@@ -34,10 +34,9 @@ func TestUhahaScenario(t *testing.T) {
 	w := cfg.Workload
 	trialVars := clientTrialVars(&topologyRuntime{NodeProxies: proxies})
 	targets := splitTargets(expandWorkload(w.Targets, trialVars))
-	if w.Driver != "exec_op" || w.Workers != 3 || w.Rate != 15 || w.Keyspace != 3 ||
+	if w.Driver != "resp_kv" || w.Workers != 3 || w.Rate != 15 || w.Keyspace != 3 ||
 		w.timeout != 2*time.Second || !slices.Equal(targets, proxies) ||
-		!slices.Equal(w.Exec.Put, []string{"/bin/sh", "examples/uhaha/kv-op.sh", "set", "${target}", "${key}", "${value}"}) ||
-		!slices.Equal(w.Exec.Get, []string{"/bin/sh", "examples/uhaha/kv-op.sh", "get", "${target}", "${key}"}) {
+		len(w.Exec.Put) != 0 || len(w.Exec.Get) != 0 {
 		t.Fatalf("unexpected workload %+v with targets %v", w, targets)
 	}
 	p := cfg.Properties

@@ -10,12 +10,11 @@ How a checker can report a pass that the history does not support: [Three ways c
 
 Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md).
 
-### v0.3.0
+### v0.4.0
 
-- `cut_link` cuts one peer path. `direction` is the socket side (`both`, `inbound`, `outbound`). `flow` is the byte direction (`both`, `a_to_b`, `b_to_a`), so a bridge cut and an asymmetric partition are the same action.
-- A `NONLINEARIZABLE` trial writes `summary.txt`. The first illegal line names `target`, `call_ns`, and `return_ns`.
-- `error_from` takes one dotted path or a list. `info_on_error_contains` marks a matching error string as `info` instead of `fail`.
-- An HTTP `5xx` on a write is `info`. A `4xx` on a write, and any `4xx` or `5xx` on a read, stays `fail`.
+- `-shrink-bundle <dir>` uses delta debugging to reduce a saved `nemesis_events.json` to a smaller fault schedule that reproduces the saved verdict.
+- Versioned compare-and-set (`vcas`) lets `http_kv` workloads check for double-wins and stale versions with Porcupine.
+- The `bank` workload uses `history.CheckBank` to verify that account snapshots conserve money and obey the configured overdraft rule.
 
 ## Zero-root, CI-native fault injection
 
@@ -44,11 +43,15 @@ It does not replace a full-stack deterministic hypervisor like [Antithesis](http
 | [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv-no-direct.yaml` (`-n 5`) | same | seeds 1, 3, 4, 5 `PASS`; seed 2 `UNAVAILABLE` | `allow_direct: false`. `porcupine` hits 5, `passed` true. `eventually_available` hits 4, `passed` false |
 | [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv-no-direct-isolate.yaml` (`-n 10`) | `isolate_node` blackhole only | 5 `PASS`, 5 `NONLINEARIZABLE` | `acks` 3025. `porcupine` hits 8, `passed` false. `set` 10/10. Same `#6557` isolate |
 | [oxia v0.18.0](https://github.com/oxia-db/oxia) | `oxia.yaml` | `cut_link`, `isolate_node`, `kill_node`, `pause_node` | seed 4 (`warn`) `NONLINEARIZABLE`; seeds 1–10 at `info` `PASS`; seed 20 (`info`) `NONLINEARIZABLE` | Stale `get` from an unfenced old leader after the new term's leader had committed a newer `put`. Warn seed 4: `acks` 288. Info seeds 11–30: 17 `PASS`, seed 20 `NONLINEARIZABLE`, seeds 18 and 29 `UNAVAILABLE` |
-| [OpenBao v2.7.3](https://github.com/openbao/openbao) | `openbao-forward.yaml` (`-n 10`) | peer and client proxies, `isolate_node`, `kill_node` | 0 `NONLINEARIZABLE` | `set` 10/10. Reads without a consistency header are forwarded to the active node |
+| [Nomad v2.1.1](https://github.com/hashicorp/nomad) | [`nomad-vars`](examples/nomad-vars/nomad-vars.yaml) (`-n 10`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 10/10 `PASS` | 4,049 `acks`, `porcupine` 10/10, `set` 10/10 |
+| [Dgraph HA](https://github.com/dgraph-io/dgraph) | [`dgraph-ha`](examples/dgraph/dgraph-ha.yaml) (`-n 10`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 10/10 `PASS` | 2,577 `acks`, `porcupine` 10/10, `set` 10/10 |
+| [OpenBao v2.7.3](https://github.com/openbao/openbao) | [`openbao-forward`](examples/openbao/openbao-forward.yaml) (`-n 30`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 23 `PASS`, 7 `UNAVAILABLE`, 0 `NONLINEARIZABLE`, 0 `LOST WRITE` | 6,160 `acks`, `porcupine` 29/30 (seed 11 timed out), `set` 30/30 |
 | [openraft raft-kv-rocksdb v0.10.2](https://github.com/databendlabs/openraft) | `openraft-rocksdb.yaml` (`-n 10`) | `cut_link`, `isolate_node`, `kill_node` | 10 `PASS` | `porcupine` 10/10, `set` 10/10. Writes use `POST /write`. Reads use `POST /linearizable_read` |
 | [SeaweedFS](https://github.com/seaweedfs/seaweedfs) `weed` 4.55 | `seaweedfs.yaml` (`-n 5`) | `isolate_client` on the filer, `kill_node` and `pause_node` on the other masters and volumes | seeds 1, 3, 4, 5 `PASS`; seed 2 `UNKNOWN` | One filer on node 0, volume replication `001`. `set` hits 5, `passed` true. `porcupine` hits 4, `passed` false |
 
-These rows are the runs already recorded on this machine. The etcd serializable `NONLINEARIZABLE` is the documented stale range, not a claim that etcd broke linearizable reads. The hraftd counts are one `-n 5` from seed 1, not a 10-replay of one state. The `rqlite-http.yaml` row is seed 1: `kill_node` fired, and `isolate_node` was not drawn. The `rqlite-stress.yaml` row is one `-n 50` from seed 1 on rqlited v10.7.4: 49 `PASS`, seed 9 `UNAVAILABLE` because `eventually_available` hit 49, `acks` 18531. The nats `-n 5` rows are from seed 1 after the quiet recheck kept `${port_monitor}`. The nats isolate row is one `-n 10` of `nats-kv-no-direct-isolate.yaml`. The Oxia warn row is one `-n 10` from seed 1 (`--log-level warn`): seed 4 `NONLINEARIZABLE`. The Oxia info rows are seed 4 alone, then seeds 1–10, then seeds 11–30, all with `OXIA_LOG_LEVEL=info`. The OpenBao and OpenRaft rows are one `-n 10` from seed 1 each. The SeaweedFS row is one `-n 5` from seed 1 of the one-filer scenario. Seed 2's `UNKNOWN` is the run whose `porcupine.html` was kept; `set` passed on all five seeds.
+These results cover the listed scenarios, seeds, and faults. The etcd serializable result reproduces documented stale reads. The NATS and Oxia runs reproduce previously reported behavior. [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557), [oxia#1458](https://github.com/oxia-db/oxia/issues/1458), [oxia#1909](https://github.com/oxia-db/oxia/issues/1909)
+
+The hraftd counts come from a five-seed sweep. In the `rqlite-http.yaml` trial, `kill_node` fired and `isolate_node` was not drawn. The NATS five-seed runs used the quiet recheck with `${port_monitor}`. The Oxia warn run covered seeds 1–10. The info runs covered seed 4 alone, then seeds 1–10 and 11–30. OpenBao seed 11 returned `UNAVAILABLE` and its linearizability check remained undecided. SeaweedFS saved a Porcupine trace for seed 2's `UNKNOWN` verdict.
 
 ## Faults Fuss can inject
 
@@ -200,7 +203,7 @@ The bundle stores the scenario, the Fuss revision, the target version and checks
 Limits, stated plainly:
 - The rqlite fault is a symmetric isolate of `node_0` after that node has reported itself leader. rqlite still advertises one Raft address per node; `per_node_owned` tags the source process, so node 0's outbound heartbeats are refused and nodes 1 and 2 keep talking. There is no pause.
 - The etcd fault is a symmetric isolate of whichever member acknowledged the write. Fuss reads that name from `${dir}/leader_node` when the trigger fires. The member id in the result is the id etcd assigned at startup.
-- A PASS is the documented guarantee for this one scenario and this one fault.
+- A `PASS` means the configured checks passed for the faults exercised in that trial.
 - No new bugs found yet.
 
 Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill runs this same loop. People pick the promise and approve the check. Verdicts come from Fuss. See [Why the AI never judges](#why-the-ai-never-judges).
@@ -208,7 +211,7 @@ Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill r
 ## Five minutes
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.3.0
+go install github.com/kriyanshii/fuss@v0.4.0
 ```
 
 Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
@@ -255,7 +258,7 @@ Do not write into the target's data dir. Fuss does not. The demo server is
 Other repos can call this composite action from a workflow. Pin the release:
 
 ```yaml
-    - uses: kriyanshii/fuss@v0.3.0
+    - uses: kriyanshii/fuss@v0.4.0
       with:
         config: path/to/your.yaml
         target: ./your-binary

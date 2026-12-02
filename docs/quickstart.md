@@ -5,7 +5,7 @@ Point fuss at your binary, a 3-node YAML file, and a seed. The same seed replays
 ## Install
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.3.0
+go install github.com/kriyanshii/fuss@v0.4.0
 ```
 
 Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
@@ -28,7 +28,9 @@ Save this as `fuss.yaml`. The `start` list is your process's argv. Rename the fl
 
 `duration` and `interval` are required once `actions` is set. Fuss draws those actions, then always heals and waits `quiet_period`. `fault_during_inflight: {}` counts across the `-n` run (`min_hits` defaults to 1). Zero hits prints `UNMET_SOMETIMES` and exits 1.
 
-For a binary with no HTTP API, set `driver: exec_op` and use argv instead of URLs: `exec.put` and `exec.get` are lists, with the same `${target}`, `${key}`, and `${value}`. `porcupine` and `set` need `exec.get`, or a shared `exec.command`.
+For a Redis/RESP2 server, set `driver: resp_kv` with `targets` (plus optional `workers`, `rate`, `keyspace`, `timeout`, and `info_on_error_contains`): Fuss natively speaks `SET` and `GET` over TCP without spawning a helper binary.
+
+For a binary with no HTTP or RESP2 API, set `driver: exec_op` and use argv instead of URLs: `exec.put` and `exec.get` are lists, with the same `${target}`, `${key}`, and `${value}`. `porcupine` and `set` need `exec.get`, or a shared `exec.command`.
 
 ```yaml
 name: mykv
@@ -131,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kriyanshii/fuss@v0.3.0
+      - uses: kriyanshii/fuss@v0.4.0
         with:
           config: fuss.yaml
           seed: "1"

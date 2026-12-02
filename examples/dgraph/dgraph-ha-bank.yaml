@@ -1,0 +1,128 @@
+# Three Zeros (Raft group 0) and three Alphas (Raft group 1).
+# Peer proxies front Alpha internal gRPC. Zero ports remain on loopback.
+name: dgraph-ha-bank
+binary:
+  default: dgraph
+  extra: ["./examples/dgraph/dgraph"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 7080
+    client_base: 8080
+  proxy_mode: per_node_owned
+  peers:
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/dgraph/start-node-ha.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+  ready:
+    command:
+      - /bin/sh
+      - -c
+      - |
+        if [ "$1" = 0 ] && [ ! -f "$2/schema-ready" ]; then
+          curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:6080/state |
+            jq -e '
+              .zeros | to_entries | map(.value) |
+              (map([(.id | tonumber), .addr]) | sort) ==
+                [[1, "127.0.0.1:5080"], [2, "127.0.0.1:5081"], [3, "127.0.0.1:5082"]]
+              and any(.leader == true)
+            ' >/dev/null || exit 1
+        fi
+        /bin/sh examples/dgraph/ready.sh "$@" >/dev/null || exit 1
+        if [ "$1" = 0 ] && [ ! -f "$2/bank-ready" ]; then
+          /bin/sh examples/dgraph/bank-op.sh init "$3" || exit 1
+          touch "$2/bank-ready" || exit 1
+        fi
+        [ -f "$2/bank-ready" ] && echo READY
+      - dgraph-ha-ready
+      - "${i}"
+      - "${dir}"
+      - "${client_proxy}"
+      - "${node_proxy_addr_0}"
+      - "${node_proxy_addr_1}"
+      - "${node_proxy_addr_2}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 6s
+  actions:
+    - type: cut_link
+      mode: blackhole
+      direction: both
+      weight: 3
+    - type: cut_link
+      mode: blackhole
+      direction: outbound
+      weight: 2
+    - type: isolate_node
+      target: random
+      mode: blackhole
+      weight: 3
+    - type: kill_node
+      target: random
+      restart_delay: 2s
+      weight: 2
+    - type: pause_node
+      target: random
+      pause_duration: 2s
+      weight: 2
+    - type: heal_all
+      weight: 2
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 15
+  timeout: 2000ms
+  targets: "${client_addrs}"
+  exec:
+    mode: bank
+    transfer_cmd:
+      - /bin/sh
+      - examples/dgraph/bank-op.sh
+      - transfer
+      - "${target}"
+      - "${from}"
+      - "${to}"
+      - "${amount}"
+    read_all_cmd:
+      - /bin/sh
+      - examples/dgraph/bank-op.sh
+      - read_all
+      - "${target}"
+properties:
+  always:
+    - type: bank
+      accounts: 5
+      initial_balance: 100
+      allow_negative: false
+  eventually:
+    - eventually_available:
+        n: 5
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - info_ops_observed: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: cut_link
+      min_hits: 1
+    - fault_action_fired:
+        action: isolate_node
+      min_hits: 1
+    - fault_action_fired:
+        action: kill_node
+      min_hits: 1

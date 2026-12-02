@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -10,6 +11,7 @@ import (
 	"maps"
 	"math"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os/exec"
@@ -56,9 +58,9 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 		return nil
 	}
 	switch w.Driver {
-	case "http_kv", "exec_op":
+	case "http_kv", "exec_op", "resp_kv":
 	default:
-		return fmt.Errorf("target-config %s: workload.driver %q not supported (http_kv or exec_op)", path, w.Driver)
+		return fmt.Errorf("target-config %s: workload.driver %q not supported (http_kv, exec_op, or resp_kv)", path, w.Driver)
 	}
 	if !cfg.Nemesis.active() {
 		return fmt.Errorf("target-config %s: workload.driver requires nemesis", path)
@@ -91,6 +93,10 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 		}
 		if w.Put.URL == "" && w.Get.URL == "" && w.Cas.URL == "" && w.VCas.URL == "" {
 			return fmt.Errorf("target-config %s: http_kv needs a put, get, cas, or vcas template", path)
+		}
+	case "resp_kv":
+		if strings.TrimSpace(w.Targets) == "" {
+			return fmt.Errorf("target-config %s: workload.targets is required", path)
 		}
 	case "exec_op":
 		hasKVCommands := len(w.Exec.Command)+len(w.Exec.Put)+len(w.Exec.Get)+len(w.Exec.Cas) > 0
@@ -159,6 +165,8 @@ func (w yamlWorkload) opNames() []string {
 		if w.VCas.URL != "" {
 			ops = append(ops, history.OpVCas)
 		}
+	case "resp_kv":
+		ops = append(ops, history.OpPut, history.OpGet)
 	case "exec_op":
 		if len(w.Exec.Put) > 0 || len(w.Exec.Command) > 0 {
 			ops = append(ops, history.OpPut)
@@ -262,7 +270,7 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 	}
 	base := y.workloadVars(t, rt)
 	targets := splitTargets(expandWorkload(spec.Targets, base))
-	if spec.Driver == "http_kv" && len(targets) == 0 {
+	if (spec.Driver == "http_kv" || spec.Driver == "resp_kv") && len(targets) == 0 {
 		return nil, fmt.Errorf("workload: no targets from %q", spec.Targets)
 	}
 	if spec.Driver == "exec_op" && strings.TrimSpace(spec.Targets) != "" && len(targets) == 0 {
@@ -536,6 +544,14 @@ func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *
 	if y.cfg.Workload.Driver == "exec_op" {
 		status, value, absent := applyExecOp(ctx, y.execArgs(op, vars), op)
 		return status, value, absent, nil
+	}
+	if y.cfg.Workload.Driver == "resp_kv" {
+		infoSubstrs := append(
+			expandStringList(y.cfg.Workload.InfoOnErrorContains, vars),
+			expandStringList(y.cfg.Workload.Put.InfoOnErrorContains, vars)...,
+		)
+		status, got, absent := applyRESPOp(ctx, target, op, key, value, y.cfg.Workload.timeout, infoSubstrs)
+		return status, got, absent, nil
 	}
 	spec := y.cfg.Workload.Put
 	switch op {
@@ -954,6 +970,92 @@ func applyExecOp(ctx context.Context, args []string, op string) (status, value s
 		return history.StatusOK, stdout.String(), false
 	}
 	return history.StatusOK, "", false
+}
+
+// applyRESPOp sends one RESP2 SET or GET command over TCP and classifies the reply.
+// Transport errors (dial, write, read timeout, EOF, reset) return info, consistent
+// with http_kv. RESP errors (-) return info for puts matching infoOnErrorContains
+// and fail otherwise.
+func applyRESPOp(ctx context.Context, target, op, key, value string, timeout time.Duration, infoOnErrorContains []string) (status, got string, absent bool) {
+	var args []string
+	switch op {
+	case history.OpPut:
+		args = []string{"SET", key, value}
+	case history.OpGet:
+		args = []string{"GET", key}
+	default:
+		return history.StatusFail, "", false
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	if timeout > 0 {
+		if d := time.Now().Add(timeout); !hasDeadline || d.Before(deadline) {
+			deadline, hasDeadline = d, true
+		}
+	}
+	conn, err := (&net.Dialer{Timeout: timeout}).DialContext(ctx, "tcp", target)
+	if err != nil {
+		return history.StatusInfo, "", false
+	}
+	defer conn.Close()
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
+	if hasDeadline {
+		if err := conn.SetDeadline(deadline); err != nil {
+			return history.StatusInfo, "", false
+		}
+	}
+	var req strings.Builder
+	fmt.Fprintf(&req, "*%d\r\n", len(args))
+	for _, arg := range args {
+		fmt.Fprintf(&req, "$%d\r\n%s\r\n", len(arg), arg)
+	}
+	if _, err := io.WriteString(conn, req.String()); err != nil {
+		return history.StatusInfo, "", false
+	}
+	r := bufio.NewReader(io.LimitReader(conn, 2<<20))
+	line, err := r.ReadString('\n')
+	if err != nil || len(line) < 3 || !strings.HasSuffix(line, "\r\n") {
+		return history.StatusInfo, "", false
+	}
+	payload := line[1 : len(line)-2]
+	switch line[0] {
+	case '+':
+		if op == history.OpGet {
+			return history.StatusOK, payload, false
+		}
+		return history.StatusOK, "", false
+	case '-':
+		if op == history.OpPut {
+			for _, sub := range infoOnErrorContains {
+				sub = strings.TrimSpace(sub)
+				if sub != "" && strings.Contains(payload, sub) {
+					return history.StatusInfo, "", false
+				}
+			}
+		}
+		return history.StatusFail, "", false
+	case '$':
+		size, err := strconv.Atoi(payload)
+		if err != nil || size < -1 || size > 1<<20 {
+			return history.StatusInfo, "", false
+		}
+		if size == -1 {
+			if op == history.OpGet {
+				return history.StatusOK, "", true
+			}
+			return history.StatusFail, "", false
+		}
+		buf := make([]byte, size+2)
+		if _, err := io.ReadFull(r, buf); err != nil || buf[size] != '\r' || buf[size+1] != '\n' {
+			return history.StatusInfo, "", false
+		}
+		if op == history.OpGet {
+			return history.StatusOK, string(buf[:size]), false
+		}
+		return history.StatusOK, "", false
+	default:
+		return history.StatusInfo, "", false
+	}
 }
 
 func (y *YAMLAdapter) finalBankReads(t *BaseTrial) {

@@ -260,23 +260,24 @@ type yamlHTTP struct {
 }
 
 type yamlWorkload struct {
-	Until        string           `yaml:"until"`
-	WaitFirstAck bool             `yaml:"wait_first_ack"`
-	HTTP         yamlHTTP         `yaml:"http"`
-	Ack          yamlAck          `yaml:"ack"`
-	Driver       string           `yaml:"driver"`
-	Workers      int              `yaml:"workers"`
-	Rate         float64          `yaml:"rate"`
-	Keyspace     int              `yaml:"keyspace"`
-	Timeout      string           `yaml:"timeout"`
-	Targets      string           `yaml:"targets"`
-	Put          yamlKVCall       `yaml:"put"`
-	Get          yamlKVCall       `yaml:"get"`
-	Cas          yamlKVCall       `yaml:"cas"`
-	VCas         yamlKVCall       `yaml:"vcas"`
-	Exec         yamlExecWorkload `yaml:"exec"`
-	timeout      time.Duration
-	bankAccounts int
+	Until               string           `yaml:"until"`
+	WaitFirstAck        bool             `yaml:"wait_first_ack"`
+	HTTP                yamlHTTP         `yaml:"http"`
+	Ack                 yamlAck          `yaml:"ack"`
+	Driver              string           `yaml:"driver"`
+	Workers             int              `yaml:"workers"`
+	Rate                float64          `yaml:"rate"`
+	Keyspace            int              `yaml:"keyspace"`
+	Timeout             string           `yaml:"timeout"`
+	Targets             string           `yaml:"targets"`
+	InfoOnErrorContains []string         `yaml:"info_on_error_contains"`
+	Put                 yamlKVCall       `yaml:"put"`
+	Get                 yamlKVCall       `yaml:"get"`
+	Cas                 yamlKVCall       `yaml:"cas"`
+	VCas                yamlKVCall       `yaml:"vcas"`
+	Exec                yamlExecWorkload `yaml:"exec"`
+	timeout             time.Duration
+	bankAccounts        int
 }
 
 type yamlKVCall struct {

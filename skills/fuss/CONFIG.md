@@ -210,6 +210,35 @@ get:
   value_encoding: base64
 ```
 
+### `driver: resp_kv`
+
+Native Redis RESP2 driver used with `nemesis` and the `porcupine`, `set`, and
+`eventually_available` checks. Reuses `workers`, `rate`, `keyspace`, `timeout`,
+`targets`, and optional `info_on_error_contains`.
+
+Each operation dials the chosen `host:port` target and sends `SET <key> <value>`
+or `GET <key>` as a RESP2 array with `timeout` as the connection deadline:
+
+- `+...` (simple string, e.g. `+OK`) records `ok`.
+- `$-1` on `GET` records an absent `ok` read (`value: ""`).
+- `$<len>\r\n<bytes>\r\n` on `GET` records `ok` with `<bytes>`.
+- `-<msg>` (RESP error such as `-TRY`, `-MOVED`, `-READONLY`, `-ERR`) records
+  `info` when the op is `put` and `<msg>` matches a substring in
+  `info_on_error_contains`, otherwise `fail`.
+- Dial, write, or read timeouts, `EOF`, or connection resets record `info`.
+
+Example:
+
+```yaml
+workload:
+  driver: resp_kv
+  workers: 3
+  rate: 15
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${client_addrs}"
+```
+
 ## `kill`
 
 `LoadYAMLTarget` accepts `kill.at` of empty, `delay`, or `file`. Anything

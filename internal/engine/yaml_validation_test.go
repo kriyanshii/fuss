@@ -55,6 +55,7 @@ nemesis: {duration: 1s, interval: 1s, actions: [{type: heal_all}]}
 		{"worker limit", "workload: {driver: exec_op, workers: 1025}", "too large"},
 		{"operation timeout", "workload: {driver: exec_op, timeout: 0s}", "workload.timeout"},
 		{"no HTTP targets", "workload: {driver: http_kv}", "workload.targets is required"},
+		{"no RESP targets", "workload: {driver: resp_kv}", "workload.targets is required"},
 		{"no HTTP operations", "workload: {driver: http_kv, targets: loopback}", "needs a put, get, cas, or vcas template"},
 		{"no commands", "workload: {driver: exec_op}", "exec_op needs a command"},
 		{"set needs exec read", "workload: {driver: exec_op, exec: {put: [/bin/sh]}}\ncheck: {set: {}}", "need workload.exec.get"},

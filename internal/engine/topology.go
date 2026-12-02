@@ -1131,7 +1131,7 @@ func (y *YAMLAdapter) killNode(rt *topologyRuntime, idx int, powerCut bool) (int
 			err = fmt.Errorf("node %d did not exit after SIGKILL", idx)
 		}
 		if err == nil && powerCut && cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid && cmd.Process != nil {
-			err = waitProcessGroupGone(cmd.Process.Pid, 2*time.Second)
+			err = waitProcessGroupGoneFn(cmd.Process.Pid, 2*time.Second)
 		}
 		if err != nil {
 			rt.mu.Lock()
@@ -1144,6 +1144,8 @@ func (y *YAMLAdapter) killNode(rt *topologyRuntime, idx int, powerCut bool) (int
 	}
 	return gen, nil
 }
+
+var waitProcessGroupGoneFn = waitProcessGroupGone
 
 func waitProcessGroupGone(pid int, timeout time.Duration) error {
 	if pid <= 0 {

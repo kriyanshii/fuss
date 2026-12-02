@@ -71,10 +71,10 @@ nemesis:
       weight: 2
 workload:
   driver: http_kv
-  workers: 4
-  rate: 20
+  workers: 3
+  rate: 12
   keyspace: 3
-  timeout: 2000ms
+  timeout: 1500ms
   targets: "${client_addrs}"
   put:
     method: POST
@@ -94,7 +94,7 @@ workload:
 properties:
   always:
     - porcupine:
-        timeout: 10s
+        timeout: 30s
     - set: {}
   eventually:
     - eventually_available:

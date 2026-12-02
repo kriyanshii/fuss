@@ -1,5 +1,5 @@
 name: fuss
-description: Build fuss and run it against a YAML target config, checking trial verdicts from -json.
+description: Run fuss against a YAML target config using a prebuilt release binary (with Go build fallback), checking trial verdicts from -json.
 
 inputs:
   config:
@@ -21,17 +21,94 @@ inputs:
     description: Every trial's verdict field must equal this string exactly
     required: false
     default: "PASS"
+  version:
+    description: Optional release tag (e.g. v0.5.0) to download; defaults to github.action_ref when it matches v*
+    required: false
+    default: ""
 
 runs:
   using: composite
   steps:
-    - name: Set up Go
+    - name: Download prebuilt fuss release
+      id: download
+      shell: bash
+      env:
+        INPUT_VERSION: ${{ inputs.version }}
+        ACTION_REF: ${{ github.action_ref }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        tag="${INPUT_VERSION:-$ACTION_REF}"
+        if [[ ! "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+          echo "ref '$tag' is not a release tag; falling back to go build"
+          echo "downloaded=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        case "$RUNNER_OS_NAME" in
+          Linux) os="linux" ;;
+          macOS) os="darwin" ;;
+          *)
+            echo "unsupported runner.os '$RUNNER_OS_NAME' for prebuilt binary; falling back to go build"
+            echo "downloaded=false" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+        esac
+        case "$RUNNER_ARCH_NAME" in
+          X64) arch="amd64" ;;
+          ARM64) arch="arm64" ;;
+          *)
+            echo "unsupported runner.arch '$RUNNER_ARCH_NAME' for prebuilt binary; falling back to go build"
+            echo "downloaded=false" >> "$GITHUB_OUTPUT"
+            exit 0
+            ;;
+        esac
+        ver="${tag#v}"
+        archive="fuss_${ver}_${os}_${arch}.tar.gz"
+        base_url="https://github.com/kriyanshii/fuss/releases/download/${tag}"
+        work="$RUNNER_TEMP/fuss-download"
+        rm -rf "$work"
+        mkdir -p "$work"
+        if ! curl -fsSL "${base_url}/${archive}" -o "${work}/${archive}" || \
+           ! curl -fsSL "${base_url}/checksums.txt" -o "${work}/checksums.txt"; then
+          echo "release asset ${archive} not found for ${tag}; falling back to go build"
+          rm -rf "$work"
+          echo "downloaded=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        expected=$(awk -v f="$archive" '$2 == f || $2 == "*" f { print $1; exit }' "${work}/checksums.txt")
+        if [ -z "$expected" ]; then
+          echo "checksum entry for ${archive} missing from checksums.txt" >&2
+          exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual=$(sha256sum "${work}/${archive}" | awk '{ print $1 }')
+        elif command -v shasum >/dev/null 2>&1; then
+          actual=$(shasum -a 256 "${work}/${archive}" | awk '{ print $1 }')
+        else
+          echo "no sha256 verification tool (sha256sum or shasum) found" >&2
+          exit 1
+        fi
+        if [ "$actual" != "$expected" ]; then
+          echo "SHA256 mismatch for ${archive}: got ${actual}, want ${expected}" >&2
+          exit 1
+        fi
+        tar -xzf "${work}/${archive}" -C "$work" fuss
+        mv "${work}/fuss" "$RUNNER_TEMP/fuss"
+        chmod +x "$RUNNER_TEMP/fuss"
+        rm -rf "$work"
+        echo "downloaded verified prebuilt fuss (${archive})"
+        echo "downloaded=true" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Go (fallback)
+      if: steps.download.outputs.downloaded != 'true'
       uses: actions/setup-go@v5
       with:
         go-version-file: ${{ github.action_path }}/go.mod
         cache-dependency-path: ${{ github.action_path }}/go.sum
 
-    - name: Build fuss
+    - name: Build fuss (fallback)
+      if: steps.download.outputs.downloaded != 'true'
       shell: bash
       run: go build -o "$RUNNER_TEMP/fuss" "${{ github.action_path }}"
 

@@ -765,6 +765,28 @@ func TestRESPKVDriver(t *testing.T) {
 	if status != history.StatusInfo {
 		t.Fatalf("timeout: status=%s", status)
 	}
+	// Context cancellation unblocks a stalled read immediately even with a long timeout
+	cancelCtx, cancelNow := context.WithCancel(ctx)
+	time.AfterFunc(30*time.Millisecond, cancelNow)
+	start := time.Now()
+	status, _, _ = applyRESPOp(cancelCtx, addr, history.OpGet, "hang", "", 2*time.Second, infoSubstrs)
+	if status != history.StatusInfo {
+		t.Fatalf("cancel: status=%s", status)
+	}
+	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+		t.Fatalf("cancel took %v, expected immediate unblock before 2s timeout", elapsed)
+	}
+	// Pre-cancelled context never stalls for timeout
+	preCtx, preCancel := context.WithCancel(ctx)
+	preCancel()
+	start = time.Now()
+	status, _, _ = applyRESPOp(preCtx, addr, history.OpGet, "hang", "", 2*time.Second, infoSubstrs)
+	if status != history.StatusInfo {
+		t.Fatalf("pre-cancelled: status=%s", status)
+	}
+	if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+		t.Fatalf("pre-cancelled took %v, expected immediate return", elapsed)
+	}
 
 	// End-to-end YAML workload + post-quiet readBack + CheckSet
 	cfgPath := writeYAML(t, fmt.Sprintf(`name: resp-fixture

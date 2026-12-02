@@ -997,13 +997,13 @@ func applyRESPOp(ctx context.Context, target, op, key, value string, timeout tim
 		return history.StatusInfo, "", false
 	}
 	defer conn.Close()
-	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
-	defer stopCancel()
 	if hasDeadline {
 		if err := conn.SetDeadline(deadline); err != nil {
 			return history.StatusInfo, "", false
 		}
 	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 	var req strings.Builder
 	fmt.Fprintf(&req, "*%d\r\n", len(args))
 	for _, arg := range args {

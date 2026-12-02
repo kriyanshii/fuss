@@ -5,7 +5,7 @@ Point fuss at your binary, a 3-node YAML file, and a seed. The same seed replays
 ## Install
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.4.0
+go install github.com/kriyanshii/fuss@v0.5.0
 ```
 
 Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
@@ -26,7 +26,7 @@ Save this as `fuss.yaml`. The `start` list is your process's argv. Rename the fl
 
 `cut_link` faults one peer link. `direction: outbound` with `flow: a_to_b` is an asymmetric cut; `direction: both` is a bridge. A non-PASS seed's `summary.txt` names the illegal operation's `target`.
 
-`duration` and `interval` are required once `actions` is set. Fuss draws those actions, then always heals and waits `quiet_period`. `fault_during_inflight: {}` counts across the `-n` run (`min_hits` defaults to 1). Zero hits prints `UNMET_SOMETIMES` and exits 1.
+`duration` and `interval` are required once `actions` is set. Fuss draws those actions, then always heals and waits `quiet_period`. `eventually_available` accepts consecutive streak `n` and/or total quiet-window successes `min_ok` (allowing interleaved follower rejections). `fault_during_inflight: {}` counts across the `-n` run (`min_hits` defaults to 1). Zero hits prints `UNMET_SOMETIMES` and exits 1.
 
 For a Redis/RESP2 server, set `driver: resp_kv` with `targets` (plus optional `workers`, `rate`, `keyspace`, `timeout`, and `info_on_error_contains`): Fuss natively speaks `SET` and `GET` over TCP without spawning a helper binary.
 
@@ -121,9 +121,11 @@ Workers alternate transfers and snapshot reads. After the quiet period, Fuss rea
 
 ## GitHub Actions
 
-`action.yml` inputs are `config` (required), `seed` (default `"1"`), `n` (default `"10"`), `target` (optional; passed as `-target`), and `expected-verdict` (default `PASS`). The action runs `-target-config`, `-seed`, `-n`, and `-json`. Exit 2 or 3 fails the step. Any trial `verdict` other than `expected-verdict` fails it too.
+`kriyanshii/fuss@v0.5.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repositories (Rust, C++, Python) do not need a Go toolchain. When pinned to a branch or commit SHA (or if a release asset is unavailable), the action falls back to `go build`.
 
-`summary.txt` and `porcupine.html` are written by the CLI flag `-save-failed-bundle ./runs`. The action takes the five inputs above and leaves `./runs` to a step that passes that flag. `if: failure()` still runs after exit 1:
+`action.yml` inputs are `config` (required), `seed` (default `"1"`), `n` (default `"10"`), `target` (optional; passed as `-target`), `expected-verdict` (default `PASS`), and `version` (optional `v*` release tag override). The action runs `-target-config`, `-seed`, `-n`, and `-json`. Exit 2 or 3 fails the step. Any trial `verdict` other than `expected-verdict` fails it too.
+
+`summary.txt` and `porcupine.html` are written by the CLI flag `-save-failed-bundle ./runs`. The action takes the inputs above and leaves `./runs` to a step that passes that flag. `if: failure()` still runs after exit 1:
 
 ```yaml
 name: fuss
@@ -133,7 +135,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kriyanshii/fuss@v0.4.0
+      - uses: kriyanshii/fuss@v0.5.0
         with:
           config: fuss.yaml
           seed: "1"

@@ -503,6 +503,12 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 	if err != nil {
 		return nil, err
 	}
+	keepDir := false
+	defer func() {
+		if !keepDir {
+			os.RemoveAll(dir)
+		}
+	}()
 
 	result := &adapterTrialResult{dir: dir, phase: "not-killed"}
 
@@ -646,6 +652,7 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 		}
 	}
 
+	keepDir = true
 	return result, nil
 }
 

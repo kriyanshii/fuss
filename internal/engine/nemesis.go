@@ -63,6 +63,7 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 		return y.runFixedNemesis(t, rt, rng, fixed)
 	}
 	spec := y.cfg.Nemesis
+	workloadRNG := deriveRand(rng)
 	weights := make([]int, len(spec.Actions))
 	for i, a := range spec.Actions {
 		weights[i] = a.Weight
@@ -88,7 +89,7 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 	var stop func()
 	if y.workloadActive() {
 		var err error
-		stop, err = y.startWorkload(t, rt, rng, origin)
+		stop, err = y.startWorkload(t, rt, workloadRNG, origin)
 		if err != nil {
 			return err
 		}
@@ -222,6 +223,7 @@ func (w *leaderWatch) finish() map[string][]string {
 // table is not drawn. warmup is already inside those timestamps. Recovery,
 // restarts, quiet_period, and the seeded workload still run.
 func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *rand.Rand, events []NemesisEvent) error {
+	workloadRNG := deriveRand(rng)
 	rt.mu.Lock()
 	if rt.Nemesis == nil {
 		rt.Nemesis = &nemesisRun{}
@@ -237,7 +239,7 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 	var stop func()
 	if y.workloadActive() {
 		var err error
-		stop, err = y.startWorkload(t, rt, rng, origin)
+		stop, err = y.startWorkload(t, rt, workloadRNG, origin)
 		if err != nil {
 			return err
 		}

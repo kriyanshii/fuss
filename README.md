@@ -10,11 +10,12 @@ How a checker can report a pass that the history does not support: [Three ways c
 
 Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md).
 
-### v0.4.0
+### v0.5.0
 
-- `-shrink-bundle <dir>` uses delta debugging to reduce a saved `nemesis_events.json` to a smaller fault schedule that reproduces the saved verdict.
-- Versioned compare-and-set (`vcas`) lets `http_kv` workloads check for double-wins and stale versions with Porcupine.
-- The `bank` workload uses `history.CheckBank` to verify that account snapshots conserve money and obey the configured overdraft rule.
+- Native `resp_kv` (Redis RESP2) workload driver speaks `SET`/`GET` over TCP with zero external dependencies and supports `info_on_error_contains`.
+- `eventually_available` supports `min_ok` (total quiet-window successes, allowing interleaved follower rejections) alongside or instead of consecutive streak `n`.
+- GitHub Actions (`kriyanshii/fuss@v0.5.0`) downloads and SHA256-verifies the prebuilt GoReleaser binary automatically, so non-Go repos (Rust, C++, Python) do not need a Go toolchain (with automatic `go build` fallback on branches/SHAs).
+- Includes `-shrink-bundle <dir>`, versioned compare-and-set (`vcas`), and the `bank` workload (`history.CheckBank`) from `v0.4.0`.
 
 ## Zero-root, CI-native fault injection
 
@@ -25,9 +26,9 @@ It does not replace a full-stack deterministic hypervisor like [Antithesis](http
 ### What fuss provides
 
 - **Zero-root L4 chaos proxy** (`proxy/`): Routes peer-to-peer and client-to-node (`client_via_proxy: true`) TCP traffic in userspace using PID-attributed sockets (`per_node_owned`). Supports reset (close + refuse), blackhole (discard bytes so peers hit read deadlines, closing dirty sockets on Heal()), and degraded (seeded one-way latency, jitter, and chunk drops) with independent direction (`both`, `inbound`, `outbound`) and byte flow (`both`, `a_to_b`, `b_to_a`).
-- **Composable YAML nemesis:** Runs a seeded schedule (warmup → weighted `isolate_node`, `isolate_client`, `partition_halves`, `kill_node` + restart, `pause_node`, `heal_all` → mandatory `heal_all` + `quiet_period` + ready re-probe) while concurrent `http_kv` or `exec_op` workers hammer the cluster.
+- **Composable YAML nemesis:** Runs a seeded schedule (warmup → weighted `isolate_node`, `isolate_client`, `partition_halves`, `cut_link`, `kill_node` + restart, `pause_node`, `heal_all` → mandatory `heal_all` + `quiet_period` + ready re-probe) while concurrent `http_kv`, `resp_kv` (native Redis/RESP2), or `exec_op` workers hammer the cluster.
 - **Unified histories and [Porcupine](https://github.com/anishathalye/porcupine) traces:** Records client operations (`ok`, `fail`, and open-ended `info` timeouts) in `history.jsonl` and Jepsen-compatible `history.edn` on the same monotonic `scheduleStart` clock as `nemesis_events.json`. Any `NONLINEARIZABLE` or checker-timeout run automatically emits `porcupine.html`.
-- **Property telemetry (ALWAYS / EVENTUALLY / SOMETIMES)** enforces safety (`porcupine`, `set`) and post-recovery liveness (`eventually_available`). A run reports `UNMET_SOMETIMES` when a required observation falls short of `min_hits`.
+- **Property telemetry (ALWAYS / EVENTUALLY / SOMETIMES)** enforces safety (`porcupine`, `set`, `bank`) and post-recovery liveness (`eventually_available` with consecutive streak `n` and/or total successes `min_ok`). A run reports `UNMET_SOMETIMES` when a required observation falls short of `min_hits`.
 - **CI-ready failure bundles:** `-save-failed-bundle <dir>` captures `history.jsonl`, `history.edn`, `nemesis_events.json`, `porcupine.html`, `target.log`, `scenario.yaml`, and `bundle.json` under `<dir>/seed-<seed>/` for any non-PASS trial, ready for `-replay-bundle`. `-save-bundle` still records one seed, so `-n` must be 1.
 
 ### Verified runs on real systems
@@ -48,6 +49,9 @@ It does not replace a full-stack deterministic hypervisor like [Antithesis](http
 | [OpenBao v2.7.3](https://github.com/openbao/openbao) | [`openbao-forward`](examples/openbao/openbao-forward.yaml) (`-n 30`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 23 `PASS`, 7 `UNAVAILABLE`, 0 `NONLINEARIZABLE`, 0 `LOST WRITE` | 6,160 `acks`, `porcupine` 29/30 (seed 11 timed out), `set` 30/30 |
 | [openraft raft-kv-rocksdb v0.10.2](https://github.com/databendlabs/openraft) | `openraft-rocksdb.yaml` (`-n 10`) | `cut_link`, `isolate_node`, `kill_node` | 10 `PASS` | `porcupine` 10/10, `set` 10/10. Writes use `POST /write`. Reads use `POST /linearizable_read` |
 | [SeaweedFS](https://github.com/seaweedfs/seaweedfs) `weed` 4.55 | `seaweedfs.yaml` (`-n 5`) | `isolate_client` on the filer, `kill_node` and `pause_node` on the other masters and volumes | seeds 1, 3, 4, 5 `PASS`; seed 2 `UNKNOWN` | One filer on node 0, volume replication `001`. `set` hits 5, `passed` true. `porcupine` hits 4, `passed` false |
+| [cache-cat](https://github.com/nasuiyile/cache-cat) | [`cache-cat.yaml`](examples/cache-cat/cache-cat.yaml) (`-n 10`) | `pause_node`, `kill_node`, `heal_all` | 10/10 `PASS` | 1,245 `acks`, `porcupine` 10/10, `set` 10/10, `eventually_available` (`min_ok: 5`) 10/10 |
+| [Minikv v2.0.2](https://github.com/whispem/minikv) | [`minikv.yaml`](examples/minikv/minikv.yaml) (`-n 10`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 10/10 `PASS` | 2,214 `acks`, `porcupine` 10/10, `set` 10/10 |
+| [Uhaha kvdb](https://github.com/tidwall/uhaha) | [`uhaha.yaml`](examples/uhaha/uhaha.yaml) (`-n 10`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 10/10 `porcupine` & `set` | 745 `acks`, `porcupine` 10/10, `set` 10/10 |
 
 These results cover the listed scenarios, seeds, and faults. The etcd serializable result reproduces documented stale reads. The NATS and Oxia runs reproduce previously reported behavior. [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557), [oxia#1458](https://github.com/oxia-db/oxia/issues/1458), [oxia#1909](https://github.com/oxia-db/oxia/issues/1909)
 
@@ -211,7 +215,7 @@ Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill r
 ## Five minutes
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.4.0
+go install github.com/kriyanshii/fuss@v0.5.0
 ```
 
 Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
@@ -255,10 +259,10 @@ Do not write into the target's data dir. Fuss does not. The demo server is
 
 ## In CI
 
-Other repos can call this composite action from a workflow. Pin the release:
+Other repos can call this composite action from a workflow. Pin the release—`kriyanshii/fuss@v0.5.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
 
 ```yaml
-    - uses: kriyanshii/fuss@v0.4.0
+    - uses: kriyanshii/fuss@v0.5.0
       with:
         config: path/to/your.yaml
         target: ./your-binary

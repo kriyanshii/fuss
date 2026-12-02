@@ -58,3 +58,12 @@ apply throughout. Never modify the target binary or write into its state
 directory. Change settings only through documented options, and take verdicts
 only from Fuss's JSON output. The user chooses the promise and approves the
 check before a target run.
+
+## Required Adversarial Checks (Every Core PR)
+
+Before marking any change in `internal/engine/`, `proxy/`, or `history/` done, add tests covering:
+- **Vacuous pass:** Checkers must fail (or report `UNMET_SOMETIMES`) when 0 writes/transfers succeed or faults are no-ops.
+- **Verdict precedence:** Safety failures (`NONLINEARIZABLE`, `LOST WRITE`, `bank_*`) must always outrank `UNAVAILABLE` and preserve `summary.txt`.
+- **Boundaries & cancellation:** Test pre-cancelled `ctx` (always set `conn.SetDeadline` before `context.AfterFunc`), 0-element inputs, trailing slashes (`filepath.Clean`), and same-path overwrite rejection.
+- **Replay & RNG parity:** Derive independent sub-RNGs (`deriveRand`) before conditional draws so live, replay, and shrink runs produce identical workloads for the same seed.
+- **Cleanup on error:** Every error path after `MkdirTemp` or `cmd.Start` must remove temp dirs and reap child process groups.

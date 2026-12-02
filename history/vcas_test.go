@@ -171,3 +171,36 @@ func TestVersionedCASHistoryExports(t *testing.T) {
 		t.Fatalf("EDN completion %s", lines[2])
 	}
 }
+
+func TestPorcupineVersionLowerBoundAdvancesOnUnversionedWrites(t *testing.T) {
+	// Bug 2.1 case 1: info vcas(0) observed by an unversioned get must have
+	// version >= 1, so a subsequent put returning version=1 is illegal.
+	ops := []OpRecord{
+		{Process: 1, Op: OpVCas, Key: "k", Value: "v1", ExpectedVersion: new(int64(0)), CallNS: 10, ReturnNS: 20, Status: StatusInfo},
+		{Process: 2, Op: OpGet, Key: "k", Value: "v1", CallNS: 25, ReturnNS: 30, Status: StatusOK},
+		{Process: 3, Op: OpPut, Key: "k", Value: "v2", Version: new(int64(1)), CallNS: 35, ReturnNS: 40, Status: StatusOK},
+	}
+	if report := CheckPorcupine(ops, time.Second); report.Kind != PorcupineIllegal {
+		t.Fatalf("vcas(0) info -> put(ver=1): kind %s, want %s", report.Kind, PorcupineIllegal)
+	}
+	ops[2].Version = new(int64(2))
+	if report := CheckPorcupine(ops, time.Second); report.Kind != PorcupinePass {
+		t.Fatalf("vcas(0) info -> put(ver=2): kind %s, want %s", report.Kind, PorcupinePass)
+	}
+
+	// Bug 2.1 case 2: two sequential unversioned puts advance version to >= 2,
+	// so a subsequent vcas expecting version 1 is stale and illegal.
+	stale := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "k", Value: "v1", CallNS: 10, ReturnNS: 20, Status: StatusOK},
+		{Process: 2, Op: OpPut, Key: "k", Value: "v2", CallNS: 30, ReturnNS: 40, Status: StatusOK},
+		{Process: 3, Op: OpVCas, Key: "k", Value: "v3", ExpectedVersion: new(int64(1)), Version: new(int64(2)), CallNS: 50, ReturnNS: 60, Status: StatusOK},
+	}
+	if report := CheckPorcupine(stale, time.Second); report.Kind != PorcupineIllegal {
+		t.Fatalf("put(nil) -> put(nil) -> vcas(expected=1): kind %s, want %s", report.Kind, PorcupineIllegal)
+	}
+	stale[2].ExpectedVersion = new(int64(2))
+	stale[2].Version = new(int64(3))
+	if report := CheckPorcupine(stale, time.Second); report.Kind != PorcupinePass {
+		t.Fatalf("put(nil) -> put(nil) -> vcas(expected=2,ver=3): kind %s, want %s", report.Kind, PorcupinePass)
+	}
+}

@@ -633,10 +633,35 @@ func loadNemesisEvents(dir string) ([]NemesisEvent, error) {
 	return events, nil
 }
 
+func resolveShrinkOut(dir, out string) (string, error) {
+	cleanDir := filepath.Clean(dir)
+	if out == "" {
+		out = cleanDir + "-shrunk"
+	}
+	absDir, err := filepath.Abs(cleanDir)
+	if err != nil {
+		return "", fmt.Errorf("shrink bundle: %w", err)
+	}
+	absOut, err := filepath.Abs(out)
+	if err != nil {
+		return "", fmt.Errorf("shrink bundle: %w", err)
+	}
+	if absOut == absDir {
+		return "", fmt.Errorf("shrink bundle: -shrink-out %q cannot be the same directory as -shrink-bundle", out)
+	}
+	return out, nil
+}
+
 func shrinkSavedBundle(dir, out, targetFlag string, attempts int, json bool) int {
 	if attempts < 1 {
 		fatal(fmt.Errorf("-shrink-attempts must be at least 1"))
 	}
+	var err error
+	out, err = resolveShrinkOut(dir, out)
+	if err != nil {
+		fatal(err)
+	}
+	dir = filepath.Clean(dir)
 	b, err := openReplayBundle(dir)
 	if err != nil {
 		fatal(err)
@@ -647,9 +672,6 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts int, json bool) int
 	events, err := loadNemesisEvents(dir)
 	if err != nil {
 		fatal(err)
-	}
-	if out == "" {
-		out = dir + "-shrunk"
 	}
 	scenario := filepath.Join(dir, "scenario.yaml")
 	adapter, err := LoadYAMLTarget(scenario)
@@ -766,6 +788,22 @@ func shrinkEvents(faults []NemesisEvent, attempts int, verdict string, run func(
 			break
 		}
 		gran *= 2
+	}
+	if len(current) == 1 {
+		ok, got, n, err := shrinkTry(nil, attempts, verdict, run)
+		trials += n
+		if err != nil {
+			dropShrinkDir(best)
+			dropShrinkDir(got)
+			return nil, shrinkObservation{}, trials, err
+		}
+		if ok {
+			dropShrinkDir(best)
+			current = nil
+			best = got
+		} else {
+			dropShrinkDir(got)
+		}
 	}
 	return current, best, trials, nil
 }

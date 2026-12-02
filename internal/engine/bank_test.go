@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kriyanshii/fuss/history"
 )
@@ -143,12 +144,72 @@ func TestBankFinalReadAgreement(t *testing.T) {
 				{Op: history.OpReadAll, Target: "node_0", Status: history.StatusOK, Balances: map[string]int64{"a0": 250, "a1": 250}},
 				{Op: history.OpReadAll, Target: "node_1", Status: tc.status, Balances: tc.balances},
 			}
+			ops := append([]history.OpRecord{{Op: history.OpTransfer, From: "a0", To: "a1", Amount: 1, Status: history.StatusOK}}, reads...)
 			cr, _ := runCoreChecks(coreSpec{
-				ops: reads, bankFinalReads: reads, bank: &yamlBankCheck{Accounts: 2, InitialBalance: new(int64(250))},
+				ops: ops, bankFinalReads: reads, bank: &yamlBankCheck{Accounts: 2, InitialBalance: new(int64(250))},
 			})
 			if cr.Verdict != tc.verdict || cr.Reason != tc.reason {
 				t.Fatalf("check = %+v", cr)
 			}
 		})
+	}
+}
+
+func TestBankRequiresSuccessfulTransfer(t *testing.T) {
+	reads := []history.OpRecord{
+		{Op: history.OpReadAll, Target: "node_0", Status: history.StatusOK, Balances: map[string]int64{"a0": 250, "a1": 250}},
+		{Op: history.OpReadAll, Target: "node_1", Status: history.StatusOK, Balances: map[string]int64{"a0": 250, "a1": 250}},
+	}
+	ops := append([]history.OpRecord{
+		{Op: history.OpTransfer, From: "a0", To: "a1", Amount: 5, Status: history.StatusFail},
+		{Op: history.OpTransfer, From: "a1", To: "a0", Amount: 3, Status: history.StatusInfo},
+	}, reads...)
+	cr, _ := runCoreChecks(coreSpec{
+		ops:            ops,
+		bankFinalReads: reads,
+		bank:           &yamlBankCheck{Accounts: 2, InitialBalance: new(int64(250))},
+	})
+	if cr.Verdict != "FAIL" || cr.Reason != "bank_no_transfers" {
+		t.Fatalf("expected FAIL bank_no_transfers on 0 ok transfers, got %+v", cr)
+	}
+}
+
+func TestBankSafetyOutranksUnavailable(t *testing.T) {
+	broken := []history.OpRecord{
+		{Op: history.OpTransfer, From: "a0", To: "a1", Amount: 5, CallNS: 10, ReturnNS: 20, Status: history.StatusOK},
+		{Op: history.OpReadAll, Target: "node_0", CallNS: 30, ReturnNS: 40, Status: history.StatusOK, Balances: map[string]int64{"a0": 250, "a1": 260}},
+		{Op: history.OpReadAll, Target: "node_0", CallNS: 110, ReturnNS: 120, Status: history.StatusFail},
+	}
+	cr, _ := runCoreChecks(coreSpec{
+		ops:            broken,
+		bankFinalReads: broken[1:2],
+		bank:           &yamlBankCheck{Accounts: 2, InitialBalance: new(int64(250))},
+		eventually:     &yamlEventuallyCheck{N: 1},
+		quietStart:     100,
+		quietEnd:       200,
+	})
+	if cr.Verdict != "FAIL" || cr.Reason != "bank_conservation" || !strings.Contains(cr.Summary, "reason=bank_conservation") {
+		t.Fatalf("runCoreChecks masked bank violation: %+v", cr)
+	}
+
+	// Verify evalProperties also ranks bank safety above UNAVAILABLE and preserves Summary.
+	log := history.NewLog(time.Now())
+	for _, op := range broken {
+		log.Append(op)
+	}
+	trial := NewBaseTrial(1, t.TempDir(), "", "bank-rank")
+	trial.Data()["history"] = log
+	trial.Data()["bank_final_reads"] = broken[1:2]
+	trial.Data()["quiet_start_ns"] = int64(100)
+	trial.Data()["quiet_end_ns"] = int64(200)
+	y := &YAMLAdapter{cfg: yamlTarget{
+		Properties: yamlProperties{
+			Always:     []yamlProperty{{Name: "bank", Type: "bank", yamlBankCheck: yamlBankCheck{Accounts: 2, InitialBalance: new(int64(250))}}},
+			Eventually: []yamlProperty{{Name: "eventually_available", yamlCheck: yamlCheck{Eventually: &yamlEventuallyCheck{N: 1}}}},
+		},
+	}}
+	_, worst := y.evalProperties(trial)
+	if worst.Verdict != "FAIL" || worst.Reason != "bank_conservation" || !strings.Contains(worst.Summary, "reason=bank_conservation") {
+		t.Fatalf("evalProperties masked bank violation: %+v", worst)
 	}
 }

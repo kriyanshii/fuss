@@ -353,6 +353,12 @@ func stepVersionedKV(state, input, output interface{}) []interface{} {
 		next = []interface{}{st}
 	}
 	lower := st.Version
+	if !st.VersionExact {
+		if lower == math.MaxInt64 {
+			return next
+		}
+		lower++
+	}
 	switch in.Op {
 	case OpVCas:
 		if in.ExpectedVersion == nil || !st.matchesVersion(*in.ExpectedVersion) {

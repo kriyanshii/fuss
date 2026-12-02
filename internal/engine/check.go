@@ -73,6 +73,9 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	case spec.set && setKind == "fail":
 		verdict, reason = "LOST WRITE", "lost_write"
 		problems = append(problems, fmt.Errorf("set: %s", setReason))
+	case bank.Verdict == "FAIL":
+		verdict, reason, summary = bank.Verdict, bank.Reason, bank.Summary
+		problems = append(problems, bank.Problems...)
 	case evKind == "fail":
 		verdict, reason = "UNAVAILABLE", "eventually_available"
 		problems = append(problems, fmt.Errorf("eventually_available: %s", evReason))
@@ -155,6 +158,20 @@ func checkBankHistory(spec coreSpec) CheckResult {
 			problem = fmt.Errorf("bank_read_back: final read_all at %s returned %s", failed.Target, failed.Status)
 		}
 		return CheckResult{Verdict: "UNKNOWN", Reason: "bank_read_back", Problems: []error{problem}}
+	}
+	transfersOK := false
+	for _, op := range spec.ops {
+		if op.Op == history.OpTransfer && op.Status == history.StatusOK {
+			transfersOK = true
+			break
+		}
+	}
+	if !transfersOK {
+		return CheckResult{
+			Verdict:  "FAIL",
+			Reason:   "bank_no_transfers",
+			Problems: []error{fmt.Errorf("bank_no_transfers: no transfer succeeded")},
+		}
 	}
 	return CheckResult{}
 }
@@ -361,9 +378,9 @@ func verdictRank(v string) int {
 		return 5
 	case "LOST WRITE":
 		return 4
-	case "UNAVAILABLE":
-		return 3
 	case "FAIL":
+		return 3
+	case "UNAVAILABLE":
 		return 2
 	case "UNKNOWN":
 		return 1

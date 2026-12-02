@@ -528,7 +528,8 @@ func TestOpenRaftRocksDBYAMLLoads(t *testing.T) {
 	if len(p.Always) != 2 || p.Always[0].Name != "porcupine" || p.Always[0].Porcupine.timeout != 10*time.Second || p.Always[1].Name != "set" {
 		t.Fatalf("always %+v", p.Always)
 	}
-	if len(p.Eventually) != 1 || p.Eventually[0].Eventually.N != 5 || len(p.Sometimes) != 5 {
+	if len(p.Eventually) != 1 || p.Eventually[0].Eventually == nil ||
+		*p.Eventually[0].Eventually != (yamlEventuallyCheck{MinOK: 5}) || len(p.Sometimes) != 5 {
 		t.Fatalf("properties %+v", p)
 	}
 }
@@ -563,7 +564,12 @@ func TestDgraphYAMLLoads(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(a.cfg.Nemesis, baseline.cfg.Nemesis) || !reflect.DeepEqual(a.cfg.Properties, baseline.cfg.Properties) {
+	wantProperties := baseline.cfg.Properties
+	wantProperties.Eventually = []yamlProperty{{
+		Name:      "eventually_available",
+		yamlCheck: yamlCheck{Eventually: &yamlEventuallyCheck{N: 5}},
+	}}
+	if !reflect.DeepEqual(a.cfg.Nemesis, baseline.cfg.Nemesis) || !reflect.DeepEqual(a.cfg.Properties, wantProperties) {
 		t.Fatal("Dgraph fault schedule and properties differ from the OpenRaft profile")
 	}
 }

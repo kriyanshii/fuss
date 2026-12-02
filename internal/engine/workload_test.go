@@ -305,10 +305,9 @@ func TestRunCoreChecks(t *testing.T) {
 			{Process: 1, Op: history.OpGet, Key: "k", CallNS: 100, Status: history.StatusFail},
 			{Process: 1, Op: history.OpGet, Key: "k", CallNS: 110, Status: history.StatusFail},
 		},
-		eventually:  true,
-		eventuallyN: 1,
-		quietStart:  100,
-		quietEnd:    200,
+		eventually: &yamlEventuallyCheck{N: 1},
+		quietStart: 100,
+		quietEnd:   200,
 	})
 	if cr.Verdict != "UNAVAILABLE" {
 		t.Fatalf("eventually %s", cr.Verdict)
@@ -326,8 +325,7 @@ func TestRunCoreChecks(t *testing.T) {
 		porcupine:        true,
 		porcupineTimeout: time.Second,
 		set:              true,
-		eventually:       true,
-		eventuallyN:      1,
+		eventually:       &yamlEventuallyCheck{N: 1},
 	})
 	if cr.Verdict != "PASS" || cr.Evidence == 0 || len(html) != 0 {
 		t.Fatalf("pass verdict %s evidence %d html %d", cr.Verdict, cr.Evidence, len(html))

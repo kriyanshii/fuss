@@ -21,6 +21,11 @@ PROJECT_CONTEXT.md
 /examples/openbao/bao
 /examples/oxia/oxia
 /examples/dgraph/dgraph
+/examples/uhaha/uhaha-kvdb
+/examples/uhaha/resp-client
+/examples/cache-cat/cache-cat
+/examples/minikv/minikv-coord
+/examples/minikv/minikv-volume
 
 # Per-run blind predictions. Files already tracked stay tracked.
 /notes/*-prediction.md

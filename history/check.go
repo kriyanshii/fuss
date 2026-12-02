@@ -520,8 +520,16 @@ func infoCouldOverwrite(ops []OpRecord, key, value string, latest OpRecord) bool
 // [quietStart, quietEnd). n <= 0 means one. The window is the quiet period
 // after heal and restart.
 func CheckEventually(ops []OpRecord, quietStart, quietEnd int64, n int) (kind, reason string) {
-	if n <= 0 {
-		n = 1
+	return CheckEventuallyWithThresholds(ops, quietStart, quietEnd, max(1, n), 0)
+}
+
+// CheckEventuallyWithThresholds checks the longest consecutive ok streak
+// and the total number of ok operations whose calls fall in
+// [quietStart, quietEnd). A nonpositive threshold is disabled.
+func CheckEventuallyWithThresholds(ops []OpRecord, quietStart, quietEnd int64, n, minOK int) (kind, reason string) {
+	n, minOK = max(n, 0), max(minOK, 0)
+	if n == 0 && minOK == 0 {
+		return "unknown", "n or min_ok must be positive"
 	}
 	if quietEnd < quietStart {
 		return "unknown", "quiet window is inverted"
@@ -541,9 +549,10 @@ func CheckEventually(ops []OpRecord, quietStart, quietEnd int64, n int) (kind, r
 		}
 		return window[i].Process < window[j].Process
 	})
-	streak, best := 0, 0
+	streak, best, totalOK := 0, 0, 0
 	for _, op := range window {
 		if op.Status == StatusOK {
+			totalOK++
 			streak++
 			if streak > best {
 				best = streak
@@ -552,10 +561,10 @@ func CheckEventually(ops []OpRecord, quietStart, quietEnd int64, n int) (kind, r
 		}
 		streak = 0
 	}
-	if best >= n {
+	if best >= n && totalOK >= minOK {
 		return "pass", ""
 	}
-	return "fail", fmt.Sprintf("quiet streak %d, want %d", best, n)
+	return "fail", fmt.Sprintf("quiet streak %d (n=%d), total ok %d (min_ok=%d)", best, n, totalOK, minOK)
 }
 
 // FailureWindow uses the checker's partial linearizations to name the key

@@ -1,0 +1,85 @@
+name: minikv
+binary:
+  default: minikv-coord
+  extra: ["./examples/minikv/minikv-coord"]
+topology:
+  nodes: 3
+  data_dir: "${dir}/node${i}"
+  client_via_proxy: true
+  ports:
+    base: 0
+    client_base: 0
+    names: [raft, volume]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: raft
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/minikv/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_raft}"
+    - "${client_port}"
+    - "${peers}"
+    - "${port}"
+    - "${port_volume}"
+    - "${client_addr_0}"
+    - "${client_addr_1}"
+    - "${client_addr_2}"
+  ready:
+    command:
+      - /bin/sh
+      - -c
+      - |
+        curl --noproxy '*' -fsS --max-time 1 "http://$1/health/ready" |
+          jq -e '.ready == true and .healthy_volumes == 3 and
+            (.leader == "coord-0" or .leader == "coord-1" or .leader == "coord-2")' >/dev/null || exit 1
+        status=$(curl --noproxy '*' -sS --max-time 3 -o /dev/null -w '%{http_code}' "http://$1/s3/fuss/readiness")
+        [ "$status" = 404 ] && echo READY
+      - minikv-ready
+      - "${client_proxy}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 6s
+  actions:
+    - {type: cut_link, mode: blackhole, direction: both, weight: 3}
+    - {type: cut_link, mode: blackhole, direction: outbound, weight: 2}
+    - {type: isolate_node, target: random, mode: blackhole, weight: 3}
+    - {type: kill_node, target: random, restart_delay: 2s, weight: 2}
+    - {type: pause_node, target: random, pause_duration: 3s, weight: 2}
+    - {type: heal_all, weight: 2}
+workload:
+  driver: http_kv
+  workers: 3
+  rate: 15
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${client_addrs}"
+  put:
+    method: PUT
+    url: "http://${target}/s3/fuss/${key}"
+    headers: {Content-Type: application/octet-stream}
+    body: "${value}"
+  get:
+    method: GET
+    url: "http://${target}/s3/fuss/${key}"
+properties:
+  always:
+    - porcupine: {timeout: 20s}
+    - set: {}
+  eventually:
+    - eventually_available: {n: 3}
+  sometimes:
+    - fault_during_inflight: {}
+    - info_ops_observed: {}
+    - fault_action_fired: {action: pause_node}
+    - fault_action_fired: {action: kill_node}
+    - fault_action_fired: {action: cut_link}

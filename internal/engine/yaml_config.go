@@ -442,7 +442,15 @@ type yamlBankCheck struct {
 }
 
 type yamlEventuallyCheck struct {
-	N int `yaml:"n"`
+	N     int `yaml:"n"`
+	MinOK int `yaml:"min_ok"`
+}
+
+func (e *yamlEventuallyCheck) validate(path, where string) error {
+	if e != nil && e.N <= 0 && e.MinOK <= 0 {
+		return fmt.Errorf("target-config %s: %s eventually_available requires n or min_ok > 0", path, where)
+	}
+	return nil
 }
 
 type yamlFileCount struct {
@@ -568,6 +576,9 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	if err := validateWorkload(path, &cfg); err != nil {
 		return nil, err
 	}
+	if err := cfg.Check.Eventually.validate(path, "check"); err != nil {
+		return nil, err
+	}
 	if err := validateProperties(path, &cfg); err != nil {
 		return nil, err
 	}
@@ -666,6 +677,9 @@ func validateProperties(path string, cfg *yamlTarget) error {
 		}
 		if prop.Eventually == nil || prop.hasAlwaysChecker() || prop.sometimesEvaluators() > 0 {
 			return fmt.Errorf("target-config %s: properties.eventually %q needs only eventually_available", path, prop.Name)
+		}
+		if err := prop.Eventually.validate(path, fmt.Sprintf("properties.eventually %q", prop.Name)); err != nil {
+			return err
 		}
 	}
 	for i := range p.Sometimes {

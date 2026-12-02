@@ -230,3 +230,39 @@ func TestCheckEventually(t *testing.T) {
 		t.Fatalf("empty window: %s", kind)
 	}
 }
+
+func TestCheckEventuallyWithThresholds(t *testing.T) {
+	ops := []OpRecord{
+		{CallNS: 99, Status: StatusOK},
+		{CallNS: 200, Status: StatusOK},
+	}
+	for call := int64(100); call < 110; call += 2 {
+		ops = append(ops,
+			OpRecord{CallNS: call, Status: StatusOK},
+			OpRecord{CallNS: call + 1, Status: StatusFail},
+		)
+	}
+	ops = append(ops, OpRecord{CallNS: 110, Status: StatusInfo})
+	for _, tc := range []struct {
+		name  string
+		n     int
+		minOK int
+		want  string
+	}{
+		{"interleaved successes", 0, 5, "pass"},
+		{"too few total successes", 0, 6, "fail"},
+		{"both thresholds met", 1, 5, "pass"},
+		{"streak requirement missed", 2, 5, "fail"},
+		{"total requirement missed", 1, 6, "fail"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, reason := CheckEventuallyWithThresholds(ops, 100, 200, tc.n, tc.minOK)
+			if got != tc.want {
+				t.Fatalf("kind = %s (%s), want %s", got, reason, tc.want)
+			}
+			if got == "fail" && (!strings.Contains(reason, "quiet streak 1") || !strings.Contains(reason, "total ok 5")) {
+				t.Fatalf("missing observed counts: %s", reason)
+			}
+		})
+	}
+}

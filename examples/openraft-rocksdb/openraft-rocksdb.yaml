@@ -102,7 +102,7 @@ properties:
     - set: {}
   eventually:
     - eventually_available:
-        n: 5
+        min_ok: 5
   sometimes:
     - fault_during_inflight: {}
       min_hits: 1

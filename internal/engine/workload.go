@@ -184,6 +184,9 @@ func clientTrialVars(rt *topologyRuntime) map[string]string {
 		n = len(rt.ClientProxies)
 	}
 	m := map[string]string{}
+	for i, addr := range rt.NodeProxies {
+		m["node_proxy_addr_"+strconv.Itoa(i)] = addr
+	}
 	addrs := make([]string, 0, n)
 	for i := 0; i < n; i++ {
 		addr := ""
@@ -1003,13 +1006,9 @@ func (y *YAMLAdapter) checkHistory(t *BaseTrial) CheckResult {
 		porcupine:        y.cfg.Check.Porcupine != nil,
 		porcupineTimeout: timeout,
 		set:              y.cfg.Check.Set != nil,
-		eventually:       y.cfg.Check.Eventually != nil,
-		eventuallyN:      1,
+		eventually:       y.cfg.Check.Eventually,
 		htmlPath:         bundleRun.saveDir,
 		nemesis:          trialNemesisEvents(t),
-	}
-	if y.cfg.Check.Eventually != nil && y.cfg.Check.Eventually.N > 0 {
-		spec.eventuallyN = y.cfg.Check.Eventually.N
 	}
 	cr, html := runCoreChecks(spec)
 	if len(html) > 0 {

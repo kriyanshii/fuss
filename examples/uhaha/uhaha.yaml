@@ -1,0 +1,70 @@
+name: uhaha
+binary:
+  default: uhaha-kvdb
+  extra: ["./examples/uhaha/uhaha-kvdb"]
+topology:
+  nodes: 3
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  proxy_mode: per_node_owned
+  peers:
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/uhaha/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${node_proxy_addr_${i}}"
+    - "${node_proxy_addr_0}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/uhaha/kv-op.sh
+      - ready
+      - "${node_proxy_addr_${i}}"
+      - "${dir}"
+      - "${i}"
+      - "${node_proxy_addr_0}"
+      - "${node_proxy_addr_1}"
+      - "${node_proxy_addr_2}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 6s
+  actions:
+    - {type: cut_link, mode: blackhole, direction: both, weight: 3}
+    - {type: cut_link, mode: blackhole, direction: outbound, weight: 2}
+    - {type: isolate_node, target: random, mode: blackhole, weight: 3}
+    - {type: kill_node, target: random, restart_delay: 2s, weight: 2}
+    - {type: pause_node, target: random, pause_duration: 2s, weight: 2}
+    - {type: heal_all, weight: 2}
+workload:
+  driver: exec_op
+  workers: 3
+  rate: 15
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${node_proxy_addr_0},${node_proxy_addr_1},${node_proxy_addr_2}"
+  exec:
+    put: [/bin/sh, examples/uhaha/kv-op.sh, set, "${target}", "${key}", "${value}"]
+    get: [/bin/sh, examples/uhaha/kv-op.sh, get, "${target}", "${key}"]
+properties:
+  always:
+    - porcupine: {timeout: 20s}
+    - set: {}
+  eventually:
+    - eventually_available: {min_ok: 5}
+  sometimes:
+    - fault_during_inflight: {}
+    - info_ops_observed: {}
+    - fault_action_fired: {action: cut_link}
+    - fault_action_fired: {action: isolate_node}
+    - fault_action_fired: {action: kill_node}

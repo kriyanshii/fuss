@@ -256,6 +256,67 @@ properties:
 	}
 }
 
+func TestEventuallyAvailableThresholds(t *testing.T) {
+	const scenario = `
+name: availability
+topology: {nodes: 3}
+nemesis: {duration: 1s, interval: 1s, quiet_period: 1s, actions: [{type: heal_all}]}
+workload: {driver: exec_op, exec: {get: [/bin/true]}}
+`
+	for _, config := range []struct{ name, before, after string }{
+		{"check", "check: {eventually_available: ", "}"},
+		{"property", "properties: {eventually: [{eventually_available: ", "}]}"},
+	} {
+		t.Run(config.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, thresholds, verdict string
+				okCount                   int
+			}{
+				{"five interleaved successes", "{min_ok: 5}", "PASS", 5},
+				{"four interleaved successes", "{min_ok: 5}", "UNAVAILABLE", 4},
+				{"streak-only unchanged", "{n: 2}", "UNAVAILABLE", 5},
+				{"both thresholds met", "{n: 1, min_ok: 5}", "PASS", 5},
+				{"streak still required", "{n: 2, min_ok: 5}", "UNAVAILABLE", 5},
+				{"total still required", "{n: 1, min_ok: 5}", "UNAVAILABLE", 4},
+				{"nonpositive streak disabled", "{n: -1, min_ok: 5}", "PASS", 5},
+				{"empty thresholds rejected", "{}", "", 0},
+				{"nonpositive thresholds rejected", "{n: 0, min_ok: -1}", "", 0},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					y, err := LoadYAMLTarget(writeYAML(t, scenario+config.before+tc.thresholds+config.after))
+					if tc.verdict == "" {
+						if err == nil || !strings.Contains(err.Error(), "eventually_available requires n or min_ok > 0") {
+							t.Fatalf("expected invalid thresholds, got %v", err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					log := history.NewLog(time.Now())
+					trial := NewBaseTrial(1, t.TempDir(), "", "availability")
+					trial.Data()["history"] = log
+					trial.Data()["quiet_start_ns"] = int64(100)
+					trial.Data()["quiet_end_ns"] = int64(200)
+					for i := range tc.okCount {
+						call := 100 + 2*int64(i)
+						log.Append(history.OpRecord{Op: history.OpGet, Target: "leader", CallNS: call, Status: history.StatusOK})
+						log.Append(history.OpRecord{Op: history.OpGet, Target: "follower", CallNS: call + 1, Status: history.StatusFail})
+					}
+					cr := y.CheckNamed(trial, true, "")
+					if cr.Verdict != tc.verdict {
+						t.Fatalf("verdict = %s (%v), want %s", cr.Verdict, cr.Problems, tc.verdict)
+					}
+					if cr.Verdict == "UNAVAILABLE" &&
+						(cr.Reason != "eventually_available" || !strings.Contains(propertyNote(cr), "total ok")) {
+						t.Fatalf("missing availability diagnostic: %+v", cr)
+					}
+				})
+			}
+		})
+	}
+}
+
 func TestSometimesUnmetAndHit(t *testing.T) {
 	buildTopologyHold(t)
 	restoreBundleGlobals(t)

@@ -9,7 +9,7 @@ Read the `verdict` on each `type: "trial"` JSON line. It describes one seed unde
 | `PASS` | The configured checks passed for this trial with sufficient evidence. |
 | `NONLINEARIZABLE` | Porcupine could find no legal ordering of the recorded operations that respects their real-time order. Inspect `summary.txt` and `porcupine.html` in the failure bundle. |
 | `LOST WRITE` | A definitive read-back found an acknowledged value missing or replaced by an unexplained value. For the core `set` check, an indeterminate write that could explain the observed value is allowed. |
-| `UNAVAILABLE` | The `eventually_available` check saw fewer than the required consecutive successful operations during the post-recovery quiet window. |
+| `UNAVAILABLE` | Operations called during the post-recovery quiet window missed an `eventually_available` threshold. `n` requires consecutive successes, and `min_ok` requires a total number of successes. Each positive threshold must pass. The diagnostic reports the longest streak and the total successes. |
 | `FAIL` | The scenario check failed without a more specific verdict, or a YAML rule selected `FAIL`. |
 | `UNKNOWN` | The trial could not establish a result. Common causes include an unverified fault, an inconclusive read-back, and a checker timeout. |
 
@@ -33,7 +33,7 @@ The engine also uses the reason codes below internally. For a command-based chec
 | `porcupine_timeout` | Porcupine reached its configured time limit. A saved bundle can still contain `porcupine.html`. |
 | `empty_history` | The recorded history contained no `ok` or `info` operations for Porcupine to check. |
 | `read_back` | The `set` check lacked a definitive read-back for at least one acknowledged key. |
-| `eventually_available` | The quiet window was inverted. A valid window with too few consecutive successful operations yields `UNAVAILABLE`. |
+| `eventually_available` | The quiet window was inverted. Missing a configured threshold in a valid window yields `UNAVAILABLE`. |
 | `no_history` | A check that requires a workload history ran without a recorded history. |
 | `nodes_not_ready` | At least one node failed the initial or post-recovery readiness check. |
 | `nemesis_not_finished` | The trial reached its check before the nemesis schedule had finished. |

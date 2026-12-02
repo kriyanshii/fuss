@@ -25,8 +25,7 @@ type coreSpec struct {
 	set              bool
 	bank             *yamlBankCheck
 	bankFinalReads   []history.OpRecord
-	eventually       bool
-	eventuallyN      int
+	eventually       *yamlEventuallyCheck
 	htmlPath         string
 	nemesis          []NemesisEvent
 }
@@ -62,8 +61,8 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 		setKind, setReason = history.CheckSet(spec.ops, spec.obs)
 	}
 	evKind, evReason := "pass", ""
-	if spec.eventually {
-		evKind, evReason = history.CheckEventually(spec.ops, spec.quietStart, spec.quietEnd, spec.eventuallyN)
+	if e := spec.eventually; e != nil {
+		evKind, evReason = history.CheckEventuallyWithThresholds(spec.ops, spec.quietStart, spec.quietEnd, e.N, e.MinOK)
 	}
 	bank := checkBankHistory(spec)
 	verdict, reason := "PASS", ""
@@ -74,7 +73,7 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	case spec.set && setKind == "fail":
 		verdict, reason = "LOST WRITE", "lost_write"
 		problems = append(problems, fmt.Errorf("set: %s", setReason))
-	case spec.eventually && evKind == "fail":
+	case evKind == "fail":
 		verdict, reason = "UNAVAILABLE", "eventually_available"
 		problems = append(problems, fmt.Errorf("eventually_available: %s", evReason))
 	case bank.Verdict != "":
@@ -89,7 +88,7 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	case spec.set && setKind == "unknown":
 		verdict, reason = "UNKNOWN", "read_back"
 		problems = append(problems, fmt.Errorf("set: %s", setReason))
-	case spec.eventually && evKind == "unknown":
+	case evKind == "unknown":
 		verdict, reason = "UNKNOWN", "eventually_available"
 		problems = append(problems, fmt.Errorf("eventually_available: %s", evReason))
 	}
@@ -567,10 +566,6 @@ func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.O
 	if p.Porcupine != nil && p.Porcupine.timeout > 0 {
 		timeout = p.Porcupine.timeout
 	}
-	n := 1
-	if p.Eventually != nil && p.Eventually.N > 0 {
-		n = p.Eventually.N
-	}
 	var obs []history.Observation
 	if p.Porcupine != nil || p.Set != nil {
 		obs, _ = t.Data()["read_back_obs"].([]history.Observation)
@@ -591,8 +586,7 @@ func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.O
 		set:              p.Set != nil,
 		bank:             bank,
 		bankFinalReads:   finalReads,
-		eventually:       p.Eventually != nil,
-		eventuallyN:      n,
+		eventually:       p.Eventually,
 		htmlPath:         bundleRun.saveDir,
 		nemesis:          trialNemesisEvents(t),
 	})

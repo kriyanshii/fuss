@@ -1,0 +1,66 @@
+name: cache-cat
+binary:
+  default: cache-cat
+  extra: ["./examples/cache-cat/cache-cat"]
+topology:
+  nodes: 3
+  data_dir: "${dir}/node${i}"
+  client_via_proxy: true
+  ports:
+    base: 0
+    client_base: 0
+    names: [raft]
+  start:
+    - /bin/sh
+    - examples/cache-cat/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_raft}"
+    - "${client_port}"
+    - "${port_raft_0}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/cache-cat/kv-op.sh
+      - ready
+      - "${client_proxy}"
+      - "${dir}"
+      - "${i}"
+      - "${client_addr_0}"
+      - "${client_addr_1}"
+      - "${client_addr_2}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 30s
+  interval: 3s
+  quiet_period: 6s
+  actions:
+    - {type: pause_node, target: random, pause_duration: 3s, weight: 4}
+    - {type: kill_node, target: random, restart_delay: 2s, weight: 2}
+    - {type: heal_all, weight: 2}
+workload:
+  driver: exec_op
+  workers: 3
+  rate: 15
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${client_addrs}"
+  exec:
+    put: [/bin/sh, examples/cache-cat/kv-op.sh, set, "${target}", "${key}", "${value}"]
+    get: [/bin/sh, examples/cache-cat/kv-op.sh, get, "${target}", "${key}"]
+properties:
+  always:
+    - porcupine: {timeout: 20s}
+    - set: {}
+  eventually:
+    - eventually_available: {min_ok: 5}
+  sometimes:
+    - fault_during_inflight: {}
+    - info_ops_observed: {}
+    - fault_action_fired: {action: pause_node}
+    - fault_action_fired: {action: kill_node}

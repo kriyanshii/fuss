@@ -506,6 +506,16 @@ the event records `no peer links`. `fault_action_fired` ignores both.
 
 Example: `{ type: cut_link, from: "0", to: "1", mode: reset, direction: both }`
 
+## `eventually_available`
+
+Use this history check under `properties.eventually` or `check`. It
+counts operations called during the post-recovery `quiet_period`.
+Set `n` to require a consecutive `ok` streak, or `min_ok` to require
+a total number of `ok` operations even when failures are interleaved.
+At least one threshold must be positive. If both are positive, both
+must pass. For example, `eventually_available: {min_ok: 5}` allows five
+successes interleaved with follower rejections.
+
 ## `check`
 
 Two modes. If `rules` is non-empty, or `file_count.glob` is non-empty, or

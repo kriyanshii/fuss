@@ -312,7 +312,7 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 		if result.check != nil {
 			ev["check"] = result.check
 		}
-		emit(map[string]any{
+		record := map[string]any{
 			"type":     "trial",
 			"mode":     adapter.Name(),
 			"seed":     s,
@@ -321,7 +321,11 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 			"dir":      result.dir,
 			"dir_kept": result.verdict != "PASS",
 			"evidence": ev,
-		})
+		}
+		if strings.HasPrefix(result.reason, "bank_") {
+			record["reason"] = result.reason
+		}
+		emit(record)
 
 		if bundleRun.saveDir != "" {
 			if err := missingReplayAck(facts); err != nil {

@@ -60,8 +60,17 @@ func WriteEDN(ops []OpRecord, nemesis []NemesisRecord) []byte {
 }
 
 func ednOp(op OpRecord, invoke bool) string {
-	return fmt.Sprintf("{:type %s, :f %s, :value %s, :process %d, :time %d}",
+	var b strings.Builder
+	fmt.Fprintf(&b, "{:type %s, :f %s, :value %s, :process %d, :time %d",
 		ednType(op.Status, invoke), ednFn(op.Op), ednOpValue(op, invoke), op.Process, ednWhen(op, invoke))
+	if op.ExpectedVersion != nil {
+		fmt.Fprintf(&b, ", :expected_version %d", *op.ExpectedVersion)
+	}
+	if !invoke && op.Version != nil {
+		fmt.Fprintf(&b, ", :version %d", *op.Version)
+	}
+	b.WriteByte('}')
+	return b.String()
 }
 
 func ednWhen(op OpRecord, invoke bool) int64 {
@@ -87,7 +96,7 @@ func ednType(status string, invoke bool) string {
 
 func ednFn(op string) string {
 	switch op {
-	case OpPut, OpGet, OpCas:
+	case OpPut, OpGet, OpCas, OpVCas, OpTransfer, OpReadAll:
 		return ":" + op
 	default:
 		return ednString(op)
@@ -106,6 +115,27 @@ func ednOpValue(op OpRecord, invoke bool) string {
 		return "[" + ednString(op.Key) + " " + ednString(op.Value) + "]"
 	case OpCas:
 		return "[" + ednString(op.Key) + " " + ednString(op.OldValue) + " " + ednString(op.Value) + "]"
+	case OpTransfer:
+		return fmt.Sprintf("{:from %s, :to %s, :amount %d}", ednString(op.From), ednString(op.To), op.Amount)
+	case OpReadAll:
+		if invoke || op.Status != StatusOK {
+			return "nil"
+		}
+		keys := make([]string, 0, len(op.Balances))
+		for key := range op.Balances {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		var b strings.Builder
+		b.WriteByte('{')
+		for i, key := range keys {
+			if i > 0 {
+				b.WriteString(", ")
+			}
+			fmt.Fprintf(&b, "%s %d", ednString(key), op.Balances[key])
+		}
+		b.WriteByte('}')
+		return b.String()
 	default:
 		return "[" + ednString(op.Key) + " " + ednString(op.Value) + "]"
 	}

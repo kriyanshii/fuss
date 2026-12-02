@@ -1,0 +1,87 @@
+name: nomad-vars
+binary:
+  default: nomad
+topology:
+  nodes: 3
+  data_dir: "${dir}/node${i}"
+  client_via_proxy: true
+  ports:
+    base: 0
+    client_base: 0
+    names: [rpc, serf]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: rpc
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/nomad-vars/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_rpc}"
+    - "${port_serf}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "${port_serf_0}"
+    - "${port_serf_1}"
+    - "${port_serf_2}"
+  ready:
+    command:
+      - /bin/sh
+      - -c
+      - |
+        leader=$(curl -fsS --max-time 1 --noproxy '*' "http://$1/v1/status/leader") || exit 1
+        case "$leader" in
+          "\"$2\""|"\"$3\""|"\"$4\"") printf 'READY %s\n' "$leader" ;;
+          *) exit 1 ;;
+        esac
+      - nomad-ready
+      - "${client_proxy}"
+      - "${node_proxy_addr_0}"
+      - "${node_proxy_addr_1}"
+      - "${node_proxy_addr_2}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 6s
+  actions:
+    - {type: cut_link, mode: blackhole, direction: both, weight: 3}
+    - {type: cut_link, mode: blackhole, direction: outbound, weight: 2}
+    - {type: isolate_node, target: random, mode: blackhole, weight: 3}
+    - {type: kill_node, target: random, restart_delay: 2s, weight: 2}
+    - {type: pause_node, target: random, pause_duration: 2s, weight: 2}
+    - {type: heal_all, weight: 2}
+workload:
+  driver: http_kv
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${client_addrs}"
+  put:
+    method: PUT
+    url: "http://${target}/v1/var/fuss/${key}"
+    headers: {Content-Type: application/json}
+    body: '{"Path":"fuss/${key}","Items":{"v":"${value}"}}'
+  get:
+    method: GET
+    url: "http://${target}/v1/var/fuss/${key}"
+    value_from: Items.v
+properties:
+  always:
+    - porcupine: {timeout: 10s}
+    - set: {}
+  eventually:
+    - eventually_available: {n: 5}
+  sometimes:
+    - fault_during_inflight: {}
+    - info_ops_observed: {}
+    - fault_action_fired: {action: cut_link}
+    - fault_action_fired: {action: isolate_node}
+    - fault_action_fired: {action: kill_node}

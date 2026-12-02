@@ -137,7 +137,7 @@ func TestHTTPJSONValueAndRedirect(t *testing.T) {
 	defer srv.Close()
 	client := &http.Client{Timeout: time.Second}
 
-	status, val, absent := applyHTTPCall(context.Background(), client, httpCall{
+	status, val, absent, _ := applyHTTPCall(context.Background(), client, httpCall{
 		Method:        http.MethodPost,
 		URL:           srv.URL + "/v3/kv/range",
 		Body:          `{"key":"azA="}`,
@@ -148,7 +148,7 @@ func TestHTTPJSONValueAndRedirect(t *testing.T) {
 	if status != history.StatusOK || absent || val != "v1" {
 		t.Fatalf("json get: %s %q absent=%v", status, val, absent)
 	}
-	status, val, absent = applyHTTPCall(context.Background(), client, httpCall{
+	status, val, absent, _ = applyHTTPCall(context.Background(), client, httpCall{
 		Method:    http.MethodPost,
 		URL:       srv.URL + "/v3/kv/range",
 		Body:      `{"key":"bWlzcw=="}`,
@@ -158,7 +158,7 @@ func TestHTTPJSONValueAndRedirect(t *testing.T) {
 	if status != history.StatusOK || !absent || val != "" {
 		t.Fatalf("missing json: %s %q absent=%v", status, val, absent)
 	}
-	status, _, _ = applyHTTPCall(context.Background(), client, httpCall{
+	status, _, _, _ = applyHTTPCall(context.Background(), client, httpCall{
 		Method:    http.MethodPost,
 		URL:       srv.URL + "/v3/kv/range",
 		Body:      `{"key":"bad"}`,
@@ -168,7 +168,7 @@ func TestHTTPJSONValueAndRedirect(t *testing.T) {
 	if status != history.StatusFail {
 		t.Fatalf("error_from: %s", status)
 	}
-	status, _, _ = applyHTTPCall(context.Background(), client, httpCall{
+	status, _, _, _ = applyHTTPCall(context.Background(), client, httpCall{
 		Method: http.MethodPost,
 		URL:    srv.URL + "/follow",
 		Body:   `{"a":1}`,
@@ -205,11 +205,11 @@ func TestHTTPValueFromExpandsKey(t *testing.T) {
 	ctx := context.Background()
 	client := &http.Client{Timeout: time.Second}
 	host := strings.TrimPrefix(srv.URL, "http://")
-	status, val, absent := y.doOp(ctx, nil, client, history.OpGet, "k0", "v1-0", "", host, 1)
+	status, val, absent, _ := y.doOp(ctx, nil, client, history.OpGet, "k0", "v1-0", "", host, 1, 0)
 	if status != history.StatusOK || absent || val != "v1-0" {
 		t.Fatalf("dynamic key: %s %q absent=%v", status, val, absent)
 	}
-	status, val, absent = y.doOp(ctx, nil, client, history.OpGet, "missing", "", "", host, 1)
+	status, val, absent, _ = y.doOp(ctx, nil, client, history.OpGet, "missing", "", "", host, 1, 0)
 	if status != history.StatusOK || !absent || val != "" {
 		t.Fatalf("empty dynamic value: %s %q absent=%v", status, val, absent)
 	}
@@ -345,11 +345,11 @@ func TestOpRunnerRecordsTarget(t *testing.T) {
 		targets:  []string{"127.0.0.1:23791", "node0"},
 		timeout:  time.Second,
 		last:     map[string]string{},
-		invoke: func(ctx context.Context, op, key, value, old, target string) (string, string, bool) {
+		invoke: func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (string, string, bool, *int64) {
 			if op == history.OpGet {
-				return history.StatusOK, "v1", false
+				return history.StatusOK, "v1", false, nil
 			}
-			return history.StatusOK, "", false
+			return history.StatusOK, "", false, nil
 		},
 	}
 	w.once(context.Background(), true, "127.0.0.1:23791")
@@ -509,7 +509,7 @@ func TestErrorFromNestedObject(t *testing.T) {
 	defer srv.Close()
 	client := &http.Client{Timeout: time.Second}
 
-	status, _, _ := applyHTTPCall(context.Background(), client, httpCall{
+	status, _, _, _ := applyHTTPCall(context.Background(), client, httpCall{
 		Method:    http.MethodPut,
 		URL:       srv.URL + "/err",
 		ErrorFrom: []string{"Err"},
@@ -517,7 +517,7 @@ func TestErrorFromNestedObject(t *testing.T) {
 	if status != history.StatusFail {
 		t.Fatalf("nested Err: %s", status)
 	}
-	status, val, absent := applyHTTPCall(context.Background(), client, httpCall{
+	status, val, absent, _ := applyHTTPCall(context.Background(), client, httpCall{
 		Method:    http.MethodGet,
 		URL:       srv.URL + "/ok",
 		ValueFrom: "Ok.value",
@@ -527,7 +527,7 @@ func TestErrorFromNestedObject(t *testing.T) {
 		t.Fatalf("ok body: %s %q absent=%v", status, val, absent)
 	}
 	for _, path := range []string{"/false", "/empty", "/null", "/obj"} {
-		status, _, _ = applyHTTPCall(context.Background(), client, httpCall{
+		status, _, _, _ = applyHTTPCall(context.Background(), client, httpCall{
 			Method:    http.MethodPut,
 			URL:       srv.URL + path,
 			ErrorFrom: []string{"Err"},
@@ -573,30 +573,30 @@ func TestErrorFromStringOrSlice(t *testing.T) {
 		InfoOnErrorContains: many.InfoOnErrorContains,
 	}
 	call.URL = srv.URL + "/lost"
-	if status, _, _ := applyHTTPCall(context.Background(), client, call, history.OpPut); status != history.StatusInfo {
+	if status, _, _, _ := applyHTTPCall(context.Background(), client, call, history.OpPut); status != history.StatusInfo {
 		t.Fatalf("leadership lost: %s", status)
 	}
 	call.URL = srv.URL + "/ready"
-	if status, _, _ := applyHTTPCall(context.Background(), client, call, history.OpPut); status != history.StatusFail {
+	if status, _, _, _ := applyHTTPCall(context.Background(), client, call, history.OpPut); status != history.StatusFail {
 		t.Fatalf("not ready: %s", status)
 	}
 	call.URL = srv.URL + "/stmt"
-	if status, _, _ := applyHTTPCall(context.Background(), client, call, history.OpPut); status != history.StatusFail {
+	if status, _, _, _ := applyHTTPCall(context.Background(), client, call, history.OpPut); status != history.StatusFail {
 		t.Fatalf("statement error: %s", status)
 	}
 	oneCall := httpCall{Method: http.MethodPost, URL: srv.URL + "/stmt", ErrorFrom: []string(one.ErrorFrom)}
-	if status, _, _ := applyHTTPCall(context.Background(), client, oneCall, history.OpPut); status != history.StatusFail {
+	if status, _, _, _ := applyHTTPCall(context.Background(), client, oneCall, history.OpPut); status != history.StatusFail {
 		t.Fatalf("string error_from: %s", status)
 	}
 	oneCall.URL = srv.URL + "/lost"
-	if status, _, _ := applyHTTPCall(context.Background(), client, oneCall, history.OpPut); status != history.StatusOK {
+	if status, _, _, _ := applyHTTPCall(context.Background(), client, oneCall, history.OpPut); status != history.StatusOK {
 		t.Fatalf("string error_from ignores top-level error: %s", status)
 	}
 	getCall := call
 	getCall.URL = srv.URL + "/ready"
 	getCall.ValueFrom = "results.0.values.0.0"
 	getCall.InfoOnErrorContains = nil
-	status, val, absent := applyHTTPCall(context.Background(), client, getCall, history.OpGet)
+	status, val, absent, _ := applyHTTPCall(context.Background(), client, getCall, history.OpGet)
 	if status != history.StatusFail || absent || val != "" {
 		t.Fatalf("get not ready: %s %q absent=%v", status, val, absent)
 	}

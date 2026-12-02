@@ -13,9 +13,20 @@ Read the `verdict` on each `type: "trial"` JSON line. It describes one seed unde
 | `FAIL` | The scenario check failed without a more specific verdict, or a YAML rule selected `FAIL`. |
 | `UNKNOWN` | The trial could not establish a result. Common causes include an unverified fault, an inconclusive read-back, and a checker timeout. |
 
+## Bank reasons
+
+Bank trials report their reason in the trial JSON. A bank failure bundle includes `summary.txt` with the violating reads, their balance snapshots, targets, timestamps, and any overlapping nemesis events.
+
+| Verdict | Reason | When it applies |
+| --- | --- | --- |
+| `FAIL` | `bank_conservation` | A successful `read_all` returned the wrong number of accounts or a total different from `accounts × initial_balance`. |
+| `FAIL` | `bank_negative` | A successful `read_all` preserved the total and included an overdraft while `allow_negative` was false. |
+| `FAIL` | `bank_agreement` | Successful reads from different targets returned different balances after recovery. |
+| `UNKNOWN` | `bank_read_back` | The trial lacked a successful final `read_all` from each target. |
+
 ## UNKNOWN reasons
 
-The engine uses the exact reason codes below. The current CLI's `-json` trial records omit the engine's top-level `reason` field. For a command-based check, look in `evidence.check` for captured output under the configured `as` name. For example, [the repkv read-error scenario](../examples/repkv/repkv-read-error.yaml) includes `UNKNOWN reason=read_error` in `evidence.check.out`. Rule checks, unverified one-shot faults, and trials with no acknowledgements can yield `UNKNOWN` without an engine reason code.
+The engine also uses the reason codes below internally. For a command-based check, look in `evidence.check` for captured output under the configured `as` name. For example, [the repkv read-error scenario](../examples/repkv/repkv-read-error.yaml) includes `UNKNOWN reason=read_error` in `evidence.check.out`. Rule checks, unverified one-shot faults, and trials with no acknowledgements can yield `UNKNOWN` without an engine reason code.
 
 | Engine reason | When it applies |
 | --- | --- |

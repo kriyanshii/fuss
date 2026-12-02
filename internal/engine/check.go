@@ -1,7 +1,9 @@
 package engine
 
 import (
+	"encoding/json"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -21,13 +23,15 @@ type coreSpec struct {
 	porcupine        bool
 	porcupineTimeout time.Duration
 	set              bool
+	bank             *yamlBankCheck
+	bankFinalReads   []history.OpRecord
 	eventually       bool
 	eventuallyN      int
 	htmlPath         string
 	nemesis          []NemesisEvent
 }
 
-// runCoreChecks applies porcupine, set, and eventually_available.
+// runCoreChecks applies porcupine, set, bank, and eventually_available.
 // An illegal history wins over a lost write, and a lost write wins over a
 // liveness miss. A porcupine timeout still keeps its HTML trace.
 func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
@@ -61,6 +65,7 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	if spec.eventually {
 		evKind, evReason = history.CheckEventually(spec.ops, spec.quietStart, spec.quietEnd, spec.eventuallyN)
 	}
+	bank := checkBankHistory(spec)
 	verdict, reason := "PASS", ""
 	switch {
 	case porcupineKind == history.PorcupineIllegal:
@@ -72,6 +77,9 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	case spec.eventually && evKind == "fail":
 		verdict, reason = "UNAVAILABLE", "eventually_available"
 		problems = append(problems, fmt.Errorf("eventually_available: %s", evReason))
+	case bank.Verdict != "":
+		verdict, reason, summary = bank.Verdict, bank.Reason, bank.Summary
+		problems = append(problems, bank.Problems...)
 	case porcupineKind == history.PorcupineTimeout:
 		verdict, reason = "UNKNOWN", "porcupine_timeout"
 		problems = append(problems, fmt.Errorf("porcupine: timed out"))
@@ -103,6 +111,61 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	return CheckResult{Verdict: verdict, Reason: reason, Problems: problems, Evidence: evidence, Summary: summary}, html
 }
 
+func checkBankHistory(spec coreSpec) CheckResult {
+	if spec.bank == nil {
+		return CheckResult{}
+	}
+	if v := history.CheckBank(spec.ops, spec.bank.Accounts, *spec.bank.InitialBalance, spec.bank.AllowNegative); v != nil {
+		var b strings.Builder
+		fmt.Fprintf(&b, "FAIL reason=%s observed_sum=%s expected_sum=%s observed_accounts=%d expected_accounts=%d",
+			v.Reason, v.ObservedSum, v.ExpectedSum, len(v.Op.Balances), spec.bank.Accounts)
+		if v.NegativeAccount != nil {
+			fmt.Fprintf(&b, " negative_account=%q", *v.NegativeAccount)
+		}
+		fmt.Fprintf(&b, "\nfirst violation: %s\n", formatBankRead(v.Op))
+		formatNemesisSummary(&b, overlappingNemesis(spec.nemesis, []history.OpRecord{v.Op}))
+		return CheckResult{
+			Verdict: "FAIL", Reason: v.Reason, Summary: b.String(),
+			Problems: []error{fmt.Errorf("%s: read_all at %s violated a bank invariant", v.Reason, v.Op.Target)},
+		}
+	}
+	var first, failed *history.OpRecord
+	for i := range spec.bankFinalReads {
+		op := &spec.bankFinalReads[i]
+		if op.Status != history.StatusOK {
+			failed = op
+			continue
+		}
+		if first == nil {
+			first = op
+			continue
+		}
+		if !maps.Equal(first.Balances, op.Balances) {
+			var b strings.Builder
+			fmt.Fprintf(&b, "FAIL reason=bank_agreement\n%s\n%s\n", formatBankRead(*first), formatBankRead(*op))
+			formatNemesisSummary(&b, overlappingNemesis(spec.nemesis, []history.OpRecord{*first, *op}))
+			return CheckResult{
+				Verdict: "FAIL", Reason: "bank_agreement", Summary: b.String(),
+				Problems: []error{fmt.Errorf("bank_agreement: final read_all disagreed between %s and %s", first.Target, op.Target)},
+			}
+		}
+	}
+	if failed != nil || first == nil {
+		problem := fmt.Errorf("bank_read_back: no final read_all was recorded")
+		if failed != nil {
+			problem = fmt.Errorf("bank_read_back: final read_all at %s returned %s", failed.Target, failed.Status)
+		}
+		return CheckResult{Verdict: "UNKNOWN", Reason: "bank_read_back", Problems: []error{problem}}
+	}
+	return CheckResult{}
+}
+
+func formatBankRead(op history.OpRecord) string {
+	balances, _ := json.Marshal(op.Balances)
+	return fmt.Sprintf("process=%d op=%s target=%s call_ns=%d return_ns=%d status=%s balances=%s",
+		op.Process, op.Op, op.Target, op.CallNS, op.ReturnNS, op.Status, balances)
+}
+
 // formatFailureSummary is the compact nonlinearizable slice: the failing
 // key, the operation that cannot extend the longest partial linearization,
 // the surrounding put and get ops, and nemesis events active in that window.
@@ -122,26 +185,40 @@ func formatFailureSummary(ops []history.OpRecord, report history.PorcupineReport
 		if i == w.Illegal {
 			mark = "*"
 		}
-		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%s\n",
-			mark, op.Process, op.Op, op.Key, op.Value, op.Target, op.CallNS, op.ReturnNS, op.Status)
+		fmt.Fprintf(tw, "%s\t%d\t%s\t%s\t%s\t%s\t%d\t%d\t%s%s\n",
+			mark, op.Process, op.Op, op.Key, op.Value, op.Target, op.CallNS, op.ReturnNS, op.Status, formatVersionFields(op))
 	}
 	_ = tw.Flush()
-	b.WriteString("nemesis:\n")
-	nem := overlappingNemesis(events, w.Ops)
-	if len(nem) == 0 {
-		b.WriteString("(none)\n")
-	} else {
-		for _, ev := range nem {
-			fmt.Fprintf(&b, "timestamp_ns=%d action=%s targets=%s mode=%s direction=%s\n",
-				ev.TimestampNS, ev.Action, strings.Join(ev.Targets, ","), ev.Mode, ev.Direction)
-		}
-	}
+	formatNemesisSummary(&b, overlappingNemesis(events, w.Ops))
 	return b.String()
 }
 
+func formatNemesisSummary(b *strings.Builder, events []NemesisEvent) {
+	b.WriteString("nemesis:\n")
+	if len(events) == 0 {
+		b.WriteString("(none)\n")
+	} else {
+		for _, ev := range events {
+			fmt.Fprintf(b, "timestamp_ns=%d action=%s targets=%s mode=%s direction=%s\n",
+				ev.TimestampNS, ev.Action, strings.Join(ev.Targets, ","), ev.Mode, ev.Direction)
+		}
+	}
+}
+
 func formatOpFields(op history.OpRecord) string {
-	return fmt.Sprintf("process=%d op=%s key=%s value=%s target=%s call_ns=%d return_ns=%d status=%s",
-		op.Process, op.Op, op.Key, op.Value, op.Target, op.CallNS, op.ReturnNS, op.Status)
+	return fmt.Sprintf("process=%d op=%s key=%s value=%s target=%s call_ns=%d return_ns=%d status=%s%s",
+		op.Process, op.Op, op.Key, op.Value, op.Target, op.CallNS, op.ReturnNS, op.Status, formatVersionFields(op))
+}
+
+func formatVersionFields(op history.OpRecord) string {
+	var b strings.Builder
+	if op.ExpectedVersion != nil {
+		fmt.Fprintf(&b, " expected_version=%d", *op.ExpectedVersion)
+	}
+	if op.Version != nil {
+		fmt.Fprintf(&b, " version=%d", *op.Version)
+	}
+	return b.String()
 }
 
 // overlappingNemesis returns events inside the op window and faults that
@@ -471,7 +548,7 @@ func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.O
 		}
 		return false, propertyNote(cr), cr
 	}
-	if p.Porcupine == nil && p.Set == nil && p.Eventually == nil {
+	if !p.hasAlwaysChecker() && p.Eventually == nil {
 		cr := CheckResult{Verdict: "FAIL", Evidence: 1, Problems: []error{fmt.Errorf("%s: no checker", p.Name)}}
 		return false, cr.Problems[0].Error(), cr
 	}
@@ -498,6 +575,12 @@ func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.O
 	if p.Porcupine != nil || p.Set != nil {
 		obs, _ = t.Data()["read_back_obs"].([]history.Observation)
 	}
+	var bank *yamlBankCheck
+	var finalReads []history.OpRecord
+	if p.Type == "bank" {
+		bank = &p.yamlBankCheck
+		finalReads, _ = t.Data()["bank_final_reads"].([]history.OpRecord)
+	}
 	cr, html := runCoreChecks(coreSpec{
 		ops:              ops,
 		obs:              obs,
@@ -506,6 +589,8 @@ func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.O
 		porcupine:        p.Porcupine != nil,
 		porcupineTimeout: timeout,
 		set:              p.Set != nil,
+		bank:             bank,
+		bankFinalReads:   finalReads,
 		eventually:       p.Eventually != nil,
 		eventuallyN:      n,
 		htmlPath:         bundleRun.saveDir,

@@ -90,6 +90,33 @@ On a failure, open `./runs/seed-<N>/summary.txt` (the nonlinearizable slice, pre
 fuss -replay-bundle ./runs/seed-<N>
 ```
 
+## Bank workload
+
+Use the bank workload in a scenario with a topology and nemesis schedule. Initialize the same accounts in the database before the workload starts. In this example, create accounts `a0` through `a4` with 100 units each.
+
+```yaml
+workload:
+  driver: exec_op
+  targets: "${client_addrs}"
+  workers: 4
+  rate: 15
+  timeout: 2s
+  exec:
+    mode: bank
+    transfer_cmd: ["./bank-client", "transfer", "${target}", "${from}", "${to}", "${amount}"]
+    read_all_cmd: ["./bank-client", "read_all", "${target}"]
+properties:
+  always:
+    - type: bank
+      accounts: 5
+      initial_balance: 100
+      allow_negative: false
+```
+
+Supply a client for your database. The transfer command debits and credits the two accounts in one transaction and exits nonzero if the transfer is rejected. With `allow_negative: false` (the default), the transaction should reject an overdraft. The read command takes one snapshot through the given target and prints an object of integer balances such as `{"a0":100,"a1":100,"a2":100,"a3":100,"a4":100}`.
+
+Workers alternate transfers and snapshot reads. After the quiet period, Fuss reads each configured target again and compares the final snapshots. See [bank verdicts](verdicts.md#bank-reasons) for the failure reasons and bundle contents.
+
 ## GitHub Actions
 
 `action.yml` inputs are `config` (required), `seed` (default `"1"`), `n` (default `"10"`), `target` (optional; passed as `-target`), and `expected-verdict` (default `PASS`). The action runs `-target-config`, `-seed`, `-n`, and `-json`. Exit 2 or 3 fails the step. Any trial `verdict` other than `expected-verdict` fails it too.

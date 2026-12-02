@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -63,7 +64,7 @@ func TestFailureWindowCapsOverlappingOperations(t *testing.T) {
 	}
 	report := CheckPorcupine(ops, 0)
 	window, ok := report.FailureWindow(ops)
-	if !ok || window.Key != "k" || len(window.Ops) != 6 || window.Ops[window.Illegal] != ops[0] {
+	if !ok || window.Key != "k" || len(window.Ops) != 6 || !reflect.DeepEqual(window.Ops[window.Illegal], ops[0]) {
 		t.Fatalf("failure window = %+v, %v", window, ok)
 	}
 	if !slices.IsSortedFunc(window.Ops, func(a, b OpRecord) int { return a.Process - b.Process }) {

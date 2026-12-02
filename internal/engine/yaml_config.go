@@ -273,8 +273,10 @@ type yamlWorkload struct {
 	Put          yamlKVCall       `yaml:"put"`
 	Get          yamlKVCall       `yaml:"get"`
 	Cas          yamlKVCall       `yaml:"cas"`
+	VCas         yamlKVCall       `yaml:"vcas"`
 	Exec         yamlExecWorkload `yaml:"exec"`
 	timeout      time.Duration
+	bankAccounts int
 }
 
 type yamlKVCall struct {
@@ -283,6 +285,7 @@ type yamlKVCall struct {
 	Body                string            `yaml:"body"`
 	Headers             map[string]string `yaml:"headers"`
 	ValueFrom           string            `yaml:"value_from"`
+	VersionFrom         string            `yaml:"version_from"`
 	ValueEncoding       string            `yaml:"value_encoding"`
 	ErrorFrom           stringOrSlice     `yaml:"error_from"`
 	InfoOnErrorContains []string          `yaml:"info_on_error_contains"`
@@ -318,10 +321,13 @@ func (s *stringOrSlice) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type yamlExecWorkload struct {
-	Command []string `yaml:"command"`
-	Put     []string `yaml:"put"`
-	Get     []string `yaml:"get"`
-	Cas     []string `yaml:"cas"`
+	Mode        string   `yaml:"mode"`
+	Command     []string `yaml:"command"`
+	Put         []string `yaml:"put"`
+	Get         []string `yaml:"get"`
+	Cas         []string `yaml:"cas"`
+	TransferCmd []string `yaml:"transfer_cmd"`
+	ReadAllCmd  []string `yaml:"read_all_cmd"`
 }
 
 type yamlAck struct {
@@ -389,7 +395,9 @@ type yamlProperties struct {
 type yamlProperty struct {
 	Name                string `yaml:"name"`
 	MinHits             int    `yaml:"min_hits"`
+	Type                string `yaml:"type"`
 	yamlCheck           `yaml:",inline"`
+	yamlBankCheck       `yaml:",inline"`
 	FaultDuringInflight *yamlFlag             `yaml:"fault_during_inflight"`
 	InfoOpsObserved     *yamlFlag             `yaml:"info_ops_observed"`
 	FaultActionFired    *yamlFaultActionFired `yaml:"fault_action_fired"`
@@ -426,6 +434,12 @@ type yamlPorcupineCheck struct {
 }
 
 type yamlSetCheck struct{}
+
+type yamlBankCheck struct {
+	Accounts       int    `yaml:"accounts"`
+	InitialBalance *int64 `yaml:"initial_balance"`
+	AllowNegative  bool   `yaml:"allow_negative"`
+}
 
 type yamlEventuallyCheck struct {
 	N int `yaml:"n"`
@@ -597,9 +611,6 @@ func validateNemesis(path string, cfg *yamlTarget) error {
 
 func validateProperties(path string, cfg *yamlTarget) error {
 	p := &cfg.Properties
-	if len(p.Always) == 0 && len(p.Eventually) == 0 && len(p.Sometimes) == 0 {
-		return nil
-	}
 	seen := map[string]bool{}
 	claim := func(name string) error {
 		if seen[name] {
@@ -608,6 +619,7 @@ func validateProperties(path string, cfg *yamlTarget) error {
 		seen[name] = true
 		return nil
 	}
+	bankChecks := 0
 	for i := range p.Always {
 		prop := &p.Always[i]
 		prop.Name = prop.defaultName("always")
@@ -621,7 +633,23 @@ func validateProperties(path string, cfg *yamlTarget) error {
 			return fmt.Errorf("target-config %s: properties.always %q: eventually_available belongs under properties.eventually", path, prop.Name)
 		}
 		if !prop.hasAlwaysChecker() {
-			return fmt.Errorf("target-config %s: properties.always %q needs porcupine, set, or a rule check", path, prop.Name)
+			return fmt.Errorf("target-config %s: properties.always %q needs porcupine, set, bank, or a rule check", path, prop.Name)
+		}
+		if prop.Type == "bank" {
+			bankChecks++
+			switch {
+			case bankChecks > 1:
+				return fmt.Errorf("target-config %s: properties.always accepts one bank check", path)
+			case !cfg.Workload.isBank():
+				return fmt.Errorf("target-config %s: properties.always %q requires exec_op bank mode", path, prop.Name)
+			case prop.Accounts < 2:
+				return fmt.Errorf("target-config %s: properties.always %q bank.accounts is required and must be at least 2", path, prop.Name)
+			case prop.InitialBalance == nil:
+				return fmt.Errorf("target-config %s: properties.always %q bank.initial_balance is required", path, prop.Name)
+			case prop.hasRuleCheck() || prop.Porcupine != nil || prop.Set != nil:
+				return fmt.Errorf("target-config %s: properties.always %q cannot combine bank with another checker", path, prop.Name)
+			}
+			cfg.Workload.bankAccounts = prop.Accounts
 		}
 		if prop.hasRuleCheck() && (prop.Porcupine != nil || prop.Set != nil) {
 			return fmt.Errorf("target-config %s: properties.always %q mixes a rule check with porcupine or set", path, prop.Name)
@@ -636,7 +664,7 @@ func validateProperties(path string, cfg *yamlTarget) error {
 		if err := claim(prop.Name); err != nil {
 			return err
 		}
-		if prop.Eventually == nil || prop.Porcupine != nil || prop.Set != nil || prop.hasRuleCheck() || prop.sometimesEvaluators() > 0 {
+		if prop.Eventually == nil || prop.hasAlwaysChecker() || prop.sometimesEvaluators() > 0 {
 			return fmt.Errorf("target-config %s: properties.eventually %q needs only eventually_available", path, prop.Name)
 		}
 	}
@@ -664,6 +692,9 @@ func validateProperties(path string, cfg *yamlTarget) error {
 		if prop.LeaderChanged != nil && strings.TrimSpace(prop.LeaderChanged.NodeFile) == "" {
 			return fmt.Errorf("target-config %s: properties.sometimes %q leader_changed.node_file is required", path, prop.Name)
 		}
+	}
+	if cfg.Workload.isBank() && bankChecks == 0 {
+		return fmt.Errorf("target-config %s: exec_op bank mode requires a bank check under properties.always", path)
 	}
 	needsHistory, needsRead := false, false
 	for _, prop := range append(append([]yamlProperty{}, p.Always...), p.Eventually...) {
@@ -700,7 +731,7 @@ func (p yamlProperty) hasRuleCheck() bool {
 }
 
 func (p yamlProperty) hasAlwaysChecker() bool {
-	return p.Porcupine != nil || p.Set != nil || p.hasRuleCheck()
+	return p.Type == "bank" || p.Porcupine != nil || p.Set != nil || p.hasRuleCheck()
 }
 
 func (p yamlProperty) sometimesEvaluators() int {
@@ -729,6 +760,8 @@ func (p yamlProperty) defaultName(kind string) string {
 		return name
 	}
 	switch {
+	case p.Type == "bank":
+		return "bank"
 	case p.Porcupine != nil:
 		return "porcupine"
 	case p.Set != nil:

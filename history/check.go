@@ -3,6 +3,8 @@ package history
 import (
 	"bytes"
 	"fmt"
+	"math"
+	"math/big"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +13,47 @@ import (
 
 	"github.com/anishathalye/porcupine"
 )
+
+// BankViolation describes the first successful read that breaks a bank invariant.
+type BankViolation struct {
+	Reason          string   `json:"reason"`
+	Op              OpRecord `json:"op"`
+	ObservedSum     *big.Int `json:"observed_sum"`
+	ExpectedSum     *big.Int `json:"expected_sum"`
+	NegativeAccount *string  `json:"negative_account,omitempty"`
+}
+
+// CheckBank checks the account count, total balance, and overdrafts of
+// each successful read_all. It returns nil when every observed read passes.
+func CheckBank(ops []OpRecord, accounts int, initialBalance int64, allowNegative bool) *BankViolation {
+	expected := new(big.Int).Mul(big.NewInt(int64(accounts)), big.NewInt(initialBalance))
+	for _, op := range ops {
+		if op.Op != OpReadAll || op.Status != StatusOK {
+			continue
+		}
+		var total, term big.Int
+		var negative *string
+		for account, balance := range op.Balances {
+			total.Add(&total, term.SetInt64(balance))
+			if !allowNegative && balance < 0 && (negative == nil || account < *negative) {
+				negative = &account
+			}
+		}
+		var reason string
+		switch {
+		case len(op.Balances) != accounts || total.Cmp(expected) != 0:
+			reason = "bank_conservation"
+		case negative != nil:
+			reason = "bank_negative"
+		default:
+			continue
+		}
+		return &BankViolation{
+			Reason: reason, Op: op, ObservedSum: &total, ExpectedSum: expected, NegativeAccount: negative,
+		}
+	}
+	return nil
+}
 
 const (
 	PorcupinePass    = "pass"
@@ -54,16 +97,18 @@ func (p PorcupineReport) WriteHTML(path string) error {
 }
 
 type kvIn struct {
-	Op    string
-	Key   string
-	Value string
-	Old   string
+	Op              string
+	Key             string
+	Value           string
+	Old             string
+	ExpectedVersion *int64
 }
 
 type kvOut struct {
 	Value   string
 	Absent  bool
 	Unknown bool
+	Version *int64
 }
 
 // reg is one key. The zero value is absence. It is comparable so the
@@ -73,7 +118,8 @@ type reg struct {
 	Value  string
 }
 
-// CheckPorcupine runs the KV model (put, get, cas).
+// CheckPorcupine runs the KV model (put, get, cas, vcas). Histories with
+// versioned operations track a revision as well as a value for each key.
 // status fail is omitted: the server rejected the call before it could take
 // effect. status info keeps its call time and has its return extended to the
 // end of the history, because a client timeout is not the moment the write
@@ -83,7 +129,14 @@ func CheckPorcupine(ops []OpRecord, timeout time.Duration) PorcupineReport {
 	if len(pop) == 0 {
 		return PorcupineReport{Kind: PorcupineEmpty}
 	}
-	model := kvModel()
+	versioned := false
+	for _, op := range ops {
+		if op.Op == OpVCas || op.Version != nil {
+			versioned = true
+			break
+		}
+	}
+	model := kvModel(versioned)
 	res, info := porcupine.CheckOperationsVerbose(model, pop, timeout)
 	report := PorcupineReport{info: info}
 	switch res {
@@ -133,6 +186,9 @@ func expandPorcupine(ops []OpRecord) ([]porcupine.Operation, []timedOp) {
 		if op.Status != StatusOK && op.Status != StatusInfo {
 			continue
 		}
+		if op.Op == OpTransfer || op.Op == OpReadAll {
+			continue
+		}
 		ret := op.ReturnNS
 		unknown := op.Status == StatusInfo
 		if unknown && end > ret {
@@ -148,9 +204,9 @@ func expandPorcupine(ops []OpRecord) ([]porcupine.Operation, []timedOp) {
 		}
 		out = append(out, porcupine.Operation{
 			ClientId: op.Process,
-			Input:    kvIn{Op: op.Op, Key: op.Key, Value: op.Value, Old: op.OldValue},
+			Input:    kvIn{Op: op.Op, Key: op.Key, Value: op.Value, Old: op.OldValue, ExpectedVersion: op.ExpectedVersion},
 			Call:     op.CallNS,
-			Output:   kvOut{Value: val, Absent: absent, Unknown: unknown},
+			Output:   kvOut{Value: val, Absent: absent, Unknown: unknown, Version: op.Version},
 			Return:   ret,
 			Metadata: op.Status,
 		})
@@ -159,7 +215,7 @@ func expandPorcupine(ops []OpRecord) ([]porcupine.Operation, []timedOp) {
 	return out, kept
 }
 
-func kvModel() porcupine.Model {
+func kvModel(versioned bool) porcupine.Model {
 	nm := porcupine.NondeterministicModel{
 		Partition: partitionKV,
 		Init: func() []interface{} {
@@ -172,6 +228,14 @@ func kvModel() porcupine.Model {
 			s, _ := info.(string)
 			return s
 		},
+	}
+	if versioned {
+		nm.Init = func() []interface{} { return []interface{}{versionedReg{}} }
+		nm.Step = stepVersionedKV
+		nm.DescribeState = func(state interface{}) string {
+			st := state.(versionedReg)
+			return fmt.Sprintf("%q version=%d", st.Value, st.Version)
+		}
 	}
 	return nm.ToModel()
 }
@@ -249,9 +313,65 @@ func stepKV(state, input, output interface{}) []interface{} {
 	}
 }
 
+type versionedReg struct {
+	Value   string
+	Version int64
+}
+
+func stepVersionedKV(state, input, output interface{}) []interface{} {
+	st := state.(versionedReg)
+	in := input.(kvIn)
+	out := output.(kvOut)
+	if in.Op == OpGet {
+		if out.Unknown || (st.Value == out.Value && (out.Version == nil || st.Version == *out.Version)) {
+			return []interface{}{st}
+		}
+		return nil
+	}
+	var next []interface{}
+	if out.Unknown {
+		next = []interface{}{st}
+	}
+	switch in.Op {
+	case OpVCas:
+		if in.ExpectedVersion == nil || st.Version != *in.ExpectedVersion {
+			return next
+		}
+	case OpCas:
+		if st.Value != in.Old {
+			return next
+		}
+	case OpPut:
+	default:
+		return nil
+	}
+	if st.Version == math.MaxInt64 {
+		return next
+	}
+	version := st.Version + 1
+	if out.Version != nil {
+		if *out.Version <= st.Version {
+			return next
+		}
+		version = *out.Version
+	}
+	return append(next, versionedReg{Value: in.Value, Version: version})
+}
+
 func describeKV(input, output interface{}) string {
 	in, _ := input.(kvIn)
 	out, _ := output.(kvOut)
+	description := describeKVValue(in, out)
+	if in.ExpectedVersion != nil {
+		description += fmt.Sprintf(" expected_version=%d", *in.ExpectedVersion)
+	}
+	if out.Version != nil {
+		description += fmt.Sprintf(" version=%d", *out.Version)
+	}
+	return description
+}
+
+func describeKVValue(in kvIn, out kvOut) string {
 	switch in.Op {
 	case OpGet:
 		if out.Unknown {
@@ -266,6 +386,11 @@ func describeKV(input, output interface{}) string {
 			return fmt.Sprintf("cas %s %s -> %s ?", in.Key, in.Old, in.Value)
 		}
 		return fmt.Sprintf("cas %s %s -> %s", in.Key, in.Old, in.Value)
+	case OpVCas:
+		if out.Unknown {
+			return fmt.Sprintf("vcas %s %s ?", in.Key, in.Value)
+		}
+		return fmt.Sprintf("vcas %s %s", in.Key, in.Value)
 	default:
 		if out.Unknown {
 			return fmt.Sprintf("put %s %s ?", in.Key, in.Value)
@@ -293,13 +418,13 @@ type Observation struct {
 	Status string
 }
 
-// LatestOK is the acknowledged put or cas with the greatest return time
+// LatestOK is the acknowledged write with the greatest return time
 // for each key. An earlier ok write was superseded.
 func LatestOK(ops []OpRecord) map[string]OpRecord {
 	best := map[string]OpRecord{}
 	idx := map[string]int{}
 	for i, op := range ops {
-		if op.Status != StatusOK || (op.Op != OpPut && op.Op != OpCas) {
+		if op.Status != StatusOK || !isWriteOp(op.Op) {
 			continue
 		}
 		prev, ok := best[op.Key]
@@ -312,9 +437,9 @@ func LatestOK(ops []OpRecord) map[string]OpRecord {
 }
 
 // CheckSet fails when a definitive read-back does not show the latest
-// acknowledged value. An info put or cas that returned after that write
+// acknowledged value. An info write that returned after that write
 // started may have committed over it. An older value, or an absent read,
-// is still a lost write: an info put does not delete.
+// is still a lost write: an info write does not delete.
 func CheckSet(ops []OpRecord, obs []Observation) (kind, reason string) {
 	latest := LatestOK(ops)
 	if len(latest) == 0 {
@@ -350,7 +475,7 @@ func CheckSet(ops []OpRecord, obs []Observation) (kind, reason string) {
 	return "pass", ""
 }
 
-// infoCouldOverwrite reports whether an indeterminate put or cas of value
+// infoCouldOverwrite reports whether an indeterminate write of value
 // returned after the latest acknowledged write of key started. That call
 // may have committed and replaced the acknowledged value. An info write
 // that finished before the acknowledged write started cannot.
@@ -359,7 +484,7 @@ func infoCouldOverwrite(ops []OpRecord, key, value string, latest OpRecord) bool
 		if op.Key != key || op.Status != StatusInfo {
 			continue
 		}
-		if op.Op != OpPut && op.Op != OpCas {
+		if !isWriteOp(op.Op) {
 			continue
 		}
 		if op.Value == value && op.ReturnNS > latest.CallNS {

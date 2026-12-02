@@ -47,7 +47,7 @@ func TestHTTPWorkloadClassifiesJSONErrorPaths(t *testing.T) {
 				InfoOnErrorContains: []string{"${value}"},
 			}
 			client := &http.Client{Timeout: 2 * time.Second}
-			status, got, absent := y.doOp(context.Background(), nil, client, history.OpGet, "result", "commit uncertain", "", server.URL, 0)
+			status, got, absent, _ := y.doOp(context.Background(), nil, client, history.OpGet, "result", "commit uncertain", "", server.URL, 0, 0)
 			if status != tc.want || got != tc.value || absent != tc.absent {
 				t.Errorf("operation = %q, %q, absent=%v, want %q, %q, absent=%v", status, got, absent, tc.want, tc.value, tc.absent)
 			}
@@ -74,7 +74,7 @@ func TestExecWorkloadSelectsTemplatesAndClassifiesFailures(t *testing.T) {
 		{"cas rejected", history.OpCas, "k", "other", history.StatusFail, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			status, value, absent := y.doOp(ctx, nil, nil, tc.op, tc.key, "space value", tc.old, "", 1)
+			status, value, absent, _ := y.doOp(ctx, nil, nil, tc.op, tc.key, "space value", tc.old, "", 1, 0)
 			if status != tc.status || value != tc.value || absent != tc.absent {
 				t.Errorf("operation = %q, %q, absent=%v, want %q, %q, absent=%v", status, value, absent, tc.status, tc.value, tc.absent)
 			}

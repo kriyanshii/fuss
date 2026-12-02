@@ -166,7 +166,7 @@ Used with `nemesis` and the porcupine / set / eventually_available checks.
 `${value_b64}`, and `${old_b64}` are those strings in standard base64.
 A 301, 302, 307, or 308 is followed with the same method and body.
 
-**`put` / `get` / `cas`** (objects). `method`, `url`, `body`. `headers` is a
+**`put` / `get` / `cas` / `vcas`** (objects). `method`, `url`, `body`. `headers` is a
 string map, expanded the same way as `body`. `value_from` and `error_from`
 are expanded the same way, then read as a dotted JSON path (`kvs.0.value`
 indexes an array, `${key}` is that op's key). On a 2xx get, a missing path
@@ -177,9 +177,24 @@ even when the status is 2xx: a non-empty string, any finite number, true,
 a non-empty array, or a non-empty object. A missing path, null, `""`, or
 false is not an error. `info_on_error_contains` is an optional list of
 substrings. When one matches that error text, the call is `info` instead
-of `fail`. A 5xx on `put` or `cas` is `info`: the server failed after
-receiving the request and the write may have committed. A 4xx on `put`
-or `cas` is `fail`. A 4xx or 5xx on `get` is `fail`.
+of `fail`. A 5xx on `put`, `cas`, or `vcas` is `info`: the server failed after
+receiving the request and the write may have committed. A 4xx on a write
+is `fail`. A 4xx or 5xx on `get` is `fail`, except that 404 records absence.
+
+For `vcas`, use `${expected_version}` in the URL or body. Each worker
+starts with version `0` per key and updates it from its own successful
+responses. An absent read without a version resets that key to `0`.
+Use `get` and `vcas` to mix reads and conditional writes. Include `put`
+to also exercise unconditional writes.
+
+`version_from` on `get`, `put`, or `vcas` extracts a signed 64-bit integer
+from a dotted JSON path such as `data.metadata.version` or `ModifyIndex`.
+The response can encode the version as an integer or a decimal string.
+A missing or invalid configured version records `info`, except that an
+absent read can omit the version. When a write has no recorded response
+version, the versioned checker advances the key's version by one if it
+models the write as committed. Supply `version_from` for stores that
+return nonconsecutive revisions.
 
 Example:
 
@@ -331,6 +346,8 @@ Example: `ports: { base: 0 }`
 ports for each node, beside `${port}`. A name is a lowercase letter followed
 by lowercase letters, digits, or underscores, and it is not `port`. Node `i`
 receives `${port_<name>}` and `${addr_<name>}` (`127.0.0.1` and that port).
+Use `${port_<name>_<j>}` for the same named port on node `j`. An explicit
+port name such as `serf_0` takes precedence over a generated alias of that name.
 With `base: 0` each of those ports is a free port, and one process will not
 hand the same free port to two nodes or two trials. With a fixed base, name
 slot `s` (starting at 1) for node `i` is `base + nodes*s + i`, so it stays

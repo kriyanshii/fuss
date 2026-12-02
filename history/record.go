@@ -8,34 +8,60 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"sync"
 	"time"
 )
 
 const (
-	OpPut = "put"
-	OpGet = "get"
-	OpCas = "cas"
+	OpPut      = "put"
+	OpGet      = "get"
+	OpCas      = "cas"
+	OpVCas     = "vcas"
+	OpTransfer = "transfer"
+	OpReadAll  = "read_all"
 
 	StatusOK   = "ok"
 	StatusFail = "fail"
 	StatusInfo = "info"
 )
 
-// OpRecord is one client operation. old_value is set for cas.
+// OpRecord is one client operation. OldValue is set for cas and
+// ExpectedVersion for vcas. Version is the revision returned by the store.
 // A get with status ok and an empty value is a completed read of a missing key.
 // Target is the address or node the call used. Older history.jsonl files omit it.
 type OpRecord struct {
-	Process  int    `json:"process"`
-	Op       string `json:"op"`
-	Key      string `json:"key"`
-	Value    string `json:"value"`
-	OldValue string `json:"old_value,omitempty"`
-	Target   string `json:"target,omitempty"`
-	CallNS   int64  `json:"call_ns"`
-	ReturnNS int64  `json:"return_ns"`
-	Status   string `json:"status"`
+	Process         int              `json:"process"`
+	Op              string           `json:"op"`
+	Key             string           `json:"key"`
+	Value           string           `json:"value"`
+	OldValue        string           `json:"old_value,omitempty"`
+	ExpectedVersion *int64           `json:"expected_version,omitempty"`
+	Version         *int64           `json:"version,omitempty"`
+	From            string           `json:"from,omitempty"`
+	To              string           `json:"to,omitempty"`
+	Amount          int64            `json:"amount,omitempty"`
+	Balances        map[string]int64 `json:"balances,omitempty"`
+	Target          string           `json:"target,omitempty"`
+	CallNS          int64            `json:"call_ns"`
+	ReturnNS        int64            `json:"return_ns"`
+	Status          string           `json:"status"`
+}
+
+func (op OpRecord) clone() OpRecord {
+	op.Balances = maps.Clone(op.Balances)
+	if op.ExpectedVersion != nil {
+		op.ExpectedVersion = new(*op.ExpectedVersion)
+	}
+	if op.Version != nil {
+		op.Version = new(*op.Version)
+	}
+	return op
+}
+
+func isWriteOp(op string) bool {
+	return op == OpPut || op == OpCas || op == OpVCas
 }
 
 // Log appends operations against one scheduleStart.
@@ -70,7 +96,7 @@ func (l *Log) Append(op OpRecord) {
 		return
 	}
 	l.mu.Lock()
-	l.ops = append(l.ops, op)
+	l.ops = append(l.ops, op.clone())
 	l.mu.Unlock()
 }
 
@@ -82,15 +108,17 @@ func (l *Log) Snapshot() []OpRecord {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	out := make([]OpRecord, len(l.ops))
-	copy(out, l.ops)
+	for i, op := range l.ops {
+		out[i] = op.clone()
+	}
 	return out
 }
 
 // ClassifyHTTP maps a completed HTTP response to a history status.
 // 2xx is ok. A GET 404 is a completed read of absence (ok, absent), not a
-// rejected write. A 5xx on put or cas is info: the server failed after
-// receiving the request and the write may have committed. A 4xx on put or
-// cas is fail, rejected before commit. A 4xx or 5xx on get is fail: a
+// rejected write. A 5xx on a write is info: the server failed after
+// receiving the request and the write may have committed. A 4xx on a
+// write is fail, rejected before commit. A 4xx or 5xx on get is fail: a
 // failed read does not change state. Anything else is indeterminate.
 func ClassifyHTTP(op string, code int) (status string, absent bool) {
 	if code >= 200 && code < 300 {
@@ -99,7 +127,7 @@ func ClassifyHTTP(op string, code int) (status string, absent bool) {
 	if op == OpGet && code == http.StatusNotFound {
 		return StatusOK, true
 	}
-	if (op == OpPut || op == OpCas) && code >= 500 && code < 600 {
+	if isWriteOp(op) && code >= 500 && code < 600 {
 		return StatusInfo, false
 	}
 	if code >= 400 && code < 600 {

@@ -817,6 +817,9 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 			return CheckResult{Verdict: "FAIL", Problems: []error{err}, Evidence: 1}
 		}
 	}
+	if y.cfg.Workload.isBank() {
+		y.finalBankReads(t)
+	}
 	if y.historyChecks() {
 		return y.finishCheck(t, y.checkHistory(t))
 	}

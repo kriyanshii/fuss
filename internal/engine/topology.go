@@ -443,6 +443,15 @@ func setNodePortVars(vars map[string]string, port int, named map[string][]int, i
 		vars["port_"+name] = p
 		vars["addr_"+name] = "127.0.0.1:" + p
 	}
+	for name, row := range named {
+		for node, port := range row {
+			key := "port_" + name + "_" + strconv.Itoa(node)
+			// An explicitly named port takes precedence over an indexed alias.
+			if _, exists := vars[key]; !exists {
+				vars[key] = strconv.Itoa(port)
+			}
+		}
+	}
 }
 
 func peerUpstreamPort(portName string, legacy []int, named map[string][]int, j int) int {

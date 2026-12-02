@@ -36,9 +36,19 @@ func (y *YAMLAdapter) historyChecks() bool {
 	return c.Porcupine != nil || c.Set != nil || c.Eventually != nil
 }
 
+func (w yamlWorkload) isBank() bool {
+	return w.Driver == "exec_op" && w.Exec.Mode == "bank"
+}
+
 func validateWorkload(path string, cfg *yamlTarget) error {
 	checkers := cfg.Check.Porcupine != nil || cfg.Check.Set != nil || cfg.Check.Eventually != nil
 	w := &cfg.Workload
+	if w.Exec.Mode == "" && (w.Exec.TransferCmd != nil || w.Exec.ReadAllCmd != nil) {
+		w.Exec.Mode = "bank"
+	}
+	if w.Exec.Mode != "" && !w.isBank() {
+		return fmt.Errorf("target-config %s: workload.exec.mode %q requires exec_op with mode bank", path, w.Exec.Mode)
+	}
 	if checkers && strings.TrimSpace(w.Driver) == "" {
 		return fmt.Errorf("target-config %s: porcupine, set, and eventually_available require workload.driver", path)
 	}
@@ -79,11 +89,23 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 		if strings.TrimSpace(w.Targets) == "" {
 			return fmt.Errorf("target-config %s: workload.targets is required", path)
 		}
-		if w.Put.URL == "" && w.Get.URL == "" && w.Cas.URL == "" {
-			return fmt.Errorf("target-config %s: http_kv needs a put, get, or cas template", path)
+		if w.Put.URL == "" && w.Get.URL == "" && w.Cas.URL == "" && w.VCas.URL == "" {
+			return fmt.Errorf("target-config %s: http_kv needs a put, get, cas, or vcas template", path)
 		}
 	case "exec_op":
-		if len(w.Exec.Command) == 0 && len(w.Exec.Put) == 0 && len(w.Exec.Get) == 0 && len(w.Exec.Cas) == 0 {
+		hasKVCommands := len(w.Exec.Command)+len(w.Exec.Put)+len(w.Exec.Get)+len(w.Exec.Cas) > 0
+		if w.isBank() {
+			if len(w.Exec.TransferCmd) == 0 || strings.TrimSpace(w.Exec.TransferCmd[0]) == "" ||
+				len(w.Exec.ReadAllCmd) == 0 || strings.TrimSpace(w.Exec.ReadAllCmd[0]) == "" {
+				return fmt.Errorf("target-config %s: exec_op bank mode requires workload.exec.transfer_cmd and workload.exec.read_all_cmd", path)
+			}
+			if hasKVCommands {
+				return fmt.Errorf("target-config %s: exec_op bank mode uses only transfer_cmd and read_all_cmd", path)
+			}
+			if strings.TrimSpace(w.Targets) == "" {
+				w.Targets = "${client_addrs}"
+			}
+		} else if !hasKVCommands {
 			return fmt.Errorf("target-config %s: exec_op needs a command", path)
 		}
 	}
@@ -94,7 +116,7 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 	if needsRead && w.Driver == "exec_op" && len(w.Exec.Get) == 0 && len(w.Exec.Command) == 0 {
 		return fmt.Errorf("target-config %s: porcupine and set need workload.exec.get", path)
 	}
-	for _, call := range []yamlKVCall{w.Put, w.Get, w.Cas} {
+	for _, call := range []yamlKVCall{w.Put, w.Get, w.Cas, w.VCas} {
 		switch strings.TrimSpace(call.ValueEncoding) {
 		case "", "base64":
 		default:
@@ -119,6 +141,9 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 }
 
 func (w yamlWorkload) opNames() []string {
+	if w.isBank() {
+		return []string{history.OpTransfer, history.OpReadAll}
+	}
 	var ops []string
 	switch w.Driver {
 	case "http_kv":
@@ -130,6 +155,9 @@ func (w yamlWorkload) opNames() []string {
 		}
 		if w.Cas.URL != "" {
 			ops = append(ops, history.OpCas)
+		}
+		if w.VCas.URL != "" {
+			ops = append(ops, history.OpVCas)
 		}
 	case "exec_op":
 		if len(w.Exec.Put) > 0 || len(w.Exec.Command) > 0 {
@@ -184,7 +212,7 @@ func (y *YAMLAdapter) workloadVars(t *BaseTrial, rt *topologyRuntime) map[string
 
 func expandWorkload(s string, vars map[string]string) string {
 	s = expandTemplates(s, vars)
-	for _, k := range []string{"target", "key", "value", "old", "op", "process", "key_b64", "value_b64", "old_b64"} {
+	for _, k := range []string{"target", "key", "value", "old", "op", "process", "key_b64", "value_b64", "old_b64", "expected_version"} {
 		s = strings.ReplaceAll(s, "${"+k+"}", vars[k])
 	}
 	return s
@@ -284,9 +312,16 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 				targets:  targets,
 				timeout:  spec.timeout,
 				last:     map[string]string{},
-				invoke: func(ctx context.Context, op, key, value, old, target string) (string, string, bool) {
-					return y.doOp(ctx, base, client, op, key, value, old, target, process)
+				versions: map[string]int64{},
+				invoke: func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (string, string, bool, *int64) {
+					return y.doOp(ctx, base, client, op, key, value, old, target, process, expectedVersion)
 				},
+			}
+			if spec.isBank() {
+				w.bankAccounts = spec.bankAccounts
+				w.invokeBank = func(ctx context.Context, op history.OpRecord) history.OpRecord {
+					return spec.runBankOp(ctx, base, log, op)
+				}
 			}
 			w.loop(ctx, tokens)
 		}(process, wr)
@@ -303,16 +338,19 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 }
 
 type opRunner struct {
-	process  int
-	rng      *rand.Rand
-	log      *history.Log
-	keyspace int
-	ops      []string
-	targets  []string
-	timeout  time.Duration
-	last     map[string]string
-	seq      int
-	invoke   func(ctx context.Context, op, key, value, old, target string) (status, got string, absent bool)
+	process      int
+	rng          *rand.Rand
+	log          *history.Log
+	keyspace     int
+	ops          []string
+	targets      []string
+	timeout      time.Duration
+	last         map[string]string
+	versions     map[string]int64
+	seq          int
+	invoke       func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (status, got string, absent bool, version *int64)
+	bankAccounts int
+	invokeBank   func(context.Context, history.OpRecord) history.OpRecord
 }
 
 func (w *opRunner) loop(ctx context.Context, tokens <-chan struct{}) {
@@ -348,6 +386,10 @@ func (w *opRunner) hasOp(name string) bool {
 }
 
 func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
+	if w.invokeBank != nil {
+		w.bankOnce(ctx)
+		return
+	}
 	if ctx.Err() != nil || len(w.ops) == 0 || len(w.targets) == 0 || w.keyspace <= 0 {
 		return
 	}
@@ -363,9 +405,10 @@ func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
 		target = pinTarget
 	}
 	old := w.last[key]
+	expectedVersion := w.versions[key]
 	call := w.log.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, w.timeout)
-	status, got, absent := w.invoke(reqCtx, op, key, value, old, target)
+	status, got, absent, version := w.invoke(reqCtx, op, key, value, old, target, expectedVersion)
 	cancel()
 	ret := w.log.Now()
 	recVal := value
@@ -375,8 +418,15 @@ func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
 			recVal = ""
 		}
 	}
-	if status == history.StatusOK && (op == history.OpPut || op == history.OpCas) {
-		w.last[key] = value
+	if status == history.StatusOK {
+		if op == history.OpPut || op == history.OpCas || op == history.OpVCas {
+			w.last[key] = value
+		}
+		if version != nil {
+			w.versions[key] = *version
+		} else if op == history.OpGet && absent {
+			delete(w.versions, key)
+		}
 	}
 	rec := history.OpRecord{
 		Process:  w.process,
@@ -387,14 +437,85 @@ func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
 		CallNS:   call,
 		ReturnNS: ret,
 		Status:   status,
+		Version:  version,
 	}
 	if op == history.OpCas {
 		rec.OldValue = old
 	}
+	if op == history.OpVCas {
+		rec.ExpectedVersion = &expectedVersion
+	}
 	w.log.Append(rec)
 }
 
-func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *http.Client, op, key, value, old, target string, process int) (string, string, bool) {
+func (w *opRunner) bankOnce(ctx context.Context) {
+	op := history.OpRecord{
+		Process: w.process,
+		Target:  w.targets[w.rng.Intn(len(w.targets))],
+		Op:      history.OpReadAll,
+	}
+	if w.seq%2 == 0 {
+		from := w.rng.Intn(w.bankAccounts)
+		to := w.rng.Intn(w.bankAccounts - 1)
+		if to >= from {
+			to++
+		}
+		op.Op = history.OpTransfer
+		op.From = "a" + strconv.Itoa(from)
+		op.To = "a" + strconv.Itoa(to)
+		op.Amount = int64(1 + w.rng.Intn(5))
+	}
+	w.seq++
+	w.log.Append(w.invokeBank(ctx, op))
+}
+
+func (w yamlWorkload) runBankOp(ctx context.Context, base map[string]string, log *history.Log, op history.OpRecord) history.OpRecord {
+	vars := maps.Clone(base)
+	vars["target"] = op.Target
+	vars["op"] = op.Op
+	vars["process"] = strconv.Itoa(op.Process)
+	args := w.Exec.ReadAllCmd
+	if op.Op == history.OpTransfer {
+		args = w.Exec.TransferCmd
+	}
+	args = expandStringList(args, vars)
+	if op.Op == history.OpTransfer {
+		replace := strings.NewReplacer("${from}", op.From, "${to}", op.To, "${amount}", strconv.FormatInt(op.Amount, 10))
+		for i, arg := range args {
+			args[i] = replace.Replace(arg)
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, w.timeout)
+	defer cancel()
+	op.CallNS = log.Now()
+	status, output, _ := applyExecOp(ctx, args, op.Op)
+	op.ReturnNS = log.Now()
+	op.Status = status
+	if op.Op == history.OpReadAll && op.Status == history.StatusOK {
+		op.Balances = decodeBankBalances(output)
+		if op.Balances == nil {
+			op.Status = history.StatusFail
+		}
+	}
+	return op
+}
+
+func decodeBankBalances(output string) map[string]int64 {
+	var raw map[string]*int64
+	if err := json.Unmarshal([]byte(output), &raw); err != nil || raw == nil {
+		return nil
+	}
+	balances := make(map[string]int64, len(raw))
+	for key, balance := range raw {
+		if balance == nil {
+			return nil
+		}
+		balances[key] = *balance
+	}
+	return balances
+}
+
+func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *http.Client, op, key, value, old, target string, process int, expectedVersion int64) (string, string, bool, *int64) {
 	vars := maps.Clone(base)
 	if vars == nil {
 		vars = map[string]string{}
@@ -405,9 +526,13 @@ func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *
 	vars["old"] = old
 	vars["op"] = op
 	vars["process"] = strconv.Itoa(process)
+	if op == history.OpVCas {
+		vars["expected_version"] = strconv.FormatInt(expectedVersion, 10)
+	}
 	addKVEncodings(vars)
 	if y.cfg.Workload.Driver == "exec_op" {
-		return applyExecOp(ctx, y.execArgs(op, vars), op)
+		status, value, absent := applyExecOp(ctx, y.execArgs(op, vars), op)
+		return status, value, absent, nil
 	}
 	spec := y.cfg.Workload.Put
 	switch op {
@@ -415,13 +540,15 @@ func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *
 		spec = y.cfg.Workload.Get
 	case history.OpCas:
 		spec = y.cfg.Workload.Cas
+	case history.OpVCas:
+		spec = y.cfg.Workload.VCas
 	}
 	method := spec.Method
 	if method == "" {
 		switch op {
 		case history.OpGet:
 			method = http.MethodGet
-		case history.OpCas:
+		case history.OpCas, history.OpVCas:
 			method = http.MethodPost
 		default:
 			method = http.MethodPut
@@ -437,6 +564,7 @@ func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *
 		Body:                expandWorkload(spec.Body, vars),
 		Headers:             headers,
 		ValueFrom:           expandWorkload(spec.ValueFrom, vars),
+		VersionFrom:         expandWorkload(spec.VersionFrom, vars),
 		ValueEncoding:       spec.ValueEncoding,
 		ErrorFrom:           expandStringList(spec.ErrorFrom, vars),
 		InfoOnErrorContains: expandStringList(spec.InfoOnErrorContains, vars),
@@ -475,8 +603,8 @@ func (y *YAMLAdapter) execArgs(op string, vars map[string]string) []string {
 	return out
 }
 
-// httpCall is one http_kv request. ValueFrom is a dotted JSON path
-// (kvs.0.value). ValueEncoding base64 decodes that string. ErrorFrom is one
+// httpCall is one http_kv request. ValueFrom and VersionFrom are dotted JSON
+// paths (kvs.0.value). ValueEncoding base64 decodes the value. ErrorFrom is one
 // or more dotted paths. On a 2xx body, a present value at any path is a
 // refusal (fail): a non-empty string, any finite number, true, a non-empty
 // array, or a non-empty object. A missing path, null, "", or false is not
@@ -489,6 +617,7 @@ type httpCall struct {
 	Body                string
 	Headers             map[string]string
 	ValueFrom           string
+	VersionFrom         string
 	ValueEncoding       string
 	ErrorFrom           []string
 	InfoOnErrorContains []string
@@ -497,15 +626,16 @@ type httpCall struct {
 const httpRedirectHops = 5
 
 // applyHTTPOp maps transport errors (timeout, EOF, reset, refused) to info
-// and a received status line through ClassifyHTTP. A 5xx on put or cas is
+// and a received status line through ClassifyHTTP. A 5xx on a write is
 // info there, so a Raft server that answers 500 after the write may have
 // committed is not recorded as a definite failure. info_on_error_contains
-// still applies to a 2xx body; a 5xx put or cas is already info.
+// still applies to a 2xx body; a 5xx write is already info.
 func applyHTTPOp(ctx context.Context, client *http.Client, method, url, body, op string) (status, value string, absent bool) {
-	return applyHTTPCall(ctx, client, httpCall{Method: method, URL: url, Body: body}, op)
+	status, value, absent, _ = applyHTTPCall(ctx, client, httpCall{Method: method, URL: url, Body: body}, op)
+	return
 }
 
-func applyHTTPCall(ctx context.Context, client *http.Client, call httpCall, op string) (status, value string, absent bool) {
+func applyHTTPCall(ctx context.Context, client *http.Client, call httpCall, op string) (status, value string, absent bool, version *int64) {
 	if client == nil {
 		client = &http.Client{}
 	}
@@ -515,58 +645,87 @@ func applyHTTPCall(ctx context.Context, client *http.Client, call httpCall, op s
 	}
 	resp, err := doHTTPFollow(ctx, &c, call)
 	if err != nil {
-		return history.StatusInfo, "", false
+		return history.StatusInfo, "", false, nil
 	}
 	defer resp.Body.Close()
 	status, absent = history.ClassifyHTTP(op, resp.StatusCode)
 	buf, readErr := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-	needJSON := len(call.ErrorFrom) > 0 || (op == history.OpGet && call.ValueFrom != "")
+	if status != history.StatusOK {
+		return status, "", absent, nil
+	}
+	needJSON := len(call.ErrorFrom) > 0 || call.VersionFrom != "" || (op == history.OpGet && call.ValueFrom != "")
+	if readErr != nil && (op == history.OpGet || needJSON) {
+		return history.StatusInfo, "", false, nil
+	}
 	var doc any
-	parsed := false
-	if status == history.StatusOK && !absent && needJSON {
-		if readErr != nil {
-			return history.StatusInfo, "", false
+	if !absent && needJSON {
+		if err := decodeHTTPBody(buf, call.VersionFrom != "", &doc); err != nil {
+			return history.StatusInfo, "", false, nil
 		}
-		if err := json.Unmarshal(buf, &doc); err != nil {
-			return history.StatusInfo, "", false
-		}
-		parsed = true
 		if errStatus, ok := httpErrorStatus(doc, call.ErrorFrom, call.InfoOnErrorContains); ok {
-			return errStatus, "", false
+			return errStatus, "", false, nil
 		}
 	}
-	if op != history.OpGet || status != history.StatusOK {
-		return status, "", absent
-	}
-	if readErr != nil {
-		return history.StatusInfo, "", false
-	}
-	if absent {
-		return status, "", true
-	}
-	if call.ValueFrom == "" {
-		return status, strings.TrimRight(string(buf), "\r\n"), false
-	}
-	if !parsed {
-		if err := json.Unmarshal(buf, &doc); err != nil {
-			return history.StatusInfo, "", false
+	if op == history.OpGet && !absent {
+		if call.ValueFrom == "" {
+			value = strings.TrimRight(string(buf), "\r\n")
+		} else {
+			value, _ = lookupJSON(doc, call.ValueFrom)
+			if call.ValueEncoding == "base64" {
+				decoded, err := base64.StdEncoding.DecodeString(value)
+				if err != nil {
+					return history.StatusInfo, "", false, nil
+				}
+				value = string(decoded)
+			}
+			absent = value == ""
 		}
 	}
-	raw, ok := lookupJSON(doc, call.ValueFrom)
+	version, ok := httpResponseVersion(doc, call.VersionFrom, absent)
 	if !ok {
-		return status, "", true
+		return history.StatusInfo, "", false, nil
 	}
-	if call.ValueEncoding == "base64" {
-		dec, err := base64.StdEncoding.DecodeString(raw)
-		if err != nil {
-			return history.StatusInfo, "", false
+	return status, value, absent, version
+}
+
+func decodeHTTPBody(buf []byte, versioned bool, doc *any) error {
+	if !versioned {
+		return json.Unmarshal(buf, doc)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(buf))
+	decoder.UseNumber()
+	if err := decoder.Decode(doc); err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(buf[decoder.InputOffset():])) != 0 {
+		return fmt.Errorf("trailing data after JSON response")
+	}
+	return nil
+}
+
+// An absent read can omit the version. Other successful calls with a
+// configured path must return a version, so a malformed response is info.
+func httpResponseVersion(doc any, path string, absent bool) (*int64, bool) {
+	if path == "" {
+		return nil, true
+	}
+	value, ok := walkJSON(doc, path)
+	if !ok || value == nil {
+		if absent {
+			return new(int64), true
 		}
-		raw = string(dec)
+		return nil, false
 	}
-	if raw == "" {
-		return status, "", true
+	switch v := value.(type) {
+	case json.Number:
+		version, err := v.Int64()
+		return &version, err == nil
+	case string:
+		version, err := strconv.ParseInt(v, 10, 64)
+		return &version, err == nil
+	default:
+		return nil, false
 	}
-	return status, raw, false
 }
 
 func doHTTPFollow(ctx context.Context, client *http.Client, call httpCall) (*http.Response, error) {
@@ -724,6 +883,8 @@ func jsonPathIsError(v any, path string) bool {
 			return false
 		}
 		return true
+	case json.Number:
+		return true
 	case []any:
 		return len(x) > 0
 	case map[string]any:
@@ -737,6 +898,8 @@ func jsonScalar(v any) (string, bool) {
 	switch x := v.(type) {
 	case string:
 		return x, true
+	case json.Number:
+		return x.String(), true
 	case bool:
 		return strconv.FormatBool(x), true
 	case float64:
@@ -784,7 +947,29 @@ func applyExecOp(ctx context.Context, args []string, op string) (status, value s
 		}
 		return history.StatusOK, v, false
 	}
+	if op == history.OpReadAll {
+		return history.StatusOK, stdout.String(), false
+	}
 	return history.StatusOK, "", false
+}
+
+func (y *YAMLAdapter) finalBankReads(t *BaseTrial) {
+	log, _ := t.Data()["history"].(*history.Log)
+	if log == nil {
+		return
+	}
+	targets, _ := t.Data()["workload_targets"].([]string)
+	rt, _ := t.Data()["topology"].(*topologyRuntime)
+	base := y.workloadVars(t, rt)
+	reads := make([]history.OpRecord, 0, len(targets))
+	for _, target := range targets {
+		op := y.cfg.Workload.runBankOp(context.Background(), base, log, history.OpRecord{
+			Op: history.OpReadAll, Target: target,
+		})
+		reads = append(reads, op)
+		log.Append(op)
+	}
+	t.Data()["bank_final_reads"] = reads
 }
 
 func (y *YAMLAdapter) checkHistory(t *BaseTrial) CheckResult {
@@ -853,7 +1038,7 @@ func (y *YAMLAdapter) readBack(t *BaseTrial, log *history.Log, targets []string)
 		for _, target := range targets {
 			ctx, cancel := context.WithTimeout(context.Background(), y.cfg.Workload.timeout)
 			call := log.Now()
-			status, got, absent := y.doOp(ctx, base, client, history.OpGet, key, "", "", target, 0)
+			status, got, absent, version := y.doOp(ctx, base, client, history.OpGet, key, "", "", target, 0, 0)
 			cancel()
 			ret := log.Now()
 			val := got
@@ -869,6 +1054,7 @@ func (y *YAMLAdapter) readBack(t *BaseTrial, log *history.Log, targets []string)
 				CallNS:   call,
 				ReturnNS: ret,
 				Status:   status,
+				Version:  version,
 			})
 			obs = append(obs, history.Observation{Key: key, Value: val, Absent: absent, Status: status})
 		}

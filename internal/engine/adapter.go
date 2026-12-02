@@ -104,7 +104,7 @@ type CheckResult struct {
 	Problems []error
 	Evidence int
 	// Summary is the nonlinearizable slice printed on failure and saved
-	// as summary.txt. Empty unless the verdict is NONLINEARIZABLE.
+	// as summary.txt when a checker produces a failure report.
 	Summary string
 }
 

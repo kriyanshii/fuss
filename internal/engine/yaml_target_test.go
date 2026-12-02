@@ -305,7 +305,17 @@ func TestOpenBaoYAMLLoads(t *testing.T) {
 	if forward.cfg.Name != "openbao-forward" || noStandby.cfg.Name != "openbao-no-standby" {
 		t.Fatalf("names %s %s", forward.cfg.Name, noStandby.cfg.Name)
 	}
-	for _, a := range []*YAMLAdapter{forward, noStandby} {
+	for _, tc := range []struct {
+		adapter          *YAMLAdapter
+		workers          int
+		rate             float64
+		requestTimeout   time.Duration
+		porcupineTimeout time.Duration
+	}{
+		{forward, 3, 12, 1500 * time.Millisecond, 30 * time.Second},
+		{noStandby, 4, 20, 2 * time.Second, 10 * time.Second},
+	} {
+		a := tc.adapter
 		topo := a.cfg.Topology
 		if topo.Nodes != 3 || !topo.ClientViaProxy || !topo.Peers.ViaProxy || topo.Peers.PortName != "cluster" || topo.ProxyMode != "per_node_owned" {
 			t.Fatalf("%s topology %+v", a.cfg.Name, topo)
@@ -321,7 +331,7 @@ func TestOpenBaoYAMLLoads(t *testing.T) {
 			t.Fatalf("%s start %v", a.cfg.Name, topo.Start)
 		}
 		w := a.cfg.Workload
-		if w.Driver != "http_kv" || w.Workers != 4 || w.Rate != 20 || w.Keyspace != 3 || w.timeout != 2000*time.Millisecond || w.Targets != "${client_addrs}" {
+		if w.Driver != "http_kv" || w.Workers != tc.workers || w.Rate != tc.rate || w.Keyspace != 3 || w.timeout != tc.requestTimeout || w.Targets != "${client_addrs}" {
 			t.Fatalf("%s workload %+v timeout %s", a.cfg.Name, w, w.timeout)
 		}
 		if w.Put.Method != "POST" || w.Put.URL != "http://${target}/v1/secret/data/${key}" || w.Put.Body != `{"data":{"v":"${value}"}}` || w.Put.Headers["X-Vault-Token"] != "fuss-root-token" || strings.Join(w.Put.ErrorFrom, ",") != "errors" {
@@ -353,7 +363,7 @@ func TestOpenBaoYAMLLoads(t *testing.T) {
 			t.Fatalf("%s actions\n%s", a.cfg.Name, strings.Join(got, "\n"))
 		}
 		p := a.cfg.Properties
-		if len(p.Always) != 2 || p.Always[0].Name != "porcupine" || p.Always[0].Porcupine.timeout != 10*time.Second || p.Always[1].Name != "set" {
+		if len(p.Always) != 2 || p.Always[0].Name != "porcupine" || p.Always[0].Porcupine.timeout != tc.porcupineTimeout || p.Always[1].Name != "set" {
 			t.Fatalf("%s always %+v", a.cfg.Name, p.Always)
 		}
 		if len(p.Eventually) != 1 || p.Eventually[0].Name != "eventually_available" || p.Eventually[0].Eventually.N != 5 {
@@ -520,6 +530,41 @@ func TestOpenRaftRocksDBYAMLLoads(t *testing.T) {
 	}
 	if len(p.Eventually) != 1 || p.Eventually[0].Eventually.N != 5 || len(p.Sometimes) != 5 {
 		t.Fatalf("properties %+v", p)
+	}
+}
+
+func TestDgraphYAMLLoads(t *testing.T) {
+	a, err := LoadYAMLTarget("examples/dgraph/dgraph.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	topo := a.cfg.Topology
+	if a.cfg.Name != "dgraph" || topo.Nodes != 3 || !topo.ClientViaProxy || !topo.Peers.ViaProxy || topo.ProxyMode != "per_node_owned" {
+		t.Fatalf("topology %+v", topo)
+	}
+	if topo.Ports.Base != 7080 || topo.Ports.ClientBase != 8080 || topo.Peers.PortName != "" || len(topo.Ports.Names) != 0 {
+		t.Fatalf("ports %+v, peer port %q", topo.Ports, topo.Peers.PortName)
+	}
+	wantStart := []string{"/bin/sh", "examples/dgraph/start-node.sh", "${i}", "${dir}", "${data_dir}", "${binary}", "${port}", "${client_port}", "${node_proxy_addr_0}", "${node_proxy_addr_1}", "${node_proxy_addr_2}"}
+	if !reflect.DeepEqual(topo.Start, wantStart) {
+		t.Fatalf("start %v", topo.Start)
+	}
+	w := a.cfg.Workload
+	if w.Driver != "http_kv" || w.Targets != "${client_addrs}" {
+		t.Fatalf("workload %+v", w)
+	}
+	if w.Put.Method != "POST" || w.Put.URL != "http://${target}/mutate?commitNow=true" || w.Put.Headers["Content-Type"] != "application/rdf" || !reflect.DeepEqual([]string(w.Put.ErrorFrom), []string{"errors"}) || len(w.Put.InfoOnErrorContains) == 0 {
+		t.Fatalf("put %+v", w.Put)
+	}
+	if w.Get.Method != "POST" || w.Get.URL != "http://${target}/query" || w.Get.Headers["Content-Type"] != "application/dql" || w.Get.ValueFrom != "data.q.0.v" || !reflect.DeepEqual([]string(w.Get.ErrorFrom), []string{"errors"}) {
+		t.Fatalf("get %+v", w.Get)
+	}
+	baseline, err := LoadYAMLTarget("examples/openraft-rocksdb/openraft-rocksdb.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(a.cfg.Nemesis, baseline.cfg.Nemesis) || !reflect.DeepEqual(a.cfg.Properties, baseline.cfg.Properties) {
+		t.Fatal("Dgraph fault schedule and properties differ from the OpenRaft profile")
 	}
 }
 

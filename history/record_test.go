@@ -3,6 +3,7 @@ package history
 import (
 	"bytes"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -46,7 +47,7 @@ func TestJSONLRoundTrip(t *testing.T) {
 		t.Fatalf("got %d", len(got))
 	}
 	for i := range ops {
-		if got[i] != ops[i] {
+		if !reflect.DeepEqual(got[i], ops[i]) {
 			t.Fatalf("op %d: %+v", i, got[i])
 		}
 	}

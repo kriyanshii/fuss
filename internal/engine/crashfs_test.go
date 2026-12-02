@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -402,4 +406,146 @@ func TestPowerCutScopeSummaryAndSometimes(t *testing.T) {
 		!strings.Contains(cr.Summary, "scope=majority dropped_files=4 dropped_bytes=128") {
 		t.Fatalf("summary missing scope=majority fields:\n%s", cr.Summary)
 	}
+}
+
+func TestCrashInterruptWatcherPreventsExitRace(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "trial")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	signals := make(chan os.Signal, 1)
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	var cleaned atomic.Bool
+	var exitCode atomic.Int32
+
+	w := newCrashInterruptWatcher(signals, dir, started, func() {
+		close(cancelled)
+	}, func() error {
+		time.Sleep(25 * time.Millisecond)
+		cleaned.Store(true)
+		return nil
+	}, func(code int) {
+		exitCode.Store(int32(code))
+	})
+
+	signals <- syscall.SIGTERM
+	<-cancelled
+	close(started)
+
+	// Stop must block until the watcher completes cleanup and exitFn(143).
+	w.Stop()
+	if !cleaned.Load() {
+		t.Fatal("Stop returned before interrupt cleanup finished")
+	}
+	if got := exitCode.Load(); got != 143 {
+		t.Fatalf("exit code = %d; want 143", got)
+	}
+	if w.Signal() != syscall.SIGTERM {
+		t.Fatalf("recorded signal = %v; want SIGTERM", w.Signal())
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("trial dir still present after interrupt cleanup: %v", err)
+	}
+}
+
+func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
+	origDrain := waitProcessGroupGoneFn
+	t.Cleanup(func() { waitProcessGroupGoneFn = origDrain })
+
+	spawnNode := func(y *YAMLAdapter, rt *topologyRuntime, idx int) *topologyNode {
+		t.Helper()
+		cmd := exec.Command("/bin/sleep", "60")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		n := &topologyNode{
+			Index:    idx,
+			PID:      cmd.Process.Pid,
+			DataDir:  t.TempDir(),
+			cmd:      cmd,
+			waitDone: done,
+			args:     []string{"/bin/sleep", "60"},
+		}
+		go y.watchCmd(rt, n, cmd, done, n.PID)
+		return n
+	}
+
+	t.Run("single node post-SIGKILL drain timeout still unfreezes and restarts", func(t *testing.T) {
+		y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{CrashFS: true, StopGrace: "20ms"}}}
+		fake := &fakeCrashFS{}
+		rt := &topologyRuntime{
+			Nodes:       make([]*topologyNode, 1),
+			crashMounts: []nodeCrashFS{fake},
+		}
+		rt.Nodes[0] = spawnNode(y, rt, 0)
+		oldPID := rt.Nodes[0].PID
+		t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+		waitProcessGroupGoneFn = func(pid int, _ time.Duration) error {
+			return fmt.Errorf("process group %d still alive after SIGKILL", pid)
+		}
+
+		detail := y.powerCutNodes(rt, []int{0}, 0)
+		if !strings.Contains(detail, "error=process group") {
+			t.Fatalf("detail = %q; want drain error", detail)
+		}
+		if !slices.Equal(fake.calls, []string{"freeze", "unfreeze"}) {
+			t.Fatalf("mount calls = %v; want [freeze unfreeze]", fake.calls)
+		}
+		rt.mu.Lock()
+		dead, newPID := rt.Nodes[0].dead, rt.Nodes[0].PID
+		rt.mu.Unlock()
+		if dead || newPID == 0 || newPID == oldPID {
+			t.Fatalf("node 0 stranded after drain timeout: dead=%t oldPID=%d newPID=%d", dead, oldPID, newPID)
+		}
+	})
+
+	t.Run("multi-node partial drain timeout restarts every killed node", func(t *testing.T) {
+		y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{CrashFS: true, StopGrace: "20ms"}}}
+		m0, m1 := &fakeCrashFS{}, &fakeCrashFS{}
+		rt := &topologyRuntime{
+			Nodes:       make([]*topologyNode, 2),
+			crashMounts: []nodeCrashFS{m0, m1},
+		}
+		rt.Nodes[0] = spawnNode(y, rt, 0)
+		rt.Nodes[1] = spawnNode(y, rt, 1)
+		old0, old1 := rt.Nodes[0].PID, rt.Nodes[1].PID
+		t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+		var mu sync.Mutex
+		failPID := old1
+		waitProcessGroupGoneFn = func(pid int, d time.Duration) error {
+			mu.Lock()
+			match := pid == failPID
+			mu.Unlock()
+			if match {
+				return fmt.Errorf("process group %d still alive after SIGKILL", pid)
+			}
+			return origDrain(pid, d)
+		}
+
+		detail := y.powerCutNodes(rt, []int{0, 1}, 0)
+		if strings.Contains(detail, "error=") {
+			t.Fatalf("partial multi-node detail = %q", detail)
+		}
+		if !slices.Equal(m0.calls, []string{"freeze", "drop", "unfreeze"}) {
+			t.Fatalf("m0 calls = %v; want [freeze drop unfreeze]", m0.calls)
+		}
+		if !slices.Equal(m1.calls, []string{"freeze", "unfreeze"}) {
+			t.Fatalf("m1 calls = %v; want [freeze unfreeze]", m1.calls)
+		}
+		rt.mu.Lock()
+		d0, p0 := rt.Nodes[0].dead, rt.Nodes[0].PID
+		d1, p1 := rt.Nodes[1].dead, rt.Nodes[1].PID
+		rt.mu.Unlock()
+		if d0 || p0 == 0 || p0 == old0 {
+			t.Fatalf("node 0 did not restart: dead=%t old=%d new=%d", d0, old0, p0)
+		}
+		if d1 || p1 == 0 || p1 == old1 {
+			t.Fatalf("node 1 stranded after drain timeout: dead=%t old=%d new=%d", d1, old1, p1)
+		}
+	})
 }

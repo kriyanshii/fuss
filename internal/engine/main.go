@@ -551,11 +551,13 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 	if bt, ok := at.(*BaseTrial); ok {
 		bt.Data()["start_ctx"] = startCtx
 	}
+	var interruptWatcher *crashInterruptWatcher
 	if y != nil && y.cfg.Topology.CrashFS {
-		defer watchCrashTrialInterrupt(dir, started, cancelStart, func() error {
+		interruptWatcher = watchCrashTrialInterrupt(dir, started, cancelStart, func() error {
 			reapCmd(cmd, done)
 			return y.stopTopology(rt)
-		})()
+		})
+		defer interruptWatcher.Stop()
 	}
 	func() {
 		defer close(started)

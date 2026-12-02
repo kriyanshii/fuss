@@ -1163,45 +1163,50 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 			firstErr = err
 		}
 	}
-	if killedCount == 0 {
-		return "error=" + firstErr.Error()
-	}
 
-	rt.mu.Lock()
-	if rt.Stopped {
-		rt.mu.Unlock()
-		return "error=topology stopped"
-	}
 	var total crashfs.DropStats
-	for i, m := range mounts {
-		if errs[i] == nil {
-			st := m.DropDirty()
-			total.Files += st.Files
-			total.Bytes += st.Bytes
+	if killedCount > 0 {
+		rt.mu.Lock()
+		if rt.Stopped {
+			rt.mu.Unlock()
+			return "error=topology stopped"
 		}
+		for i, m := range mounts {
+			if errs[i] == nil {
+				st := m.DropDirty()
+				total.Files += st.Files
+				total.Bytes += st.Bytes
+			}
+		}
+		rt.mu.Unlock()
 	}
-	rt.mu.Unlock()
 
 	for _, m := range mounts {
 		m.Unfreeze()
 	}
 	unfrozen = true
 
-	if len(indices) == 1 {
-		return fmt.Sprintf("dropped_files=%d dropped_bytes=%d %s", total.Files, total.Bytes,
-			y.scheduleNodeRestart(rt, indices[0], gens[0], delay))
-	}
+	// Any node with gen > 0 already received SIGKILL and was marked dead,
+	// even if draining its process group timed out or errored. Schedule its
+	// restart after unfreezing so it is never left stranded.
 	restartStatus := "restarted"
 	if delay > 0 {
 		restartStatus = "restart_in=" + delay.String()
 	}
 	for i, idx := range indices {
-		if errs[i] != nil {
+		if gens[i] <= 0 {
 			continue
 		}
-		if res := y.scheduleNodeRestart(rt, idx, gens[i], delay); strings.HasPrefix(res, "error=") && !strings.HasPrefix(restartStatus, "error=") {
+		res := y.scheduleNodeRestart(rt, idx, gens[i], delay)
+		if len(indices) == 1 {
+			restartStatus = res
+		} else if strings.HasPrefix(res, "error=") && !strings.HasPrefix(restartStatus, "error=") {
 			restartStatus = res
 		}
+	}
+
+	if killedCount == 0 {
+		return "error=" + firstErr.Error()
 	}
 	return fmt.Sprintf("dropped_files=%d dropped_bytes=%d %s", total.Files, total.Bytes, restartStatus)
 }

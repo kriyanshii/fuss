@@ -230,10 +230,13 @@ func kvModel(versioned bool) porcupine.Model {
 		},
 	}
 	if versioned {
-		nm.Init = func() []interface{} { return []interface{}{versionedReg{}} }
+		nm.Init = func() []interface{} { return []interface{}{versionedReg{VersionExact: true}} }
 		nm.Step = stepVersionedKV
 		nm.DescribeState = func(state interface{}) string {
 			st := state.(versionedReg)
+			if !st.VersionExact {
+				return fmt.Sprintf("%q version>%d", st.Value, st.Version)
+			}
 			return fmt.Sprintf("%q version=%d", st.Value, st.Version)
 		}
 	}
@@ -314,8 +317,16 @@ func stepKV(state, input, output interface{}) []interface{} {
 }
 
 type versionedReg struct {
-	Value   string
-	Version int64
+	Value        string
+	Version      int64 // Exclusive lower bound when VersionExact is false.
+	VersionExact bool
+}
+
+func (st versionedReg) matchesVersion(version int64) bool {
+	if st.VersionExact {
+		return version == st.Version
+	}
+	return version > st.Version
 }
 
 func stepVersionedKV(state, input, output interface{}) []interface{} {
@@ -323,20 +334,31 @@ func stepVersionedKV(state, input, output interface{}) []interface{} {
 	in := input.(kvIn)
 	out := output.(kvOut)
 	if in.Op == OpGet {
-		if out.Unknown || (st.Value == out.Value && (out.Version == nil || st.Version == *out.Version)) {
+		if out.Unknown {
 			return []interface{}{st}
 		}
-		return nil
+		if st.Value != out.Value {
+			return nil
+		}
+		if out.Version != nil {
+			if !st.matchesVersion(*out.Version) {
+				return nil
+			}
+			st.Version, st.VersionExact = *out.Version, true
+		}
+		return []interface{}{st}
 	}
 	var next []interface{}
 	if out.Unknown {
 		next = []interface{}{st}
 	}
+	lower := st.Version
 	switch in.Op {
 	case OpVCas:
-		if in.ExpectedVersion == nil || st.Version != *in.ExpectedVersion {
+		if in.ExpectedVersion == nil || !st.matchesVersion(*in.ExpectedVersion) {
 			return next
 		}
+		lower = *in.ExpectedVersion
 	case OpCas:
 		if st.Value != in.Old {
 			return next
@@ -345,17 +367,17 @@ func stepVersionedKV(state, input, output interface{}) []interface{} {
 	default:
 		return nil
 	}
-	if st.Version == math.MaxInt64 {
+	if lower == math.MaxInt64 {
 		return next
 	}
-	version := st.Version + 1
+	written := versionedReg{Value: in.Value, Version: lower}
 	if out.Version != nil {
-		if *out.Version <= st.Version {
+		if *out.Version <= lower {
 			return next
 		}
-		version = *out.Version
+		written.Version, written.VersionExact = *out.Version, true
 	}
-	return append(next, versionedReg{Value: in.Value, Version: version})
+	return append(next, written)
 }
 
 func describeKV(input, output interface{}) string {

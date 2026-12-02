@@ -80,6 +80,63 @@ func TestPorcupineInfoVersionedCASOpenUntilEnd(t *testing.T) {
 	}
 }
 
+func TestPorcupineInfoVersionedCASWithGlobalRevisions(t *testing.T) {
+	ops := []OpRecord{
+		{Op: OpPut, Key: "k", Value: "old", Version: new(int64(155)), CallNS: 1, ReturnNS: 2, Status: StatusOK},
+		{Op: OpVCas, Key: "k", Value: "val", ExpectedVersion: new(int64(155)), CallNS: 3, ReturnNS: 4, Status: StatusInfo},
+		{Op: OpGet, Key: "k", Value: "val", Version: new(int64(170)), CallNS: 5, ReturnNS: 6, Status: StatusOK},
+	}
+	if report := CheckPorcupine(ops, time.Second); report.Kind != PorcupinePass {
+		t.Fatalf("revision gap: kind %s, want %s", report.Kind, PorcupinePass)
+	}
+	for _, tc := range []struct {
+		name, value, want string
+		version           int64
+	}{
+		{"same revision", "val", PorcupinePass, 170},
+		{"lower revision", "val", PorcupineIllegal, 165},
+		{"higher revision", "val", PorcupineIllegal, 171},
+		{"old value", "old", PorcupineIllegal, 155},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := append(ops, OpRecord{
+				Op: OpGet, Key: "k", Value: tc.value, Version: &tc.version,
+				CallNS: 7, ReturnNS: 8, Status: StatusOK,
+			})
+			if report := CheckPorcupine(reads, time.Second); report.Kind != tc.want {
+				t.Fatalf("kind %s, want %s", report.Kind, tc.want)
+			}
+		})
+	}
+}
+
+func TestPorcupineVersionedCASAfterVersionlessWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		expected   int64
+		written    *int64
+		read       int64
+	}{
+		{"advances expectation and revision", PorcupinePass, 170, new(int64(186)), 186},
+		{"expectation equals lower bound", PorcupineIllegal, 155, new(int64(186)), 186},
+		{"revision equals expectation", PorcupineIllegal, 170, new(int64(170)), 170},
+		{"versionless CAS raises lower bound", PorcupineIllegal, 170, nil, 170},
+		{"read above new lower bound", PorcupinePass, 170, nil, 186},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := []OpRecord{
+				{Op: OpPut, Key: "k", Value: "old", Version: new(int64(155)), CallNS: 1, ReturnNS: 2, Status: StatusOK},
+				{Op: OpPut, Key: "k", Value: "middle", CallNS: 3, ReturnNS: 4, Status: StatusOK},
+				{Op: OpVCas, Key: "k", Value: "new", ExpectedVersion: &tc.expected, Version: tc.written, CallNS: 5, ReturnNS: 6, Status: StatusOK},
+				{Op: OpGet, Key: "k", Value: "new", Version: &tc.read, CallNS: 7, ReturnNS: 8, Status: StatusOK},
+			}
+			if report := CheckPorcupine(ops, time.Second); report.Kind != tc.want {
+				t.Fatalf("kind %s, want %s", report.Kind, tc.want)
+			}
+		})
+	}
+}
+
 func TestCheckSetVersionedCAS(t *testing.T) {
 	ops := []OpRecord{
 		{Op: OpVCas, Key: "k", Value: "early", CallNS: 1, ReturnNS: 2, Status: StatusInfo},

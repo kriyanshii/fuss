@@ -192,9 +192,10 @@ from a dotted JSON path such as `data.metadata.version` or `ModifyIndex`.
 The response can encode the version as an integer or a decimal string.
 A missing or invalid configured version records `info`, except that an
 absent read can omit the version. When a write has no recorded response
-version, the versioned checker advances the key's version by one if it
-models the write as committed. Supply `version_from` for stores that
-return nonconsecutive revisions.
+version, the versioned checker treats the committed version as strictly
+greater than the previous version or the CAS expectation. A versioned read
+of that value fixes the exact version for subsequent operations. Supply
+`version_from` to check observed revisions.
 
 Example:
 

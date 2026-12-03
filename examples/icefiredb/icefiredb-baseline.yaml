@@ -1,0 +1,54 @@
+name: icefiredb-baseline
+binary:
+  default: IceFireDB
+topology:
+  nodes: 3
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  proxy_mode: per_node_owned
+  peers:
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/icefiredb/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${node_proxy_addr_${i}}"
+    - "${node_proxy_addr_0}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/uhaha/kv-op.sh
+      - ready
+      - "${node_proxy_addr_${i}}"
+      - "${dir}"
+      - "${i}"
+      - "${node_proxy_addr_0}"
+      - "${node_proxy_addr_1}"
+      - "${node_proxy_addr_2}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 6s
+  actions: [{type: heal_all}]
+workload:
+  driver: resp_kv
+  workers: 3
+  rate: 15
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${node_proxy_addr_0},${node_proxy_addr_1},${node_proxy_addr_2}"
+properties:
+  always:
+    - porcupine: {timeout: 20s}
+    - set: {}
+  eventually:
+    - eventually_available: {min_ok: 5}

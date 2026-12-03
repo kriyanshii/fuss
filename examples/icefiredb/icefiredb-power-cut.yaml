@@ -1,0 +1,63 @@
+name: icefiredb-power-cut
+binary:
+  default: IceFireDB
+topology:
+  nodes: 3
+  crash_fs: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  proxy_mode: per_node_owned
+  peers:
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/icefiredb/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${node_proxy_addr_${i}}"
+    - "${node_proxy_addr_0}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/uhaha/kv-op.sh
+      - ready
+      - "${node_proxy_addr_${i}}"
+      - "${dir}"
+      - "${i}"
+      - "${node_proxy_addr_0}"
+      - "${node_proxy_addr_1}"
+      - "${node_proxy_addr_2}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 1s
+  interval: 1s
+  quiet_period: 30s
+  actions:
+    - type: power_cut
+      target: random
+      scope: single
+      restart_delay: 2s
+    # Replace the entire action above to cut two of the three nodes.
+    # - {type: power_cut, scope: majority, restart_delay: 2s}
+workload:
+  driver: resp_kv
+  workers: 3
+  rate: 15
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${node_proxy_addr_0},${node_proxy_addr_1},${node_proxy_addr_2}"
+properties:
+  always:
+    - porcupine: {timeout: 20s}
+    - set: {}
+  eventually:
+    - eventually_available: {min_ok: 5}
+  sometimes:
+    - fault_action_fired: {action: power_cut}

@@ -589,3 +589,109 @@ func TestKillNodeAlreadyExitedAndExpectedSIGKILL(t *testing.T) {
 		}
 	})
 }
+
+func TestPowerCutPartialFailureReporting(t *testing.T) {
+	ops := []history.OpRecord{
+		{Process: 1, Op: history.OpPut, Key: "k", Value: "v1", Status: history.StatusOK, CallNS: 10, ReturnNS: 20},
+		{Process: 2, Op: history.OpGet, Key: "k", Value: "", Status: history.StatusOK, CallNS: 30, ReturnNS: 40},
+	}
+
+	t.Run("fully successful power_cut reported as executed and fired", func(t *testing.T) {
+		ev := NemesisEvent{
+			TimestampNS: 15,
+			Action:      "power_cut",
+			Targets:     []string{"node_0", "node_1"},
+			Details:     "scope=majority restart_delay=1s dropped_files=3 dropped_bytes=96 restart_in=1s",
+		}
+		events := []NemesisEvent{ev}
+		if !nemesisActionExecuted(ev) || !nemesisActionFired(ev) {
+			t.Fatalf("expected full power_cut executed and fired: %+v", ev)
+		}
+		if !faultActionFired(events, "power_cut") || !faultDuringInflight(ops, events) {
+			t.Fatalf("expected full power_cut to satisfy SOMETIMES checks")
+		}
+		cr, _ := runCoreChecks(coreSpec{ops: ops, nemesis: events, porcupine: true, porcupineTimeout: time.Second})
+		if !strings.Contains(cr.Summary, "action=power_cut targets=node_0,node_1") ||
+			!strings.Contains(cr.Summary, "scope=majority dropped_files=3 dropped_bytes=96") ||
+			strings.Contains(cr.Summary, "error=") {
+			t.Fatalf("unexpected summary for full power_cut:\n%s", cr.Summary)
+		}
+	})
+
+	t.Run("partially failed power_cut with dirty drop is reported as run with error preserved", func(t *testing.T) {
+		ev := NemesisEvent{
+			TimestampNS: 15,
+			Action:      "power_cut",
+			Targets:     []string{"node_0", "node_1"},
+			Details:     "scope=majority restart_delay=1s dropped_files=2 dropped_bytes=64 restart_in=1s error=node 1 exited before SIGKILL",
+		}
+		events := []NemesisEvent{ev}
+		if !nemesisActionExecuted(ev) || !nemesisActionFired(ev) {
+			t.Fatalf("expected partial dirty power_cut executed and fired: %+v", ev)
+		}
+		if !faultActionFired(events, "power_cut") || !faultDuringInflight(ops, events) {
+			t.Fatalf("expected partial dirty power_cut to satisfy SOMETIMES checks")
+		}
+		cr, _ := runCoreChecks(coreSpec{ops: ops, nemesis: events, porcupine: true, porcupineTimeout: time.Second})
+		if !strings.Contains(cr.Summary, "action=power_cut targets=node_0,node_1") ||
+			!strings.Contains(cr.Summary, "scope=majority dropped_files=2 dropped_bytes=64 error=node 1 exited before SIGKILL") {
+			t.Fatalf("summary dropped or altered partial power_cut:\n%s", cr.Summary)
+		}
+	})
+
+	t.Run("partially failed power_cut with zero drop appears in summary but not SOMETIMES", func(t *testing.T) {
+		ev := NemesisEvent{
+			TimestampNS: 15,
+			Action:      "power_cut",
+			Targets:     []string{"node_0", "node_1", "node_2"},
+			Details:     "scope=all restart_delay=0s dropped_files=0 dropped_bytes=0 restarted error=node 2 exited before SIGKILL",
+		}
+		events := []NemesisEvent{ev}
+		if !nemesisActionExecuted(ev) {
+			t.Fatalf("expected partial zero-drop power_cut executed: %+v", ev)
+		}
+		if nemesisActionFired(ev) || faultActionFired(events, "power_cut") || faultDuringInflight(ops, events) {
+			t.Fatalf("zero-drop partial power_cut must not satisfy SOMETIMES checks")
+		}
+		cr, _ := runCoreChecks(coreSpec{ops: ops, nemesis: events, porcupine: true, porcupineTimeout: time.Second})
+		if !strings.Contains(cr.Summary, "scope=all dropped_files=0 dropped_bytes=0 error=node 2 exited before SIGKILL") {
+			t.Fatalf("summary missing zero-drop partial power_cut:\n%s", cr.Summary)
+		}
+	})
+
+	t.Run("completely failed or skipped power_cut with zero nodes affected is reported as not run", func(t *testing.T) {
+		cases := []NemesisEvent{
+			{
+				TimestampNS: 15,
+				Action:      "power_cut",
+				Targets:     []string{"node_0"},
+				Details:     "scope=single restart_delay=0s error=no crashfs mount",
+			},
+			{
+				TimestampNS: 15,
+				Action:      "power_cut",
+				Targets:     nil,
+				Details:     "scope=all restart_delay=0s error=no running topology nodes",
+			},
+			{
+				TimestampNS: 15,
+				Action:      "power_cut",
+				Targets:     []string{"node_0", "node_1"},
+				Details:     "scope=majority restart_delay=0s error=node 0 exited before SIGKILL dropped_files=1",
+			},
+		}
+		for _, ev := range cases {
+			if nemesisActionExecuted(ev) || nemesisActionFired(ev) {
+				t.Fatalf("unexecuted power_cut must not be reported as run: %+v", ev)
+			}
+			events := []NemesisEvent{ev}
+			if faultActionFired(events, "power_cut") || faultDuringInflight(ops, events) {
+				t.Fatalf("unexecuted power_cut satisfied SOMETIMES: %+v", ev)
+			}
+			cr, _ := runCoreChecks(coreSpec{ops: ops, nemesis: events, porcupine: true, porcupineTimeout: time.Second})
+			if !strings.Contains(cr.Summary, "nemesis:\n(none)\n") {
+				t.Fatalf("summary included unexecuted power_cut:\n%s", cr.Summary)
+			}
+		}
+	})
+}

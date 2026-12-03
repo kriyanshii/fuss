@@ -14,12 +14,10 @@ topology:
     - /bin/sh
     - -c
     - |
-      ${binary} -id ${i} -data-dir ${data_dir} -peer-listen 127.0.0.1:${port} -peer-addrs '${peer_addr_0},${peer_addr_1},${peer_addr_2}' -client 127.0.0.1:0 -mode bug -gate ${dir}/replicate &
-      pid=$!
       if [ "${i}" = "0" ]; then
         ${binary} -drive -dir ${dir} -n 3 -key ${seed}-0 -record ${dir}/runs.txt -cut ${dir}/cut_now -gate ${dir}/replicate -mode bug &
       fi
-      wait $pid
+      exec ${binary} -id ${i} -data-dir ${data_dir} -peer-listen 127.0.0.1:${port} -peer-addrs '${peer_addr_0},${peer_addr_1},${peer_addr_2}' -client 127.0.0.1:0 -mode bug -gate ${dir}/replicate
   ready:
     file: "${data_dir}/ready"
     contains: READY

@@ -33,7 +33,7 @@ after a simulated cut. Use ordinary read/write I/O on the mount: `MAP_SHARED`
 `ENODEV` (`no such device`), and in-kernel file copies and file allocation
 operations are unsupported. For engines with a separate WAL flag, place the
 WAL on the `crashfs` mount and keep the `mmap`-backed database directory
-outside it — for example, on `etcd`:
+outside it (for example, on `etcd`):
 
 ```yaml
 --data-dir "${dir}/etcd-data-${i}"

@@ -59,6 +59,11 @@ These results cover the listed scenarios, seeds, and faults. The etcd serializab
 
 The hraftd counts come from a five-seed sweep. In the `rqlite-http.yaml` trial, `kill_node` fired and `isolate_node` was not drawn. The NATS five-seed runs used the quiet recheck with `${port_monitor}`. The Oxia warn run covered seeds 1–10. The info runs covered seed 4 alone, then seeds 1–10 and 11–30. OpenBao seed 11 returned `UNAVAILABLE` and its linearizability check remained undecided. SeaweedFS saved a Porcupine trace for seed 2's `UNKNOWN` verdict.
 
+## Found in the wild
+
+- **[dagucloud/dagu#3295](https://github.com/dagucloud/dagu/pull/3295)**: Crash testing with `fuss` surfaced admission rollback and leftover run-lock handling issues under failure. Addressed in PR #3295 with a rollback guard on acknowledged admissions, skipping the run lock when an admission is already acknowledged, and updated retry messaging for leftover locks.
+- **[nats-server#7564](https://github.com/nats-io/nats-server/issues/7564)** (reproduction): `power_cut` (`scope: all`, Linux FUSE as `nobody`) reproduced NATS's known default 2-minute `sync_interval` behavior (3/3 `NONLINEARIZABLE` on `nats-server` v2.15.3), contrasting with `etcd` v3.7.4 (`--wal-dir`, 3/3 `PASS`, 0 B dropped).
+
 ## Faults Fuss can inject
 
 ### Network faults
@@ -223,7 +228,7 @@ Limits, stated plainly:
 - The rqlite fault is a symmetric isolate of `node_0` after that node has reported itself leader. rqlite still advertises one Raft address per node; `per_node_owned` tags the source process, so node 0's outbound heartbeats are refused and nodes 1 and 2 keep talking. There is no pause.
 - The etcd fault is a symmetric isolate of whichever member acknowledged the write. Fuss reads that name from `${dir}/leader_node` when the trigger fires. The member id in the result is the id etcd assigned at startup.
 - A `PASS` means the configured checks passed for the faults exercised in that trial.
-- No new bugs found yet.
+- See [Found in the wild](#found-in-the-wild) for upstream issues surfaced or reproduced with Fuss.
 
 Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill runs this same loop. People pick the promise and approve the check. Verdicts come from Fuss. See [Why the AI never judges](#why-the-ai-never-judges).
 

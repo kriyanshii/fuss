@@ -1208,6 +1208,9 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 	if killedCount == 0 {
 		return "error=" + firstErr.Error()
 	}
+	if firstErr != nil {
+		return fmt.Sprintf("dropped_files=%d dropped_bytes=%d %s error=%s", total.Files, total.Bytes, restartStatus, firstErr.Error())
+	}
 	return fmt.Sprintf("dropped_files=%d dropped_bytes=%d %s", total.Files, total.Bytes, restartStatus)
 }
 

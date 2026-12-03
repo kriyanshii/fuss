@@ -528,8 +528,8 @@ func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
 		}
 
 		detail := y.powerCutNodes(rt, []int{0, 1}, 0)
-		if strings.Contains(detail, "error=") {
-			t.Fatalf("partial multi-node detail = %q", detail)
+		if !strings.Contains(detail, "error=process group") {
+			t.Fatalf("partial multi-node detail = %q; want surfaced drain error", detail)
 		}
 		if !slices.Equal(m0.calls, []string{"freeze", "drop", "unfreeze"}) {
 			t.Fatalf("m0 calls = %v; want [freeze drop unfreeze]", m0.calls)
@@ -546,6 +546,71 @@ func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
 		}
 		if d1 || p1 == 0 || p1 == old1 {
 			t.Fatalf("node 1 stranded after drain timeout: dead=%t old=%d new=%d", d1, old1, p1)
+		}
+	})
+}
+
+func TestKillNodeAlreadyExitedAndExpectedSIGKILL(t *testing.T) {
+	t.Run("kill_node tolerates already-exited process without spurious error", func(t *testing.T) {
+		y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{StopGrace: "20ms"}}}
+		cmd := exec.Command("/bin/sh", "-c", "true")
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		n := &topologyNode{
+			Index:    0,
+			PID:      cmd.Process.Pid,
+			DataDir:  t.TempDir(),
+			cmd:      cmd,
+			waitDone: done,
+			args:     []string{"/bin/sleep", "60"},
+		}
+		rt := &topologyRuntime{Nodes: []*topologyNode{n}}
+		t.Cleanup(func() { _ = y.stopTopology(rt) })
+		go y.watchCmd(rt, n, cmd, done, n.PID)
+		<-done
+
+		detail := y.killNodeLater(nil, rt, 0, 0)
+		if strings.Contains(detail, "error=") {
+			t.Fatalf("killNodeLater on already-exited process returned spurious error: %q", detail)
+		}
+		rt.mu.Lock()
+		dead, pid := rt.Nodes[0].dead, rt.Nodes[0].PID
+		rt.mu.Unlock()
+		if dead || pid == 0 {
+			t.Fatalf("node 0 did not restart after killNodeLater: dead=%t pid=%d", dead, pid)
+		}
+	})
+
+	t.Run("power_cut rejects process that exited before SIGKILL", func(t *testing.T) {
+		y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{CrashFS: true, StopGrace: "20ms"}}}
+		cmd := exec.Command("/bin/sh", "-c", "true")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		n := &topologyNode{
+			Index:    0,
+			PID:      cmd.Process.Pid,
+			DataDir:  t.TempDir(),
+			cmd:      cmd,
+			waitDone: done,
+			args:     []string{"/bin/sleep", "60"},
+		}
+		fake := &fakeCrashFS{}
+		rt := &topologyRuntime{Nodes: []*topologyNode{n}, crashMounts: []nodeCrashFS{fake}}
+		t.Cleanup(func() { _ = y.stopTopology(rt) })
+		go y.watchCmd(rt, n, cmd, done, n.PID)
+		<-done
+
+		detail := y.powerCutNode(rt, 0, 0)
+		if !strings.Contains(detail, "error=") {
+			t.Fatalf("power_cut on already-exited node = %q; want error", detail)
+		}
+		if !slices.Equal(fake.calls, []string{"freeze", "unfreeze"}) {
+			t.Fatalf("mount calls = %v; want [freeze unfreeze]", fake.calls)
 		}
 	})
 }

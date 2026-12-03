@@ -274,7 +274,7 @@ Do not write into the target's data dir. Fuss does not. The demo server is
 
 ## In CI
 
-Other repos can call this composite action from a workflow. Pin the release—`kriyanshii/fuss@v0.6.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
+Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v0.6.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
 
 ```yaml
     - uses: kriyanshii/fuss@v0.6.0

@@ -25,6 +25,9 @@ func kill(cmd *exec.Cmd) error {
 // diedOfKill reports whether a waited-for process was ended by SIGKILL.
 // Signal succeeding is not proof: an exited but unreaped process accepts it.
 func diedOfKill(cmd *exec.Cmd) bool {
+	if cmd == nil || cmd.ProcessState == nil {
+		return false
+	}
 	ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus)
 	return ok && ws.Signaled() && ws.Signal() == syscall.SIGKILL
 }

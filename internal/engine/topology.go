@@ -369,31 +369,39 @@ func portRangesOverlap(a, b, n int) bool {
 	return a <= b2 && b <= a2
 }
 
-// freePort asks the kernel for an ephemeral port and remembers it for this
-// process. Two topologies started together therefore do not receive the same
-// port after the listener is closed.
-func freePort() (int, error) {
+// freePort asks the kernel for an ephemeral port, remembers it for this
+// process, and returns the bound probe listener so callers can hold the port
+// until proxies have bound their own listeners.
+func freePort() (int, net.Listener, error) {
 	reservedPortMu.Lock()
 	defer reservedPortMu.Unlock()
 	var last error
 	for try := 0; try < 64; try++ {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		p := ln.Addr().(*net.TCPAddr).Port
-		ln.Close()
 		if _, ok := reservedPorts[p]; ok {
+			_ = ln.Close()
 			last = fmt.Errorf("port %d already reserved", p)
 			continue
 		}
 		reservedPorts[p] = struct{}{}
-		return p, nil
+		return p, ln, nil
 	}
 	if last == nil {
 		last = fmt.Errorf("no free port")
 	}
-	return 0, last
+	return 0, nil, last
+}
+
+func closeListeners(lns []net.Listener) {
+	for _, ln := range lns {
+		if ln != nil {
+			_ = ln.Close()
+		}
+	}
 }
 
 func validPortName(name string) bool {
@@ -411,14 +419,14 @@ func validPortName(name string) bool {
 	return true
 }
 
-func (y *YAMLAdapter) allocateNodePorts(n int) ([]int, map[string][]int, error) {
+func (y *YAMLAdapter) allocateNodePorts(n int) ([]int, map[string][]int, []net.Listener, error) {
 	seen := map[string]bool{}
 	for _, name := range y.cfg.Topology.Ports.Names {
 		if !validPortName(name) {
-			return nil, nil, fmt.Errorf("topology.ports.names: invalid name %q", name)
+			return nil, nil, nil, fmt.Errorf("topology.ports.names: invalid name %q", name)
 		}
 		if seen[name] {
-			return nil, nil, fmt.Errorf("topology.ports.names: duplicate %q", name)
+			return nil, nil, nil, fmt.Errorf("topology.ports.names: duplicate %q", name)
 		}
 		seen[name] = true
 	}
@@ -427,33 +435,42 @@ func (y *YAMLAdapter) allocateNodePorts(n int) ([]int, map[string][]int, error) 
 	for _, name := range y.cfg.Topology.Ports.Names {
 		named[name] = make([]int, n)
 	}
+	var held []net.Listener
 	for i := 0; i < n; i++ {
-		p, err := y.onePort(n, i, 0)
+		p, ln, err := y.onePort(n, i, 0)
 		if err != nil {
-			return nil, nil, err
+			closeListeners(held)
+			return nil, nil, nil, err
+		}
+		if ln != nil {
+			held = append(held, ln)
 		}
 		legacy[i] = p
 		for slot, name := range y.cfg.Topology.Ports.Names {
-			p, err := y.onePort(n, i, slot+1)
+			p, ln, err := y.onePort(n, i, slot+1)
 			if err != nil {
-				return nil, nil, err
+				closeListeners(held)
+				return nil, nil, nil, err
+			}
+			if ln != nil {
+				held = append(held, ln)
 			}
 			named[name][i] = p
 		}
 	}
-	return legacy, named, nil
+	return legacy, named, held, nil
 }
 
-func (y *YAMLAdapter) onePort(n, i, slot int) (int, error) {
+func (y *YAMLAdapter) onePort(n, i, slot int) (int, net.Listener, error) {
 	base := y.cfg.Topology.Ports.Base
 	if base == 0 {
-		p, err := freePort()
+		p, ln, err := freePort()
 		if err != nil {
-			return 0, fmt.Errorf("topology: free port: %w", err)
+			return 0, nil, fmt.Errorf("topology: free port: %w", err)
 		}
-		return p, nil
+		return p, ln, nil
 	}
-	return base + n*slot + i, nil
+	return base + n*slot + i, nil, nil
 }
 
 func setNodePortVars(vars map[string]string, port int, named map[string][]int, i int) {
@@ -494,10 +511,15 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 		return nil, fmt.Errorf("topology.start is required when topology.nodes > 0")
 	}
 	n := topo.Nodes
-	ports, namedPorts, err := y.allocateNodePorts(n)
+	ports, namedPorts, heldListeners, err := y.allocateNodePorts(n)
 	if err != nil {
 		return nil, err
 	}
+	releaseHeldPorts := func() {
+		closeListeners(heldListeners)
+		heldListeners = nil
+	}
+	defer releaseHeldPorts()
 
 	rt := &topologyRuntime{Nodes: make([]*topologyNode, n), ProxyMode: topo.ProxyMode, log: log, NamedPorts: namedPorts}
 	t.Data()["topology"] = rt
@@ -620,10 +642,11 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 		for i := 0; i < n; i++ {
 			p := topo.Ports.ClientBase + i
 			if topo.Ports.ClientBase == 0 {
-				fp, err := freePort()
+				fp, ln, err := freePort()
 				if err != nil {
 					return nil, fmt.Errorf("topology: free client port: %w", err)
 				}
+				heldListeners = append(heldListeners, ln)
 				p = fp
 			}
 			clientPorts[i] = p
@@ -645,6 +668,9 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 	}
 	rt.PeerAddrs = peerAddrs
 	rt.NodeProxies = nodeProxies
+	// Release probe listeners right before spawning nodes, now that every
+	// proxy listener has bound its own port.
+	releaseHeldPorts()
 
 	var mu sync.Mutex
 	var wg sync.WaitGroup

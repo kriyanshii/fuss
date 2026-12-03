@@ -190,14 +190,12 @@ func TestCrashFSTeardownOnReadyTimeout(t *testing.T) {
 
 func TestCrashFSTeardownOnInterrupt(t *testing.T) {
 	requireFuseDevice(t)
-	tmp := t.TempDir()
-	t.Setenv("TMPDIR", tmp)
 	const scenario = `
 name: interrupt
 topology:
   nodes: 1
   crash_fs: true
-  start: ["/bin/sh", "-c", 'printf "%s" "$$" > "${dir}/pid"; exec sleep 60']
+  start: ["/bin/sh", "-c", 'printf "%s" "$$" > "${dir}/pid.tmp" && mv "${dir}/pid.tmp" "${dir}/pid"; exec sleep 60']
   ready: {file: "${dir}/pid"}
   stop_grace: 20ms
 nemesis:
@@ -207,48 +205,63 @@ nemesis:
   actions: [{type: power_cut, target: "0"}]
 `
 	bin := buildFuss(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, bin, "-target-config", writeYAML(t, scenario), "-target", "/bin/sh")
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+	cfgPath := writeYAML(t, scenario)
+	cases := []struct {
+		name     string
+		sig      syscall.Signal
+		wantCode int
+	}{
+		{"SIGTERM", syscall.SIGTERM, 143},
+		{"SIGINT", syscall.SIGINT, 130},
 	}
-	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
-	var nodePID int
-	for ctx.Err() == nil {
-		markers, err := filepath.Glob(filepath.Join(tmp, "fuss-interrupt-*", "pid"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(markers) == 1 {
-			b, err := os.ReadFile(markers[0])
-			if err == nil {
-				nodePID, _ = strconv.Atoi(string(b))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, bin, "-target-config", cfgPath, "-target", "/bin/sh")
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
 			}
-			if nodePID > 0 {
-				break
+			defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
+			var nodePID int
+			for ctx.Err() == nil {
+				markers, err := filepath.Glob(filepath.Join(tmp, "fuss-interrupt-*", "pid"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(markers) == 1 {
+					b, err := os.ReadFile(markers[0])
+					if err == nil {
+						nodePID, _ = strconv.Atoi(string(b))
+					}
+					if nodePID > 0 {
+						break
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
 			}
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	if nodePID == 0 {
-		t.Fatal("topology never started")
-	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	var exit *exec.ExitError
-	if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != 143 {
-		t.Fatalf("Fuss SIGTERM returned %v; want exit 143", err)
-	}
-	if alive, zombie := inspectProc(nodePID); alive || zombie {
-		t.Fatalf("node %d still present after SIGTERM", nodePID)
-	}
-	assertNoCrashMounts(t, tmp)
-	paths, err := filepath.Glob(filepath.Join(tmp, "fuss-interrupt-*"))
-	if err != nil || len(paths) != 0 {
-		t.Fatalf("retained interrupted trial: %v, %v", paths, err)
+			if nodePID == 0 {
+				t.Fatal("topology never started")
+			}
+			if err := cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatal(err)
+			}
+			var exit *exec.ExitError
+			if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != tc.wantCode {
+				t.Fatalf("Fuss %s returned %v; want exit %d", tc.name, err, tc.wantCode)
+			}
+			if alive, zombie := inspectProc(nodePID); alive || zombie {
+				t.Fatalf("node %d still present after %s", nodePID, tc.name)
+			}
+			assertNoCrashMounts(t, tmp)
+			paths, err := filepath.Glob(filepath.Join(tmp, "fuss-interrupt-*"))
+			if err != nil || len(paths) != 0 {
+				t.Fatalf("retained interrupted trial: %v, %v", paths, err)
+			}
+		})
 	}
 }
 
@@ -261,7 +274,7 @@ name: interrupt-ready
 topology:
   nodes: 1
   crash_fs: true
-  start: ["/bin/sh", "-c", 'printf "%s" "$$" > "${dir}/started_pid"; exec sleep 60']
+  start: ["/bin/sh", "-c", 'printf "%s" "$$" > "${dir}/started_pid.tmp" && mv "${dir}/started_pid.tmp" "${dir}/started_pid"; exec sleep 60']
   ready:
     file: "${dir}/never_ready"
     timeout: 60s

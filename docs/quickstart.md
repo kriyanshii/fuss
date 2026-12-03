@@ -5,7 +5,7 @@ Point fuss at your binary, a 3-node YAML file, and a seed. The same seed replays
 ## Install
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.6.0
+go install github.com/kriyanshii/fuss@v0.7.0
 ```
 
 Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
@@ -125,7 +125,7 @@ Workers alternate transfers and snapshot reads. After the quiet period, Fuss rea
 
 ## GitHub Actions
 
-`kriyanshii/fuss@v0.6.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repositories (Rust, C++, Python) do not need a Go toolchain. When pinned to a branch or commit SHA (or if a release asset is unavailable), the action falls back to `go build`.
+`kriyanshii/fuss@v0.7.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repositories (Rust, C++, Python) do not need a Go toolchain. When pinned to a branch or commit SHA (or if a release asset is unavailable), the action falls back to `go build`.
 
 `action.yml` inputs are `config` (required), `seed` (default `"1"`), `n` (default `"10"`), `target` (optional; passed as `-target`), `expected-verdict` (default `PASS`), and `version` (optional `v*` release tag override). The action runs `-target-config`, `-seed`, `-n`, and `-json`. Exit 2 or 3 fails the step. Any trial `verdict` other than `expected-verdict` fails it too.
 
@@ -139,7 +139,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kriyanshii/fuss@v0.6.0
+      - uses: kriyanshii/fuss@v0.7.0
         with:
           config: fuss.yaml
           seed: "1"

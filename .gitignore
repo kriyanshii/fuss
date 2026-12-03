@@ -31,3 +31,4 @@ PROJECT_CONTEXT.md
 /notes/*-prediction.md
 /notes/*-prediction-*.md
 notes/runs/
+dist/

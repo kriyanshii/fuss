@@ -1,0 +1,55 @@
+name: netsy-baseline
+binary:
+  default: netsy
+topology:
+  nodes: 3
+  data_dir: "${dir}/node${i}"
+  client_via_proxy: true
+  ports:
+    base: 0
+    client_base: 0
+    names: [election, health]
+  proxy_mode: per_node_owned
+  peers:
+    via_proxy: true
+  start:
+    - /bin/sh
+    - ./examples/netsy/start-node.sh
+    - "${binary}"
+    - "${dir}"
+    - "${i}"
+    - "${data_dir}"
+    - "${port}"
+    - "${client_port}"
+    - "${client_proxy}"
+    - "${port_election}"
+    - "${port_health}"
+    - "${node_proxy_addr_0}"
+    - "${node_proxy_addr_1}"
+    - "${node_proxy_addr_2}"
+  ready:
+    command: [curl, -fsS, --max-time, "1", "http://127.0.0.1:${port_health}/health"]
+    contains: healthy
+    timeout: 60s
+  stop_grace: 3s
+nemesis:
+  warmup: 4s
+  duration: 8s
+  interval: 8s
+  quiet_period: 6s
+  # Keep the workload active with a schedule that never impairs a link.
+  actions: [{type: heal_all}]
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 20
+  keyspace: 2
+  timeout: 2s
+  targets: "${client_addrs}"
+  exec:
+    command: &etcd_op ["/bin/sh", "./examples/netsy/etcd-op.sh", "${dir}", "${target}", "${op}", "${key}", "${value}", "${old}"]
+    cas: *etcd_op
+check:
+  porcupine: {timeout: 20s}
+  set: {}
+  eventually_available: {min_ok: 5}

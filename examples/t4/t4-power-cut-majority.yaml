@@ -1,0 +1,58 @@
+name: t4-power-cut-majority
+binary:
+  default: t4
+topology:
+  nodes: 3
+  crash_fs: true
+  data_dir: "${dir}/node${i}"
+  client_via_proxy: true
+  ports:
+    base: 0
+    names: [metrics]
+  start:
+    - /bin/sh
+    - -euc
+    - |
+      test -n "$FUSS_T4_GCS_ENDPOINT"
+      exec "$1" run --node-id "node-$2" --data-dir "$3" \
+        --listen "127.0.0.1:$4" --peer-listen "127.0.0.1:$5" \
+        --advertise-peer "127.0.0.1:$5" --metrics-addr "127.0.0.1:$6" \
+        --gcs-endpoint "$FUSS_T4_GCS_ENDPOINT" --gcs-bucket fuss-t4 \
+        --gcs-prefix "trials/$(basename "$7")/"
+    - t4-start
+    - "${binary}"
+    - "${i}"
+    - "${data_dir}"
+    - "${client_port}"
+    - "${port}"
+    - "${port_metrics}"
+    - "${dir}"
+  ready:
+    command: ["/bin/sh", "-ec", 'etcdctl --endpoints="$1" --command-timeout=2s get fuss-ready --consistency=l >/dev/null && echo READY', ready, "127.0.0.1:${client_port}"]
+    contains: READY
+    timeout: 90s
+  stop_grace: 3s
+nemesis:
+  warmup: 8s
+  duration: 1s
+  interval: 1s
+  quiet_period: 60s
+  actions:
+    - {type: power_cut, scope: majority, restart_delay: 2s}
+workload:
+  driver: exec_op
+  workers: 3
+  rate: 12
+  keyspace: 2
+  timeout: 3s
+  targets: "${client_addrs}"
+  exec:
+    command: ["/bin/sh", examples/t4/op.sh, "${target}", "${op}", "${key}", "${value}"]
+check:
+  porcupine: {timeout: 20s}
+  set: {}
+  eventually_available: {min_ok: 5}
+properties:
+  sometimes:
+    - name: fault_action_fired_power_cut
+      fault_action_fired: {action: power_cut}

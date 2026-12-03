@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -49,6 +50,9 @@ type replayBundle struct {
 	Cut            bundleCut    `json:"cut"`
 	Read           bundleRead   `json:"read"`
 	Verdict        string       `json:"verdict"`
+	Minimized      bool         `json:"minimized,omitempty"`
+	NoKill         bool         `json:"no_kill,omitempty"`
+	CheckReason    string       `json:"check_reason,omitempty"`
 }
 
 type bundleTarget struct {
@@ -92,6 +96,9 @@ type bundleRead struct {
 
 type replayFacts struct {
 	Verdict        string
+	Minimized      bool
+	NoKill         bool
+	CheckReason    string
 	Ack            bundleAck
 	Cut            bundleCut
 	Read           bundleRead
@@ -227,11 +234,11 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 	var nemesis []NemesisEvent
 	var hist []history.OpRecord
 	var porcupineHTML []byte
-	verdict := ""
+	verdict, reason := "", ""
 	hasNemesis := false
 	hasHistory := false
 	if result != nil {
-		verdict = result.verdict
+		verdict, reason = result.verdict, result.reason
 		cut = cutFromEvidence(result.isolate)
 		if result.check != nil {
 			if s, ok := result.check["out"].(string); ok {
@@ -256,6 +263,7 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 	sum, _ := fileSHA256(binaryPath)
 	return replayFacts{
 		Verdict:        verdict,
+		CheckReason:    reason,
 		Ack:            ack,
 		Cut:            cut,
 		Read:           read,
@@ -316,10 +324,13 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 			N:        1,
 			Scenario: "scenario.yaml",
 		},
-		Ack:     facts.Ack,
-		Cut:     facts.Cut,
-		Read:    facts.Read,
-		Verdict: facts.Verdict,
+		Ack:         facts.Ack,
+		Cut:         facts.Cut,
+		Read:        facts.Read,
+		Verdict:     facts.Verdict,
+		Minimized:   facts.Minimized,
+		NoKill:      facts.NoKill,
+		CheckReason: facts.CheckReason,
 	}
 	body, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
@@ -445,6 +456,12 @@ func loadReplayBundle(dir string) (*replayBundle, error) {
 // pinNode requires the same node index. Otherwise the scenario isolates the
 // elected leader, and a different index still matches when that index was the leader.
 func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
+	if want.Minimized {
+		if got.Verdict != want.Verdict || got.CheckReason != want.CheckReason {
+			return fmt.Errorf("verdict %s (%s), bundle %s (%s)", got.Verdict, got.CheckReason, want.Verdict, want.CheckReason)
+		}
+		return nil
+	}
 	var problems []string
 	if got.Verdict != want.Verdict {
 		problems = append(problems, fmt.Sprintf("verdict %s, bundle %s", got.Verdict, want.Verdict))
@@ -536,6 +553,10 @@ func printReplayReport(want *replayBundle, got *replayFacts, pinNode bool) {
 	if got.Version != "" && got.Version != want.Target.Version {
 		fmt.Printf("replay: this_target_version=%s\n", got.Version)
 	}
+	if want.Minimized {
+		fmt.Printf("verdict: %s\n", got.Verdict)
+		return
+	}
 	fmt.Printf("ack: key=%s\n", got.Ack.Key)
 	cut := got.Cut
 	if cut.LeaderID == "" {
@@ -568,7 +589,7 @@ func openReplayBundle(dir string) (*replayBundle, error) {
 	return b, nil
 }
 
-func replaySavedBundle(dir string, json bool) int {
+func replaySavedBundle(dir, targetFlag string, json bool) int {
 	b, err := openReplayBundle(dir)
 	if err != nil {
 		fatal(err)
@@ -578,11 +599,19 @@ func replaySavedBundle(dir string, json bool) int {
 	if err != nil {
 		fatal(err)
 	}
+	if b.Minimized && adapter.nemesisActive() {
+		events, err := loadNemesisEvents(dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fuss:", err)
+			return exitSetup
+		}
+		adapter.replaySchedule = &events
+	}
 	jsonOut = json
 	bundleRun.want = b
 	bundleRun.got = nil
 	bundleRun.pinNode = adapter.isolatePinsNode()
-	return runAdapter(adapter, "", b.Seed, 1, true, "")
+	return runAdapter(adapter, targetFlag, b.Seed, 1, !b.NoKill, "")
 }
 
 // shrinkableFaults is the event list ddmin may delete. The trailing recovery
@@ -620,6 +649,7 @@ type shrinkInput struct {
 	seed         int64
 	verdict      string
 	faults       []NemesisEvent
+	noKill       bool
 }
 
 func loadNemesisEvents(dir string) ([]NemesisEvent, error) {
@@ -670,14 +700,18 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts int, json bool) int
 	if b.Verdict == "" || b.Verdict == "PASS" {
 		fatal(fmt.Errorf("shrink bundle: verdict %q is not a failure", b.Verdict))
 	}
-	events, err := loadNemesisEvents(dir)
-	if err != nil {
-		fatal(err)
-	}
 	scenario := filepath.Join(dir, "scenario.yaml")
 	adapter, err := LoadYAMLTarget(scenario)
 	if err != nil {
 		fatal(err)
+	}
+	var events []NemesisEvent
+	if adapter.nemesisActive() || !b.Minimized {
+		events, err = loadNemesisEvents(dir)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "fuss:", err)
+			return exitSetup
+		}
 	}
 	if err := adapter.checkCrashFSSupport(); err != nil {
 		fmt.Fprintln(os.Stderr, "fuss:", err)
@@ -698,29 +732,64 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts int, json bool) int
 		seed:         b.Seed,
 		verdict:      b.Verdict,
 		faults:       shrinkableFaults(events),
+		noKill:       b.NoKill,
 	}
 	if in.targetName == "" {
 		in.targetName = adapter.Name()
 	}
-	rep, err := executeShrink(in, attempts, func(events []NemesisEvent) (string, shrinkObservation, error) {
-		return adapter.runShrinkTrial(b.Seed, bin, events)
+	return withTrialSignals(func(ctx context.Context) int {
+		rep, err := executeShrink(in, attempts, func(events []NemesisEvent) (string, shrinkObservation, error) {
+			return adapter.runShrinkTrial(ctx, b.Seed, bin, !b.NoKill, events)
+		})
+		if err != nil {
+			if ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "fuss: shrink: %s\n", err)
+			}
+			return exitFail
+		}
+		printShrinkReport(rep)
+		return exitPass
 	})
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "fuss: shrink: %s\n", err)
-		return exitFail
-	}
-	printShrinkReport(rep)
-	return exitPass
 }
 
-func (y *YAMLAdapter) runShrinkTrial(seed int64, bin string, events []NemesisEvent) (string, shrinkObservation, error) {
-	cp := append([]NemesisEvent(nil), events...)
-	y.replaySchedule = &cp
-	defer func() { y.replaySchedule = nil }()
-	result, err := runAdapterTrial(y, seed, bin, true)
-	if result != nil && result.dir != "" && err != nil && !result.unmountFailed {
-		os.RemoveAll(result.dir)
+func autoShrinkTrial(ctx context.Context, y *YAMLAdapter, bin string, seed int64, result *adapterTrialResult, attempts int, doKill bool) (map[string]any, error) {
+	out := filepath.Join(result.dir, "minimized")
+	in := shrinkInput{
+		out:          out,
+		scenarioPath: y.path,
+		binaryPath:   bin,
+		targetName:   y.Name(),
+		seed:         seed,
+		verdict:      result.verdict,
+		faults:       shrinkableFaults(result.nemesis),
+		noKill:       !doKill,
 	}
+	rep, err := executeShrink(in, attempts, func(events []NemesisEvent) (string, shrinkObservation, error) {
+		verdict, obs, err := y.runShrinkTrial(ctx, seed, bin, doKill, events)
+		if obs.facts.CheckReason != result.reason {
+			verdict = ""
+		}
+		return verdict, obs, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'" }
+	return map[string]any{
+		"seed":    seed,
+		"bundle":  rep.out,
+		"command": "fuss -replay-bundle " + quote(rep.out) + " -target " + quote(bin),
+		"before":  rep.before,
+		"after":   rep.after,
+		"trials":  rep.trials,
+	}, nil
+}
+
+func (y *YAMLAdapter) runShrinkTrial(ctx context.Context, seed int64, bin string, doKill bool, events []NemesisEvent) (string, shrinkObservation, error) {
+	candidate := *y
+	cp := append([]NemesisEvent(nil), events...)
+	candidate.replaySchedule = &cp
+	result, err := runAdapterTrialContext(ctx, &candidate, seed, bin, doKill)
 	if err != nil {
 		return "", shrinkObservation{}, err
 	}
@@ -737,6 +806,8 @@ func executeShrink(in shrinkInput, attempts int, run func([]NemesisEvent) (strin
 	if err != nil {
 		return shrinkReport{}, err
 	}
+	obs.facts.Minimized = true
+	obs.facts.NoKill = in.noKill
 	if err := writeReplayBundle(in.out, in.scenarioPath, in.binaryPath, in.targetName, in.seed, obs.facts); err != nil {
 		return shrinkReport{}, err
 	}
@@ -824,6 +895,9 @@ func shrinkTry(events []NemesisEvent, attempts int, verdict string, run func([]N
 		ran++
 		if err != nil {
 			dropShrinkDir(obs)
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return false, last, ran, err
+			}
 			runErr = err
 			continue
 		}

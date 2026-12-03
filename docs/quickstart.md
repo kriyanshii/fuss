@@ -77,6 +77,10 @@ fuss -target-config=fuss.yaml -n=5 -seed=1 -save-failed-bundle ./runs
 
 `-target-config` is the file. `-seed` is the first seed (default 1) and `-n` is how many seeds to run from there. `-save-failed-bundle` writes each non-PASS seed to `./runs/seed-<N>/`. `-target /path/to/your-binary` overrides `binary` when the program is not on `PATH`.
 
+Use `-jobs=4` to run up to four seeds concurrently. The default is one job. Trial results are printed in seed order either way. Use ephemeral topology ports (`base: 0` and `client_base: 0`) for parallel topologies. Trials that need the same fixed ports take turns.
+
+Use `-auto-shrink` to minimize the first correctness failure in seed order. Fuss writes the minimized bundle under `minimized/` in that trial's retained directory and prints a replay command in the summary. The original run still exits with its failure status. Use `-shrink-attempts` to set the number of replays per candidate schedule.
+
 | Exit | Meaning |
 | --- | --- |
 | 0 | Every trial verdict is `PASS`, and every sometimes property met `min_hits`. |

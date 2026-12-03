@@ -283,7 +283,7 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 	t.Data()["history"] = log
 	t.Data()["workload_targets"] = targets
 	client := &http.Client{Timeout: spec.timeout}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	var wg sync.WaitGroup
 	interval := time.Duration(float64(time.Second) / spec.Rate)
 	if interval <= 0 {
@@ -1068,7 +1068,7 @@ func (y *YAMLAdapter) finalBankReads(t *BaseTrial) {
 	base := y.workloadVars(t, rt)
 	reads := make([]history.OpRecord, 0, len(targets))
 	for _, target := range targets {
-		op := y.cfg.Workload.runBankOp(context.Background(), base, log, history.OpRecord{
+		op := y.cfg.Workload.runBankOp(t.Context(), base, log, history.OpRecord{
 			Op: history.OpReadAll, Target: target,
 		})
 		reads = append(reads, op)
@@ -1137,7 +1137,7 @@ func (y *YAMLAdapter) readBack(t *BaseTrial, log *history.Log, targets []string)
 	var obs []history.Observation
 	for _, key := range keys {
 		for _, target := range targets {
-			ctx, cancel := context.WithTimeout(context.Background(), y.cfg.Workload.timeout)
+			ctx, cancel := context.WithTimeout(t.Context(), y.cfg.Workload.timeout)
 			call := log.Now()
 			status, got, absent, version := y.doOp(ctx, base, client, history.OpGet, key, "", "", target, 0, 0)
 			cancel()

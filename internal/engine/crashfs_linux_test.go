@@ -220,31 +220,32 @@ nemesis:
 			t.Setenv("TMPDIR", tmp)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, bin, "-target-config", cfgPath, "-target", "/bin/sh")
+			cmd := exec.CommandContext(ctx, bin, "-target-config", cfgPath, "-target", "/bin/sh", "-jobs=2", "-n=3")
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
 			defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
-			var nodePID int
+			var nodes []int
 			for ctx.Err() == nil {
 				markers, err := filepath.Glob(filepath.Join(tmp, "fuss-interrupt-*", "pid"))
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(markers) == 1 {
-					b, err := os.ReadFile(markers[0])
-					if err == nil {
-						nodePID, _ = strconv.Atoi(string(b))
+				if len(markers) == 2 {
+					for _, marker := range markers {
+						nodePID, err := strconv.Atoi(string(readTestFile(t, marker)))
+						if err != nil || nodePID <= 0 {
+							t.Fatalf("invalid PID in %s: %d, %v", marker, nodePID, err)
+						}
+						nodes = append(nodes, nodePID)
 					}
-					if nodePID > 0 {
-						break
-					}
+					break
 				}
-				time.Sleep(5 * time.Millisecond)
+				waitTrial(ctx, 5*time.Millisecond)
 			}
-			if nodePID == 0 {
-				t.Fatal("topology never started")
+			if len(nodes) != 2 {
+				t.Fatal("two crashfs topologies never mounted and started together")
 			}
 			if err := cmd.Process.Signal(tc.sig); err != nil {
 				t.Fatal(err)
@@ -253,8 +254,10 @@ nemesis:
 			if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != tc.wantCode {
 				t.Fatalf("Fuss %s returned %v; want exit %d", tc.name, err, tc.wantCode)
 			}
-			if alive, zombie := inspectProc(nodePID); alive || zombie {
-				t.Fatalf("node %d still present after %s", nodePID, tc.name)
+			for _, pid := range nodes {
+				if alive, zombie := inspectProc(pid); alive || zombie {
+					t.Fatalf("node %d still present after %s", pid, tc.name)
+				}
 			}
 			assertNoCrashMounts(t, tmp)
 			paths, err := filepath.Glob(filepath.Join(tmp, "fuss-interrupt-*"))

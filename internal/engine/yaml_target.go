@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -108,7 +109,7 @@ func (y *YAMLAdapter) Start(at AdapterTrial, log *os.File) (*exec.Cmd, error) {
 	}
 	vars := y.vars(t, "")
 	args := y.startArgs(t)
-	cmd := exec.Command(t.BinaryPath(), args...)
+	cmd := trialCommand(t.Context(), t.BinaryPath(), args...)
 	cmd.Stdout = log
 	cmd.Stderr = log
 	y.applyEnv(cmd, vars)
@@ -124,18 +125,28 @@ func (y *YAMLAdapter) Start(at AdapterTrial, log *os.File) (*exec.Cmd, error) {
 	}
 	h := y.healthSpec(t)
 	if h.URL != "" {
-		if err := waitYAMLHTTP(h, vars, parseYAMLDuration(h.Timeout, 5*time.Second)); err != nil {
-			cmd.Process.Kill()
-			cmd.Wait()
+		if err := waitYAMLHTTPContext(t.Context(), h, vars, parseYAMLDuration(h.Timeout, 5*time.Second)); err != nil {
+			_ = kill(cmd)
+			_ = waitTrialCommand(cmd)
 			return nil, err
 		}
 	}
 	if workload, _ := t.Data()["workload"].(bool); workload && y.cfg.Workload.HTTP.URL != "" {
-		go y.putUntilDead(t)
+		workloadCtx, cancel := context.WithCancel(t.Context())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			y.putUntilDeadContext(workloadCtx, t)
+		}()
+		t.stopWorkload = func() {
+			cancel()
+			<-done
+		}
 		if y.cfg.Workload.WaitFirstAck {
 			if err := waitFirstAck(t, 15*time.Second); err != nil {
-				cmd.Process.Kill()
-				cmd.Wait()
+				t.stopWorkload()
+				_ = kill(cmd)
+				_ = waitTrialCommand(cmd)
 				return nil, err
 			}
 		}
@@ -154,7 +165,9 @@ func (y *YAMLAdapter) startSteps(t *BaseTrial, log *os.File) (*exec.Cmd, error) 
 		}
 		if st.Delay != "" {
 			// Validated non-empty at load; zero only if empty (skipped above).
-			time.Sleep(mustYAMLDuration(st.Delay))
+			if !waitTrial(t.Context(), mustYAMLDuration(st.Delay)) {
+				return nil, t.Context().Err()
+			}
 		}
 		args := y.expandSlice(st.Command, vars)
 		if len(args) == 0 {
@@ -163,7 +176,7 @@ func (y *YAMLAdapter) startSteps(t *BaseTrial, log *os.File) (*exec.Cmd, error) 
 			}
 			return nil, fmt.Errorf("step %q: empty command", st.Name)
 		}
-		cmd := exec.Command(args[0], args[1:]...)
+		cmd := trialCommand(t.Context(), args[0], args[1:]...)
 		cmd.Stdout = log
 		cmd.Stderr = log
 		y.applyEnv(cmd, vars)
@@ -172,11 +185,14 @@ func (y *YAMLAdapter) startSteps(t *BaseTrial, log *os.File) (*exec.Cmd, error) 
 			if err := cmd.Start(); err != nil {
 				return nil, fmt.Errorf("step %q: %w", st.Name, err)
 			}
-			time.Sleep(d)
+			completed := waitTrial(t.Context(), d)
 			if err := signalNamed(cmd, st.Stop); err != nil {
-				cmd.Process.Kill()
+				_ = kill(cmd)
 			}
-			cmd.Wait()
+			_ = waitTrialCommand(cmd)
+			if !completed {
+				return nil, t.Context().Err()
+			}
 			continue
 		}
 		if st.WaitExit {
@@ -218,9 +234,9 @@ func signalNamed(cmd *exec.Cmd, name string) error {
 	}
 	switch strings.ToUpper(name) {
 	case "", "SIGTERM", "TERM":
-		return cmd.Process.Signal(syscall.SIGTERM)
+		return signalTopologyCmd(cmd, syscall.SIGTERM)
 	case "SIGKILL", "KILL":
-		return cmd.Process.Kill()
+		return kill(cmd)
 	default:
 		return fmt.Errorf("unknown stop signal %q", name)
 	}
@@ -233,18 +249,18 @@ func parseIsolateNode(s string) (int, error) {
 	return strconv.Atoi(strings.TrimPrefix(s, "node_"))
 }
 
-func (y *YAMLAdapter) watchFaultTrigger(t *BaseTrial) error {
+func (y *YAMLAdapter) watchFaultTrigger(ctx context.Context, t *BaseTrial) error {
 	spec := y.cfg.Fault.After.File
 	vars := y.vars(t, "")
 	glob := expandTemplates(spec.Glob, vars)
 	contains := expandTemplates(spec.Contains, vars)
 	poll := parseYAMLDuration(spec.Poll, time.Millisecond)
 	timeout := parseYAMLDuration(spec.Timeout, 30*time.Second)
-	return waitFileContains(glob, contains, poll, timeout)
+	return waitFileContainsContext(ctx, glob, contains, poll, timeout)
 }
 
-func (y *YAMLAdapter) watchIsolate(t *BaseTrial, rt *topologyRuntime) {
-	err := y.watchFaultTrigger(t)
+func (y *YAMLAdapter) watchIsolate(ctx context.Context, t *BaseTrial, rt *topologyRuntime) {
+	err := y.watchFaultTrigger(ctx, t)
 	vars := y.vars(t, "")
 
 	rt.mu.Lock()
@@ -301,8 +317,8 @@ func (y *YAMLAdapter) isolateTarget(vars map[string]string) (string, error) {
 	return strings.TrimSpace(expandTemplates(y.cfg.Fault.Isolate.Node, vars)), nil
 }
 
-func (y *YAMLAdapter) watchPause(t *BaseTrial, rt *topologyRuntime) {
-	err := y.watchFaultTrigger(t)
+func (y *YAMLAdapter) watchPause(ctx context.Context, t *BaseTrial, rt *topologyRuntime) {
+	err := y.watchFaultTrigger(ctx, t)
 	vars := y.vars(t, "")
 
 	rt.mu.Lock()
@@ -339,7 +355,7 @@ func (y *YAMLAdapter) pauseNode(rt *topologyRuntime, nodeIdx int) {
 	if n == nil || n.cmd == nil || n.cmd.Process == nil {
 		return
 	}
-	if err := n.cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+	if err := signalTopologyCmd(n.cmd, syscall.SIGSTOP); err != nil {
 		return
 	}
 	rt.mu.Lock()
@@ -533,7 +549,7 @@ func (rt *topologyRuntime) unknownOnCutLink() bool {
 }
 
 // checkIsolate returns a non-empty Verdict when the isolate fault cannot be proven.
-func (y *YAMLAdapter) checkIsolate(rt *topologyRuntime) CheckResult {
+func (y *YAMLAdapter) checkIsolate(ctx context.Context, rt *topologyRuntime) CheckResult {
 	wait := parseYAMLDuration(y.cfg.Fault.After.File.Timeout, 30*time.Second) + 2*time.Second
 	deadline := time.Now().Add(wait)
 	for {
@@ -569,7 +585,9 @@ func (y *YAMLAdapter) checkIsolate(rt *topologyRuntime) CheckResult {
 				Problems: []error{fmt.Errorf("fault.isolate: trigger did not fire")},
 			}
 		}
-		time.Sleep(10 * time.Millisecond)
+		if !waitTrial(ctx, 10*time.Millisecond) {
+			return CheckResult{}
+		}
 	}
 	obsDeadline := time.Now().Add(2 * time.Second)
 	for {
@@ -590,12 +608,14 @@ func (y *YAMLAdapter) checkIsolate(rt *topologyRuntime) CheckResult {
 				Problems: []error{fmt.Errorf("fault.isolate: no link closed or refused after cut")},
 			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		if !waitTrial(ctx, 20*time.Millisecond) {
+			return CheckResult{}
+		}
 	}
 }
 
 // checkPause returns a non-empty Verdict when the pause fault cannot be proven.
-func (y *YAMLAdapter) checkPause(rt *topologyRuntime) CheckResult {
+func (y *YAMLAdapter) checkPause(ctx context.Context, rt *topologyRuntime) CheckResult {
 	wait := parseYAMLDuration(y.cfg.Fault.After.File.Timeout, 30*time.Second) + 2*time.Second
 	deadline := time.Now().Add(wait)
 	for {
@@ -621,10 +641,16 @@ func (y *YAMLAdapter) checkPause(rt *topologyRuntime) CheckResult {
 				Problems: []error{fmt.Errorf("fault.pause: trigger did not pause a node")},
 			}
 		}
-		time.Sleep(10 * time.Millisecond)
+		if !waitTrial(ctx, 10*time.Millisecond) {
+			return CheckResult{}
+		}
 	}
 }
 func waitYAMLHTTP(h yamlHTTP, vars map[string]string, d time.Duration) error {
+	return waitYAMLHTTPContext(context.Background(), h, vars, d)
+}
+
+func waitYAMLHTTPContext(ctx context.Context, h yamlHTTP, vars map[string]string, d time.Duration) error {
 	deadline := time.Now().Add(d)
 	method := h.Method
 	if method == "" {
@@ -633,7 +659,7 @@ func waitYAMLHTTP(h yamlHTTP, vars map[string]string, d time.Duration) error {
 	url := expandTemplates(h.URL, vars)
 	client := &http.Client{Timeout: 100 * time.Millisecond}
 	for time.Now().Before(deadline) {
-		req, err := http.NewRequest(method, url, nil)
+		req, err := http.NewRequestWithContext(ctx, method, url, nil)
 		if err != nil {
 			return err
 		}
@@ -644,12 +670,18 @@ func waitYAMLHTTP(h yamlHTTP, vars map[string]string, d time.Duration) error {
 				return nil
 			}
 		}
-		time.Sleep(20 * time.Millisecond)
+		if !waitTrial(ctx, 20*time.Millisecond) {
+			return ctx.Err()
+		}
 	}
 	return fmt.Errorf("health %s %s did not succeed in %v", method, url, d)
 }
 
 func (y *YAMLAdapter) putUntilDead(t *BaseTrial) {
+	y.putUntilDeadContext(t.Context(), t)
+}
+
+func (y *YAMLAdapter) putUntilDeadContext(ctx context.Context, t *BaseTrial) {
 	h := y.cfg.Workload.HTTP
 	to := parseYAMLDuration(h.Timeout, 100*time.Millisecond)
 	client := &http.Client{Timeout: to}
@@ -665,7 +697,7 @@ func (y *YAMLAdapter) putUntilDead(t *BaseTrial) {
 		vars := y.vars(t, strconv.Itoa(n))
 		url := expandTemplates(h.URL, vars)
 		body := expandTemplates(h.Body, vars)
-		req, err := http.NewRequest(method, url, strings.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, method, url, strings.NewReader(body))
 		if err != nil {
 			return
 		}
@@ -804,7 +836,7 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 			}
 		}
 		if y.cfg.Fault.Isolate.active() {
-			if cr := y.checkIsolate(rt); cr.Verdict != "" {
+			if cr := y.checkIsolate(t.Context(), rt); cr.Verdict != "" {
 				// The scenario's own UNKNOWN (failed read, wrong leader, cut
 				// file missing) names the reason. A legal or illegal history
 				// does not override a cut Fuss could not prove: the experiment
@@ -820,7 +852,7 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 			}
 		}
 		if y.cfg.Fault.Pause.active() {
-			if cr := y.checkPause(rt); cr.Verdict != "" {
+			if cr := y.checkPause(t.Context(), rt); cr.Verdict != "" {
 				return cr
 			}
 		}
@@ -864,7 +896,9 @@ func (y *YAMLAdapter) runAfterSteps(t *BaseTrial, steps []yamlStep) error {
 	defer log.Close()
 	for _, st := range steps {
 		if st.Delay != "" {
-			time.Sleep(mustYAMLDuration(st.Delay))
+			if !waitTrial(t.Context(), mustYAMLDuration(st.Delay)) {
+				return t.Context().Err()
+			}
 		}
 		args := y.expandSlice(st.Command, vars)
 		if len(args) == 0 {
@@ -873,7 +907,7 @@ func (y *YAMLAdapter) runAfterSteps(t *BaseTrial, steps []yamlStep) error {
 			}
 			return fmt.Errorf("step %q: empty command", st.Name)
 		}
-		cmd := exec.Command(args[0], args[1:]...)
+		cmd := trialCommand(t.Context(), args[0], args[1:]...)
 		cmd.Stdout = log
 		cmd.Stderr = log
 		y.applyEnv(cmd, vars)
@@ -881,9 +915,12 @@ func (y *YAMLAdapter) runAfterSteps(t *BaseTrial, steps []yamlStep) error {
 			if err := cmd.Start(); err != nil {
 				return err
 			}
-			time.Sleep(parseYAMLDuration(st.RunFor, time.Second))
+			completed := waitTrial(t.Context(), parseYAMLDuration(st.RunFor, time.Second))
 			_ = signalNamed(cmd, st.Stop)
-			cmd.Wait()
+			_ = waitTrialCommand(cmd)
+			if !completed {
+				return t.Context().Err()
+			}
 			continue
 		}
 		to := parseYAMLDuration(st.Timeout, stepTimeout)
@@ -926,10 +963,16 @@ func (y *YAMLAdapter) evalRules(t *BaseTrial, c yamlCheck, publish bool) CheckRe
 	}
 	if len(c.Command.Command) > 0 {
 		args := y.expandSlice(c.Command.Command, vars)
-		cmd := exec.Command(args[0], args[1:]...)
+		cmd := trialCommand(t.Context(), args[0], args[1:]...)
 		y.applyEnv(cmd, vars)
-		out, err := cmd.CombinedOutput()
-		s := string(out)
+		var output strings.Builder
+		cmd.Stdout, cmd.Stderr = &output, &output
+		err := cmd.Start()
+		if err == nil {
+			err = waitTrialCommand(cmd)
+		}
+		out := output.String()
+		s := out
 		name := c.Command.As
 		if name == "" {
 			name = "stdout"
@@ -1148,8 +1191,8 @@ func (y *YAMLAdapter) checkAcks(t *BaseTrial) CheckResult {
 		}
 		defer func() {
 			if cmd.Process != nil {
-				cmd.Process.Kill()
-				cmd.Wait()
+				_ = kill(cmd)
+				_ = waitTrialCommand(cmd)
 			}
 		}()
 	}
@@ -1169,7 +1212,7 @@ func (y *YAMLAdapter) checkAcks(t *BaseTrial) CheckResult {
 		vars := y.vars(t, "")
 		vars["key"] = key
 		url := expandTemplates(h.URL, vars)
-		req, err := http.NewRequest(method, url, nil)
+		req, err := http.NewRequestWithContext(t.Context(), method, url, nil)
 		if err != nil {
 			problems = append(problems, err)
 			continue
@@ -1214,7 +1257,9 @@ func waitFirstAck(t *BaseTrial, d time.Duration) error {
 		if strings.Contains(t.RecordContent(), "ack ") {
 			return nil
 		}
-		time.Sleep(5 * time.Millisecond)
+		if !waitTrial(t.Context(), 5*time.Millisecond) {
+			return t.Context().Err()
+		}
 	}
 	return fmt.Errorf("no PUT returned 200")
 }
@@ -1244,17 +1289,23 @@ func (y *YAMLAdapter) WaitBeforeKill(at AdapterTrial, seed int64) (time.Duration
 	}
 	vars := y.vars(t, "")
 	start := time.Now()
-	if err := waitFileContains(expandTemplates(spec.Glob, vars), expandTemplates(spec.Contains, vars), parseYAMLDuration(spec.Poll, time.Millisecond), parseYAMLDuration(spec.Timeout, 30*time.Second)); err != nil {
+	if err := waitFileContainsContext(t.Context(), expandTemplates(spec.Glob, vars), expandTemplates(spec.Contains, vars), parseYAMLDuration(spec.Poll, time.Millisecond), parseYAMLDuration(spec.Timeout, 30*time.Second)); err != nil {
 		return time.Since(start), true, err
 	}
 	if spec.OffsetMS > 0 {
 		off := rand.New(rand.NewSource(seed)).Intn(spec.OffsetMS + 1)
-		time.Sleep(time.Duration(off) * time.Millisecond)
+		if !waitTrial(t.Context(), time.Duration(off)*time.Millisecond) {
+			return time.Since(start), true, t.Context().Err()
+		}
 	}
 	return time.Since(start), true, nil
 }
 
 func waitFileContains(glob, needle string, poll, timeout time.Duration) error {
+	return waitFileContainsContext(context.Background(), glob, needle, poll, timeout)
+}
+
+func waitFileContainsContext(ctx context.Context, glob, needle string, poll, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		matches, _ := filepath.Glob(glob)
@@ -1267,7 +1318,9 @@ func waitFileContains(glob, needle string, poll, timeout time.Duration) error {
 				return nil
 			}
 		}
-		time.Sleep(poll)
+		if !waitTrial(ctx, poll) {
+			return ctx.Err()
+		}
 	}
 	return fmt.Errorf("no file matching %q contained %q in %v", glob, needle, timeout)
 }

@@ -39,6 +39,9 @@ func TestCLIRejectsInvalidFlags(t *testing.T) {
 		want string
 	}{
 		{"unknown flag", []string{"-bogus"}, "flag provided but not defined"},
+		{"zero jobs", []string{"-jobs=0"}, "-jobs must be at least 1"},
+		{"auto shrink fake", []string{"-adapter=fake", "-auto-shrink"}, "needs a YAML target"},
+		{"auto shrink replay", []string{"-replay-bundle", "saved", "-auto-shrink"}, "requires a live YAML trial run"},
 		{"save and replay", []string{"-save-bundle", "out", "-replay-bundle", "saved"}, "cannot be set together"},
 		{"save and shrink", []string{"-save-bundle", "out", "-shrink-bundle", "saved"}, "cannot be combined"},
 		{"save multiple seeds", []string{"-save-bundle", "out", "-n", "2"}, "-n must be 1"},

@@ -100,7 +100,7 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 		}
 		defer stop()
 	}
-	quietStart, quietEnd := scheduleNemesis(spec.warmup, spec.duration, spec.interval, spec.quiet, fires, func(i int) {
+	quietStart, quietEnd := scheduleNemesis(t.Context(), spec.warmup, spec.duration, spec.interval, spec.quiet, fires, func(i int) {
 		if i < 0 || i >= len(picks) {
 			return
 		}
@@ -113,6 +113,9 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 		}
 		y.nemesisReady(t, rt)
 	})
+	if err := t.Context().Err(); err != nil {
+		return err
+	}
 	startNS := quietStart.Sub(origin).Nanoseconds()
 	endNS := quietEnd.Sub(origin).Nanoseconds()
 	if startNS < 0 {
@@ -252,7 +255,7 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 	}
 	spec := y.cfg.Nemesis
 	windowEnd := spec.warmup + spec.duration
-	quietStart, quietEnd := scheduleFixedNemesis(origin, windowEnd, spec.quiet, shrinkableFaults(events), func(ev NemesisEvent) {
+	quietStart, quietEnd := scheduleFixedNemesis(t.Context(), origin, windowEnd, spec.quiet, shrinkableFaults(events), func(ev NemesisEvent) {
 		y.replayNemesisEvent(t, rt, ev, rng, origin)
 	}, func() {
 		y.nemesisRecover(t, rt, origin)
@@ -262,6 +265,9 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 		}
 		y.nemesisReady(t, rt)
 	})
+	if err := t.Context().Err(); err != nil {
+		return err
+	}
 	startNS := quietStart.Sub(origin).Nanoseconds()
 	endNS := quietEnd.Sub(origin).Nanoseconds()
 	if startNS < 0 {
@@ -1016,8 +1022,16 @@ func (y *YAMLAdapter) nemesisRecover(t *BaseTrial, rt *topologyRuntime, origin t
 		}
 	}
 	rt.mu.Unlock()
+	var ctxDone <-chan struct{}
+	if t != nil && t.Context() != nil {
+		ctxDone = t.Context().Done()
+	}
 	for _, done := range pending {
-		<-done
+		select {
+		case <-ctxDone:
+			return
+		case <-done:
+		}
 	}
 	detail := "recovery"
 	if notes != "" {
@@ -1041,7 +1055,7 @@ func (y *YAMLAdapter) nemesisUnpauseAll(rt *topologyRuntime) {
 	}
 	rt.mu.Unlock()
 	for _, cmd := range cmds {
-		_ = cmd.Process.Signal(syscall.SIGCONT)
+		_ = signalTopologyCmd(cmd, syscall.SIGCONT)
 	}
 }
 
@@ -1249,7 +1263,7 @@ func (y *YAMLAdapter) pauseNodeFor(rt *topologyRuntime, idx int, d time.Duration
 	gen := n.pauseGen
 	n.paused = true
 	rt.mu.Unlock()
-	if err := cmd.Process.Signal(syscall.SIGSTOP); err != nil {
+	if err := signalTopologyCmd(cmd, syscall.SIGSTOP); err != nil {
 		rt.mu.Lock()
 		if n.pauseGen == gen {
 			n.paused = false

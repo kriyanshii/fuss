@@ -10,12 +10,12 @@ How a checker can report a pass that the history does not support: [Three ways c
 
 Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md).
 
-### v0.6.0
+### v0.7.0
 
-- **Rootless Linux `power_cut` durability testing (`topology.crash_fs: true`):** Per-node FUSE simulated page cache (`internal/crashfs/`) buffers unsynced writes and truncations in memory until `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`, freezes mutating handlers while killing and draining process groups, and discards unsynced state on cut. Supports `scope: single` (default), `majority` (`floor(N/2)+1`), and `all` (simultaneous cluster outage), with exact target-set `-shrink-bundle` replay.
-- **Native `resp_kv` & `min_ok`:** Zero-dependency Redis RESP2 driver (`SET`/`GET`, `info_on_error_contains`) and `eventually_available` `min_ok` (total quiet-window successes alongside or instead of consecutive streak `n`).
-- **Zero-Go GitHub Actions (`kriyanshii/fuss@v0.6.0`):** Automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repos (Rust, C++, Python) need no Go toolchain (with automatic `go build` fallback on branches/SHAs).
-- Includes `-shrink-bundle <dir>`, versioned compare-and-set (`vcas`), and the `bank` workload (`history.CheckBank`).
+- **Parallel multi-seed runner (`-jobs N`, default `1`):** Runs up to `N` seeds concurrently with identical per-seed RNG derivation and deterministic seed-ordered output. Ephemeral topology ports (`base: 0`, `client_base: 0`) are reserved per trial and released after teardown, fixed-port configs serialize automatically, and `SIGINT`/`SIGTERM` cleanly tears down all active topologies and FUSE mounts (exiting `128 + sig`).
+- **Automatic shrinking (`-auto-shrink`, default `false`):** Delta-debugs the first correctness failure in seed order (capped to one failing seed under `-jobs > 1`), saves the minimized bundle under `<trial-dir>/minimized/`, and prints a `-replay-bundle` reproducer command in the summary without masking the original failure verdict or exit code.
+- **Default process-group teardown (`Setpgid: true`):** Every Unix topology node starts in its own process group (`-pgid` `SIGTERM` with `SIGKILL` fallback and process-group drain) so shell wrappers and backgrounded child processes cannot leak as orphans, backed by per-trial leftover process auditing.
+- Builds on v0.6.0: rootless Linux `power_cut` durability testing (`topology.crash_fs: true`, `scope: single|majority|all`), native `resp_kv` and `min_ok`, `-shrink-bundle <dir>`, `vcas`, `bank` (`history.CheckBank`), and zero-Go GitHub Actions (`kriyanshii/fuss@v0.7.0`).
 
 ## Zero-root, CI-native fault injection
 
@@ -133,13 +133,13 @@ See the [verdict reference](docs/verdicts.md) for meanings, reason codes, preced
 ## Quick example
 
 ```bash
-# Run 5 seeded trials and save bundles only for failing seeds
-./fuss -target-config examples/hraftd/hraftd.yaml -n 5 -seed 1 -save-failed-bundle ./runs/hraftd
+# Run 5 seeded trials in parallel, save failing bundles, and auto-shrink the first correctness failure
+./fuss -target-config examples/hraftd/hraftd.yaml -n 5 -seed 1 -jobs 4 -auto-shrink -save-failed-bundle ./runs/hraftd
 
 # Inspect any failing seed's Porcupine timeline
 open ./runs/hraftd/seed-1/porcupine.html
 
-# Replay a saved bundle
+# Replay a saved or minimized bundle
 ./fuss -replay-bundle ./runs/hraftd/seed-1
 ```
 
@@ -235,7 +235,7 @@ Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill r
 ## Five minutes
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.6.0
+go install github.com/kriyanshii/fuss@v0.7.0
 ```
 
 Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
@@ -279,10 +279,10 @@ Do not write into the target's data dir. Fuss does not. The demo server is
 
 ## In CI
 
-Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v0.6.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
+Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v0.7.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
 
 ```yaml
-    - uses: kriyanshii/fuss@v0.6.0
+    - uses: kriyanshii/fuss@v0.7.0
       with:
         config: path/to/your.yaml
         target: ./your-binary

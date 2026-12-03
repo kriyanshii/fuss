@@ -24,7 +24,11 @@ type procTracker struct {
 	procs map[int]*trackedProc
 }
 
-var trialProcs = &procTracker{procs: map[int]*trackedProc{}}
+var trialProcs = newProcTracker()
+
+func newProcTracker() *procTracker {
+	return &procTracker{procs: map[int]*trackedProc{}}
+}
 
 func trackProc(cmd *exec.Cmd) {
 	if cmd == nil || cmd.Process == nil {
@@ -82,16 +86,23 @@ func (p *procTracker) tracked(pid int) bool {
 // The goroutine blocked in Cmd.Wait reaps it. fatal calls this before exit
 // so a restarted node is not left running.
 func reapTrackedProcs() {
-	trialProcs.mu.Lock()
+	trialProcs.reap()
+}
+
+func (p *procTracker) reap() {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
 	var cmds []*exec.Cmd
-	for _, tp := range trialProcs.procs {
+	for _, tp := range p.procs {
 		if tp != nil && !tp.waited && tp.cmd != nil && tp.cmd.Process != nil {
 			cmds = append(cmds, tp.cmd)
 		}
 	}
-	trialProcs.mu.Unlock()
+	p.mu.Unlock()
 	for _, cmd := range cmds {
-		_ = cmd.Process.Signal(syscall.SIGKILL)
+		_ = kill(cmd)
 	}
 }
 
@@ -104,7 +115,11 @@ func guardControlProcs() {
 // procAudit reports tracked processes that are still running (stranded) or
 // have exited without Wait (zombie).
 func procAudit() error {
-	stranded, zombies := leftoverProcs()
+	return trialProcs.audit()
+}
+
+func (p *procTracker) audit() error {
+	stranded, zombies := p.leftover()
 	if len(stranded) == 0 && len(zombies) == 0 {
 		return nil
 	}
@@ -112,15 +127,22 @@ func procAudit() error {
 }
 
 func leftoverProcs() (stranded, zombies []int) {
-	trialProcs.mu.Lock()
+	return trialProcs.leftover()
+}
+
+func (p *procTracker) leftover() (stranded, zombies []int) {
+	if p == nil {
+		return nil, nil
+	}
+	p.mu.Lock()
 	var pids []int
-	for pid, tp := range trialProcs.procs {
+	for pid, tp := range p.procs {
 		if tp == nil || tp.waited {
 			continue
 		}
 		pids = append(pids, pid)
 	}
-	trialProcs.mu.Unlock()
+	p.mu.Unlock()
 	for _, pid := range pids {
 		alive, zombie := inspectProc(pid)
 		if zombie {

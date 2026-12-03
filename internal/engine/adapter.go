@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
@@ -59,13 +60,15 @@ type AdapterStatus interface {
 
 // BaseTrial is a standard implementation of AdapterTrial.
 type BaseTrial struct {
-	seed       int64
-	runID      string
-	dir        string
-	home       string
-	record     string
-	binaryPath string
-	data       map[string]interface{}
+	seed         int64
+	runID        string
+	dir          string
+	home         string
+	record       string
+	binaryPath   string
+	data         map[string]interface{}
+	ctx          context.Context
+	stopWorkload func()
 }
 
 func NewBaseTrial(seed int64, dir, binaryPath, prefix string) *BaseTrial {
@@ -77,9 +80,11 @@ func NewBaseTrial(seed int64, dir, binaryPath, prefix string) *BaseTrial {
 		record:     filepath.Join(dir, "runs.txt"),
 		binaryPath: binaryPath,
 		data:       make(map[string]interface{}),
+		ctx:        context.Background(),
 	}
 }
 
+func (t *BaseTrial) Context() context.Context     { return t.ctx }
 func (t *BaseTrial) Seed() int64                  { return t.seed }
 func (t *BaseTrial) RunID() string                { return t.runID }
 func (t *BaseTrial) Dir() string                  { return t.dir }

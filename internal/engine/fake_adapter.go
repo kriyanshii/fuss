@@ -65,7 +65,7 @@ func (f *FakeAdapter) Start(at AdapterTrial, log *os.File) (*exec.Cmd, error) {
 		t.RunID(), t.Record(),
 		t.RunID(), t.Record(), t.RunID(), markerPath)
 
-	cmd := exec.Command("/bin/sh", "-c", script)
+	cmd := trialCommand(t.Context(), "/bin/sh", "-c", script)
 	cmd.Stdout = log
 	cmd.Stderr = log
 

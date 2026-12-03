@@ -43,6 +43,8 @@ func Main(args []string) int {
 
 	seed := fs.Int64("seed", 1, "first seed; the same seed replays the same run")
 	n := fs.Int("n", 1, "number of seeds to run, starting at -seed")
+	jobs := fs.Int("jobs", 1, "maximum number of concurrent seed trials")
+	autoShrink := fs.Bool("auto-shrink", false, "shrink the first YAML correctness failure in seed order")
 	doKill := fs.Bool("kill", true, "kill the target after the seeded delay; false runs to completion for calibration")
 	killAt := fs.String("kill-at", "delay", "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	shape := fs.String("dag", "", "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
@@ -58,6 +60,20 @@ func Main(args []string) int {
 		return exitSetup
 	}
 
+	if *jobs < 1 || *n < 0 {
+		fmt.Fprintln(os.Stderr, "fuss: -jobs must be at least 1 and -n must be nonnegative")
+		return exitSetup
+	}
+	if *autoShrink && (*shrinkBundle != "" || *replayBundlePath != "" || *control != "" || (*targetConfig == "" && *adapterName == "")) {
+		fmt.Fprintln(os.Stderr, "fuss: -auto-shrink requires a live YAML trial run")
+		return exitSetup
+	}
+	if *autoShrink && *shrinkAttempts < 1 {
+		fmt.Fprintln(os.Stderr, "fuss: -shrink-attempts must be at least 1")
+		return exitSetup
+	}
+	options := runOptions{jobs: *jobs, autoShrink: *autoShrink, shrinkAttempts: *shrinkAttempts}
+
 	if err := validateBundleFlags(*saveBundle, *saveFailedBundle, *replayBundlePath, *shrinkBundle, *n); err != nil {
 		fatal(err)
 	}
@@ -71,13 +87,12 @@ func Main(args []string) int {
 		if *targetConfig != "" || *adapterName != "" {
 			fatal(fmt.Errorf("-replay-bundle loads the scenario from the bundle"))
 		}
-		return replaySavedBundle(*replayBundlePath, *jsonFlag)
+		return replaySavedBundle(*replayBundlePath, *target, *jsonFlag)
 	}
 	if *exportEDN != "" && *n != 1 {
 		fatal(fmt.Errorf("-export-edn records one seed; -n must be 1"))
 	}
-	bundleRun.saveDir = *saveBundle
-	bundleRun.failedDir = *saveFailedBundle
+	bundleRun = bundleCLI{saveDir: *saveBundle, failedDir: *saveFailedBundle}
 	exportEDNPath = *exportEDN
 
 	if *targetConfig != "" && *adapterName != "" {
@@ -89,7 +104,7 @@ func Main(args []string) int {
 			fatal(err)
 		}
 		jsonOut = *jsonFlag
-		return runAdapter(adapter, *target, *seed, *n, *doKill, *control)
+		return runAdapter(adapter, *target, *seed, *n, *doKill, *control, options)
 	}
 	if *adapterName != "" {
 		exampleYAML := filepath.Join("examples", *adapterName, *adapterName+".yaml")
@@ -99,9 +114,9 @@ func Main(args []string) int {
 				fatal(err)
 			}
 			jsonOut = *jsonFlag
-			return runAdapter(adapter, *target, *seed, *n, *doKill, *control)
+			return runAdapter(adapter, *target, *seed, *n, *doKill, *control, options)
 		}
-		return runWithAdapter(*adapterName, *target, *seed, *n, *doKill, *jsonFlag, *control)
+		return runWithAdapter(*adapterName, *target, *seed, *n, *doKill, *jsonFlag, *control, options)
 	}
 
 	if *shape != "" || *killAt != "delay" || *replay != 1 || *queuedOffset != 0 || *measure > 0 {
@@ -174,7 +189,7 @@ func fatal(err error) {
 }
 
 // runWithAdapter runs trials using the new adapter interface and returns a Fuss exit code.
-func runWithAdapter(adapterName, targetFlag string, seed int64, n int, doKill, jsonFlag bool, control string) int {
+func runWithAdapter(adapterName, targetFlag string, seed int64, n int, doKill, jsonFlag bool, control string, options runOptions) int {
 	// Create the adapter
 	var adapter Adapter
 	var err error
@@ -190,12 +205,29 @@ func runWithAdapter(adapterName, targetFlag string, seed int64, n int, doKill, j
 		fatal(err)
 	}
 	jsonOut = jsonFlag
-	return runAdapter(adapter, targetFlag, seed, n, doKill, control)
+	return runAdapter(adapter, targetFlag, seed, n, doKill, control, options)
 }
 
 // runAdapter is the core adapter loop. Tests call it so exit codes can be checked
 // without os.Exit. A control that misses a staged broken state returns 3.
-func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bool, control string) int {
+type runOptions struct {
+	jobs           int
+	autoShrink     bool
+	shrinkAttempts int
+}
+
+func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bool, control string, opts ...runOptions) int {
+	options := runOptions{jobs: 1}
+	if len(opts) > 0 {
+		options = opts[0]
+	}
+	if options.jobs < 1 {
+		options.jobs = 1
+	}
+	if _, yaml := adapter.(*YAMLAdapter); options.autoShrink && !yaml {
+		fmt.Fprintln(os.Stderr, "fuss: -auto-shrink needs a YAML target")
+		return exitSetup
+	}
 	bin, source, err := adapter.ResolveBinary(targetFlag)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "fuss:", err)
@@ -236,7 +268,6 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 
 	scenarioPath := ""
 	var tallies []propertyTally
-	calibration := !doKill
 	if y, ok := adapter.(*YAMLAdapter); ok {
 		scenarioPath = y.path
 		tallies = y.propertyTallies()
@@ -248,14 +279,21 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 		fatal(fmt.Errorf("-save-failed-bundle needs a YAML target"))
 	}
 
-	// Run trials
+	return withTrialSignals(func(ctx context.Context) int {
+		return reportTrials(ctx, adapter, bin, scenarioPath, seed, n, doKill, tallies, options)
+	})
+}
+
+func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string, seed int64, n int, doKill bool, tallies []propertyTally, options runOptions) int {
+	calibration := !doKill
 	failed := 0
 	acks := 0
 	var failedBundles []string
-	for s := seed; s < seed+int64(n); s++ {
-		result, err := runAdapterTrial(adapter, s, bin, doKill)
-		if err != nil {
-			fatal(err)
+	var shrinkSeed int64
+	var shrinkResult *adapterTrialResult
+	err := runTrials(ctx, adapter, bin, seed, n, options.jobs, doKill, func(s int64, result *adapterTrialResult) error {
+		if options.autoShrink && shrinkResult == nil && correctnessFailure(result) {
+			shrinkSeed, shrinkResult = s, result
 		}
 		failedDest := failedBundleSeedDir(bundleRun.failedDir, s, result.verdict)
 		var facts replayFacts
@@ -268,7 +306,7 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 		}
 		if exportEDNPath != "" {
 			if err := writeEDNFile(exportEDNPath, facts); err != nil {
-				fatal(err)
+				return err
 			}
 		}
 		acks += result.acks
@@ -337,31 +375,51 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 
 		if bundleRun.saveDir != "" {
 			if err := missingReplayAck(facts); err != nil {
-				fatal(err)
+				return err
 			}
 			if err := writeReplayBundle(bundleRun.saveDir, scenarioPath, bin, adapter.Name(), s, facts); err != nil {
-				fatal(err)
+				return err
 			}
 			// target.log is removed with the trial dir on PASS, so copy it first.
 			if err := copyTrialLog(bundleRun.saveDir, result.dir); err != nil {
-				fatal(err)
+				return err
 			}
 		}
 		if failedDest != "" {
 			if err := missingReplayAck(facts); err != nil {
-				fatal(err)
+				return err
 			}
 			if err := writeReplayBundle(failedDest, scenarioPath, bin, adapter.Name(), s, facts); err != nil {
-				fatal(err)
+				return err
 			}
 			if err := copyTrialLog(failedDest, result.dir); err != nil {
-				fatal(err)
+				return err
 			}
 			failedBundles = append(failedBundles, failedDest)
 		}
 		if result.verdict == "PASS" && !result.unmountFailed {
 			os.RemoveAll(result.dir)
 		}
+		return nil
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			fmt.Fprintln(os.Stderr, "fuss:", err)
+		}
+		return exitSetup
+	}
+
+	var minimized map[string]any
+	if shrinkResult != nil {
+		var err error
+		minimized, err = autoShrinkTrial(ctx, adapter.(*YAMLAdapter), bin, shrinkSeed, shrinkResult, options.shrinkAttempts, doKill)
+		if err != nil && ctx.Err() == nil {
+			fmt.Fprintf(os.Stderr, "fuss: auto-shrink seed=%d: %v\n", shrinkSeed, err)
+			minimized = map[string]any{"seed": shrinkSeed, "error": err.Error()}
+		}
+	}
+	if ctx.Err() != nil {
+		return exitFail
 	}
 
 	say("%d/%d PASS\n", n-failed, n)
@@ -385,19 +443,14 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 	if len(failedBundles) > 0 {
 		summary["failed_bundles"] = failedBundles
 	}
+	if minimized != nil {
+		summary["auto_shrink"] = minimized
+		if path, ok := minimized["bundle"].(string); ok {
+			say("minimized bundle: %s\n", path)
+			say("reproducer: %s\n", minimized["command"])
+		}
+	}
 	emit(summary)
-	for _, tally := range tallies {
-		if _, skipped := tally.passed(calibration); skipped {
-			fmt.Fprintf(os.Stderr, "SOMETIMES %s skipped (calibration, -kill=false) hits=%d min_hits=%d trials=%d\n", tally.Name, tally.Hits, tally.minHits(), tally.Trials)
-		}
-	}
-	if unmet := unmetSometimes(tallies, calibration); len(unmet) > 0 {
-		for _, u := range unmet {
-			fmt.Fprintf(os.Stderr, "UNMET_SOMETIMES %s hits=%d min_hits=%d trials=%d\n", u.Name, u.Hits, u.minHits(), u.Trials)
-		}
-		return exitFail
-	}
-
 	if bundleRun.want != nil {
 		printReplayReport(bundleRun.want, bundleRun.got, bundleRun.pinNode)
 		if bundleRun.got == nil {
@@ -408,6 +461,18 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 			return exitFail
 		}
 		return exitPass
+	}
+
+	for _, tally := range tallies {
+		if _, skipped := tally.passed(calibration); skipped {
+			fmt.Fprintf(os.Stderr, "SOMETIMES %s skipped (calibration, -kill=false) hits=%d min_hits=%d trials=%d\n", tally.Name, tally.Hits, tally.minHits(), tally.Trials)
+		}
+	}
+	if unmet := unmetSometimes(tallies, calibration); len(unmet) > 0 {
+		for _, u := range unmet {
+			fmt.Fprintf(os.Stderr, "UNMET_SOMETIMES %s hits=%d min_hits=%d trials=%d\n", u.Name, u.Hits, u.minHits(), u.Trials)
+		}
+		return exitFail
 	}
 
 	if failed > 0 {
@@ -486,6 +551,11 @@ func trialRecord(mode string, seed int64, result *adapterTrialResult) map[string
 
 // reapCmd signals cmd and waits until the goroutine blocked in Cmd.Wait returns.
 func reapCmd(cmd *exec.Cmd, done <-chan struct{}) {
+	select {
+	case <-done:
+		return
+	default:
+	}
 	if cmd != nil && cmd.Process != nil {
 		_ = kill(cmd)
 	}
@@ -495,6 +565,15 @@ func reapCmd(cmd *exec.Cmd, done <-chan struct{}) {
 }
 
 func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool) (*adapterTrialResult, error) {
+	return runAdapterTrialContext(context.Background(), adapter, seed, binaryPath, doKill)
+}
+
+func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, binaryPath string, doKill bool) (*adapterTrialResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	dir, err := os.MkdirTemp("", fmt.Sprintf("fuss-%s-%d-", adapter.Name(), seed))
 	if err != nil {
 		return nil, err
@@ -526,6 +605,7 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 	// and does not also draw a kill delay (KillWindow returns 0,0).
 	rng := rand.New(rand.NewSource(seed))
 	if bt, ok := at.(*BaseTrial); ok {
+		bt.ctx = ctx
 		bt.Data()["rng"] = rng
 	}
 	minMS, maxMS := 0, 3000
@@ -539,38 +619,10 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 		result.delay = time.Duration(minMS+rng.Intn(span)) * time.Millisecond
 	}
 
-	// Start target and publish the teardown inputs to the interrupt handler.
 	start := time.Now()
 	y, _ := adapter.(*YAMLAdapter)
-	var cmd *exec.Cmd
-	var rt *topologyRuntime
-	var done chan struct{}
-	started := make(chan struct{})
-	startCtx, cancelStart := context.WithCancel(context.Background())
-	defer cancelStart()
-	if bt, ok := at.(*BaseTrial); ok {
-		bt.Data()["start_ctx"] = startCtx
-	}
-	var interruptWatcher *crashInterruptWatcher
-	if y != nil && y.cfg.Topology.CrashFS {
-		interruptWatcher = watchCrashTrialInterrupt(dir, started, cancelStart, func() error {
-			reapCmd(cmd, done)
-			return y.stopTopology(rt)
-		})
-		defer interruptWatcher.Stop()
-	}
-	func() {
-		defer close(started)
-		defer func() { rt, _ = at.Data()["topology"].(*topologyRuntime) }()
-		cmd, err = adapter.Start(at, log)
-		if err == nil {
-			done = make(chan struct{})
-			go func() {
-				_ = cmd.Wait()
-				close(done)
-			}()
-		}
-	}()
+	cmd, err := adapter.Start(at, log)
+	rt, _ := at.Data()["topology"].(*topologyRuntime)
 	if err != nil {
 		// Preserve the directory if an unmount failed during startup cleanup.
 		keepDir = rt != nil && rt.stopErr != nil
@@ -579,11 +631,27 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 	if rt != nil && y != nil {
 		defer func() {
 			if stopErr := y.stopTopology(rt); stopErr != nil {
+				if ctx.Err() != nil {
+					fmt.Fprintf(os.Stderr, "fuss: interrupt cleanup: %v\n", stopErr)
+				}
 				keepDir = true
 			}
 		}()
 	}
 
+	if bt, ok := at.(*BaseTrial); ok && bt.stopWorkload != nil {
+		defer bt.stopWorkload()
+	}
+
+	done := make(chan struct{})
+	if cmd.ProcessState != nil {
+		close(done)
+	} else {
+		go func() {
+			_ = waitTrialCommand(cmd)
+			close(done)
+		}()
+	}
 	reaped := false
 	defer func() {
 		if !reaped {
@@ -607,12 +675,14 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 	// file wait, calibration still has to reach CheckNamed, so the sleep
 	// is signalled without counting as a killed target.
 	if doKill {
-		if !fileWaited {
-			time.Sleep(result.delay)
+		if !fileWaited && !waitTrial(ctx, result.delay) {
+			return nil, ctx.Err()
 		}
 		result.phase = determinePhase(at)
-		if err := kill(cmd); err == nil {
-			result.killed = true
+		select {
+		case <-done:
+		default:
+			_ = kill(cmd)
 		}
 	} else if fileWaited {
 		if hold, _ := at.Data()["topology_hold"].(bool); hold && cmd.Process != nil {
@@ -620,12 +690,23 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 		}
 	}
 
-	// Wait for completion
-	<-done
-	reaped = true
+	// Wait for completion.
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-done:
+		reaped = true
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	result.took = time.Since(start)
 	result.exit = cmd.ProcessState.ExitCode()
 	result.killed = diedOfKill(cmd)
+
+	if bt, ok := at.(*BaseTrial); ok && bt.stopWorkload != nil {
+		bt.stopWorkload()
+	}
 
 	// Get status
 	st, _ := adapter.Status(at)
@@ -664,16 +745,20 @@ func runAdapterTrial(adapter Adapter, seed int64, binaryPath string, doKill bool
 		result.isolate = rt.isolateEvidence()
 		result.pause = rt.pauseEvidence()
 		result.nemesis, result.nemesisRan = rt.nemesisEvents()
-	}
-	if result.nemesisRan {
-		if err := procAudit(); err != nil {
-			reapTrackedProcs()
-			result.problems = append(result.problems, err)
-			if result.verdict == "PASS" {
-				result.verdict = "UNKNOWN"
-				result.reason = "process_leftover"
+		if result.nemesisRan {
+			if err := rt.auditProcs(); err != nil {
+				rt.reapProcs()
+				result.problems = append(result.problems, err)
+				if result.verdict == "PASS" {
+					result.verdict = "UNKNOWN"
+					result.reason = "process_leftover"
+				}
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		keepDir = result.unmountFailed
+		return nil, err
 	}
 	if cv, ok := at.Data()["check_vals"].(map[string]any); ok && len(cv) > 0 {
 		result.check = cv
@@ -715,4 +800,17 @@ func determinePhase(at AdapterTrial) string {
 		return "after-end"
 	}
 	return "in-progress"
+}
+
+func correctnessFailure(result *adapterTrialResult) bool {
+	switch result.verdict {
+	case "NONLINEARIZABLE", "LOST WRITE":
+		return true
+	case "FAIL":
+		// A bank run with zero successful transfers has insufficient evidence
+		// for a counterexample. An explicit workload or property failure does.
+		return result.reason != "bank_no_transfers" && result.reason != "no_acknowledged_writes"
+	default:
+		return false
+	}
 }

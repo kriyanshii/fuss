@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -152,6 +151,20 @@ func TestDurabilityChecksRequireWritesAndPreserveSafetySummary(t *testing.T) {
 			if text := string(readTestFile(t, filepath.Join(out, "summary.txt"))); !strings.Contains(text, tc.summary) {
 				t.Fatalf("summary = %q", text)
 			}
+			minimized := filepath.Join(out, "minimized")
+			_, err := executeShrink(shrinkInput{
+				out: minimized, scenarioPath: scenario, binaryPath: "/bin/sh",
+				targetName: "durability", seed: 1, verdict: cr.Verdict,
+			}, 1, func([]NemesisEvent) (string, shrinkObservation, error) {
+				return cr.Verdict, shrinkObservation{facts: facts}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := readTestFile(t, filepath.Join(out, "summary.txt"))
+			if got := readTestFile(t, filepath.Join(minimized, "summary.txt")); string(got) != string(want) {
+				t.Fatalf("minimized summary = %q, want %q", got, want)
+			}
 		})
 	}
 }
@@ -160,10 +173,13 @@ type fakeCrashFS struct {
 	calls []string
 }
 
-func (f *fakeCrashFS) Freeze()                    { f.calls = append(f.calls, "freeze") }
-func (f *fakeCrashFS) Unfreeze()                  { f.calls = append(f.calls, "unfreeze") }
-func (f *fakeCrashFS) DropDirty() crashfs.DropStats { f.calls = append(f.calls, "drop"); return crashfs.DropStats{} }
-func (f *fakeCrashFS) Close() error               { f.calls = append(f.calls, "close"); return nil }
+func (f *fakeCrashFS) Freeze()   { f.calls = append(f.calls, "freeze") }
+func (f *fakeCrashFS) Unfreeze() { f.calls = append(f.calls, "unfreeze") }
+func (f *fakeCrashFS) DropDirty() crashfs.DropStats {
+	f.calls = append(f.calls, "drop")
+	return crashfs.DropStats{}
+}
+func (f *fakeCrashFS) Close() error { f.calls = append(f.calls, "close"); return nil }
 
 func TestPowerCutFreezeUnfreezeOnError(t *testing.T) {
 	y := &YAMLAdapter{}
@@ -405,47 +421,6 @@ func TestPowerCutScopeSummaryAndSometimes(t *testing.T) {
 	if !strings.Contains(cr.Summary, "action=power_cut targets=node_0,node_2") ||
 		!strings.Contains(cr.Summary, "scope=majority dropped_files=4 dropped_bytes=128") {
 		t.Fatalf("summary missing scope=majority fields:\n%s", cr.Summary)
-	}
-}
-
-func TestCrashInterruptWatcherPreventsExitRace(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "trial")
-	if err := os.Mkdir(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	signals := make(chan os.Signal, 1)
-	started := make(chan struct{})
-	cancelled := make(chan struct{})
-	var cleaned atomic.Bool
-	var exitCode atomic.Int32
-
-	w := newCrashInterruptWatcher(signals, dir, started, func() {
-		close(cancelled)
-	}, func() error {
-		time.Sleep(25 * time.Millisecond)
-		cleaned.Store(true)
-		return nil
-	}, func(code int) {
-		exitCode.Store(int32(code))
-	})
-
-	signals <- syscall.SIGTERM
-	<-cancelled
-	close(started)
-
-	// Stop must block until the watcher completes cleanup and exitFn(143).
-	w.Stop()
-	if !cleaned.Load() {
-		t.Fatal("Stop returned before interrupt cleanup finished")
-	}
-	if got := exitCode.Load(); got != 143 {
-		t.Fatalf("exit code = %d; want 143", got)
-	}
-	if w.Signal() != syscall.SIGTERM {
-		t.Fatalf("recorded signal = %v; want SIGTERM", w.Signal())
-	}
-	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("trial dir still present after interrupt cleanup: %v", err)
 	}
 }
 

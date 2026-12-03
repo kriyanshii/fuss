@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -15,9 +16,26 @@ var errTimedOut = errors.New("timed out")
 
 // kill sends SIGKILL to the process. A process that already exited is not an error.
 func kill(cmd *exec.Cmd) error {
-	err := cmd.Process.Signal(syscall.SIGKILL)
-	if errors.Is(err, os.ErrProcessDone) {
+	err := signalTopologyCmd(cmd, syscall.SIGKILL)
+	if errors.Is(err, os.ErrProcessDone) || errors.Is(err, syscall.ESRCH) {
 		return nil
+	}
+	return err
+}
+
+// trialCommand cancels a shell and any children in its process group.
+func trialCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return kill(cmd) }
+	cmd.WaitDelay = 250 * time.Millisecond
+	return cmd
+}
+
+func waitTrialCommand(cmd *exec.Cmd) error {
+	err := cmd.Wait()
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
+		_ = kill(cmd)
 	}
 	return err
 }
@@ -99,7 +117,7 @@ func runWithin(cmd *exec.Cmd, timeout time.Duration) error {
 		return err
 	}
 	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
+	go func() { done <- waitTrialCommand(cmd) }()
 	select {
 	case err := <-done:
 		return err

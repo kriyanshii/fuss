@@ -1,0 +1,56 @@
+# `fuss` Roadmap
+
+## Positioning
+
+`fuss` tests your unmodified distributed-systems binaries as normal processes—**no VMs, no Docker, no root**—and gives you a linearizability and durability verdict directly in GitHub Actions.
+
+Our core promise is the complete verification loop:
+1. **Test unmodified binaries** using composable building blocks (network, process, storage, and membership faults).
+2. **Verify real guarantees** (linearizability, durability, liveness) rather than just injecting chaos.
+3. **Replay fault schedules** via `--seed` and emit self-contained failure bundles (`triage.json` + Porcupine counterexamples + correlated logs) built for fast human and AI-agent debugging.
+
+---
+
+## Explicit Non-Goals
+
+To keep `fuss` fast, zero-flake, and dependable in CI, we intentionally do **not** aim to be:
+
+* **A Deterministic Simulation Testing (DST) engine.** `fuss` runs real binaries on the host OS. `--seed` replays the exact fault schedule, not bit-identical OS thread scheduling.
+* **A VM, Docker, or root-dependent runner.** Default `fuss` runs must work out of the box on standard unprivileged GitHub Actions runners (`ubuntu-latest`) and macOS.
+* **A generic fault injector without oracles.** Every fault profile in `fuss` exists to test a verifiable correctness or liveness invariant.
+* **An invasive testing framework.** Teams should never have to rewrite their transport, clock, or storage layers to run `fuss`.
+* **Clock-skew or time-warping hacks.** Go reads clocks via vDSO, so faking time on unmodified binaries requires VMs, ptrace, or root—violating our zero-flake CI constraint.
+
+---
+
+## Architecture Principles
+
+* **4-Way Separation:** `ClusterDriver`, `FaultInjector`, `WorkloadClient`, and `Oracle` remain strictly decoupled.
+* **Strict CI Exit Codes:** `0` = passed, `1` = correctness/liveness violation, `2` = harness/config/environment error.
+* **Zero-Flake Hygiene:** Deterministic readiness checks, ephemeral ports/temp directories, and guaranteed cleanup of child processes, proxies, and FUSE mounts on `SIGINT`/`SIGTERM`.
+
+---
+
+## Milestones
+
+### `v0.8` — Trust, Durability & Agent Triage
+*Goal: Prove `fuss` reliably catches real consensus and durability bugs, and close the 2-minute debug loop.*
+
+* **Planted-Bug CI Suite:** Intentionally broken targets in `fuss`'s own CI—starting with (1) stale read from an isolated old leader and (2) acknowledged write before `fsync` lost under `power_cut`—to continuously prove zero false negatives and zero false positives.
+* **Structured Failure Triage (`#42`):** Emit `triage.json` in every failure bundle (verdict, replay seed/command, offending operations, correlated fault timeline, and node log slices) alongside Porcupine HTML visualizations.
+* **Per-Node Log Attribution:** Prefix or split node stdout/stderr so failure bundles aren't limited to one unlabeled `target.log`.
+* **LazyFS-Style `power_cut` Semantics & Torn Writes (`#43`):** Buffer writes in userspace, flush to backing storage only on `fsync`/`fsyncdir`, drop all unsynced dirty pages on `power_cut`, and simulate torn writes and partial dirty-page flushes in `crashfs`.
+
+### `v0.9` — 15-Minute CI Onboarding & High-Signal Faults
+*Goal: Let any Go team wire their own binary into GitHub Actions in under 15 minutes.*
+
+* **Versioned `fuss.yaml` (`version: 1`) + Promise-to-YAML Skill:** Freeze a clean, declarative schema for cluster topology, fault blocks, workloads, and oracles, paired with an agent skill that turns a repo's stated guarantees into a runnable `fuss.yaml`.
+* **Config-Driven Membership Changes (`run_command`):** First-class nemesis support for invoking a target's own documented node add/remove commands during active traffic and partitions.
+* **CI-Native Packaging:** Out-of-the-box `pr-fast` (~45s) and `nightly-soak` (5–15m) presets, `junit.xml` test reports, GitHub Job Summaries, strict exit codes, and a reusable GitHub Action.
+
+### `v1.0+` — Stable Contract & Deep Exploration
+*Goal: Freeze the v1 contract, grow real-world CI adoption, and expand `fuss` into a universal correctness suite.*
+
+* **SemVer Freeze & Real-World Proof:** Lock `fuss.yaml` v1, CLI flags, and exit codes; validate against 10+ real open-source distributed systems and publish concrete bug case studies.
+* **Statistical Fault-Schedule Shrinking (`#41`):** Automatically bisect long failing schedules down to minimal reproducers using N-retry confirmation.
+* **Expanded Oracle Building Blocks:** First-class checkers for **Queue/Log** (no lost acked messages, ordering), **Lock/Lease** (mutual exclusion, monotonic fencing tokens), and transactional isolation checks over `history.edn`.

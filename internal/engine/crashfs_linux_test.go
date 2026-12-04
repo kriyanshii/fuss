@@ -40,6 +40,7 @@ topology:
     - |
       if [ ! -e "${data_dir}/value" ]; then
         printf volatile > "${data_dir}/value"
+        sync "${data_dir}"
         sleep 60 &
         printf '%s' "$!" > "${dir}/original-child${i}"
       fi
@@ -385,6 +386,15 @@ func TestPowerCutFreezesConcurrentTruncate(t *testing.T) {
 	if got := string(readTestFile(t, syncedPath)); got != "durable" {
 		t.Fatalf("initial synced content = %q; want durable", got)
 	}
+	parent, err := os.Open(filepath.Dir(syncedPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = parent.Sync()
+	parent.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Hammer Open(O_TRUNC) and Truncate(0) concurrently while powerCutNode runs.
 	// Once Freeze() takes effect through Unfreeze(), none of these may mutate the
@@ -473,6 +483,7 @@ topology:
     - |
       if [ ! -e "${data_dir}/value" ]; then
         printf volatile > "${data_dir}/value"
+        sync "${data_dir}"
       fi
       printf '%s' "$$" > "${dir}/pid${i}"
       sleep 60 &

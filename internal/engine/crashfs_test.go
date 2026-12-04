@@ -390,7 +390,26 @@ nemesis:
 func TestPowerCutScopeSummaryAndSometimes(t *testing.T) {
 	ops := []history.OpRecord{
 		{Process: 1, Op: history.OpPut, Key: "k", Value: "v1", Status: history.StatusOK, CallNS: 10, ReturnNS: 20},
-		{Process: 2, Op: history.OpGet, Key: "k", Value: "", Status: history.StatusOK, CallNS: 30, ReturnNS: 40},
+		{Process: 2, Op: history.OpGet, Key: "k", Status: history.StatusOK, CallNS: 30, ReturnNS: 40},
+	}
+	metadata := []NemesisEvent{{Action: "power_cut", Targets: []string{"node_0"}, Details: "dropped_files=0 dropped_bytes=0 dropped_dir_ops=2 restarted"}}
+	result, _ := runCoreChecks(coreSpec{ops: ops, porcupine: true, porcupineTimeout: time.Second, nemesis: metadata})
+	if !faultActionFired(metadata, "power_cut") || !strings.Contains(result.Summary, "dropped_dir_ops=2") {
+		t.Fatalf("metadata-only cut: %s", result.Summary)
+	}
+	out := filepath.Join(t.TempDir(), "bundle")
+	facts := replayFacts{Verdict: result.Verdict, FailureSummary: result.Summary, HasNemesis: true, Nemesis: metadata}
+	if err := writeReplayBundle(out, writeYAML(t, "name: dirsync\n"), "/bin/sh", "dirsync", 1, facts); err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range []string{"nemesis_events.json", "summary.txt"} {
+		if !strings.Contains(string(readTestFile(t, filepath.Join(out, file))), "dropped_dir_ops=2") {
+			t.Fatalf("%s missing directory rollback count", file)
+		}
+	}
+	metadata[0].Details = "dropped_files=0 dropped_bytes=0 error=dropped_dir_ops=2"
+	if faultActionFired(metadata, "power_cut") {
+		t.Fatal("counted rollback counter inside error text")
 	}
 
 	zeroAll := []NemesisEvent{{

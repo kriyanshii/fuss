@@ -35,6 +35,10 @@ func TestMountedCrashFS(t *testing.T) {
 	assertMounted(t, mountDir, true)
 	path := filepath.Join(mountDir, "file")
 	backing := filepath.Join(backingDir, "file")
+	dropFileData := func() DropStats {
+		syncDir(t, mountDir)
+		return mount.DropDirty()
+	}
 
 	t.Run("close discards on power cut", func(t *testing.T) {
 		f := openFile(t, path, os.O_CREATE|os.O_RDWR, 0o600)
@@ -43,7 +47,7 @@ func TestMountedCrashFS(t *testing.T) {
 		checkFile(t, path, "unflushed")
 		checkFile(t, backing, "")
 		closeFile(t, f)
-		if got := mount.DropDirty(); got != (DropStats{Files: 1, Bytes: 9}) {
+		if got := dropFileData(); got != (DropStats{Files: 1, Bytes: 9}) {
 			t.Fatalf("drop = %+v", got)
 		}
 		checkFile(t, path, "")
@@ -56,7 +60,7 @@ func TestMountedCrashFS(t *testing.T) {
 			t.Fatal(err)
 		}
 		closeFile(t, f)
-		if got := mount.DropDirty(); got != (DropStats{}) {
+		if got := dropFileData(); got != (DropStats{}) {
 			t.Fatalf("drop = %+v", got)
 		}
 		checkFile(t, path, "durable")
@@ -70,7 +74,7 @@ func TestMountedCrashFS(t *testing.T) {
 		closeFile(t, f)
 		checkFile(t, path, "\x00\x00\x00")
 		checkFile(t, backing, "durable")
-		if got := mount.DropDirty(); got != (DropStats{Files: 1}) {
+		if got := dropFileData(); got != (DropStats{Files: 1}) {
 			t.Fatalf("drop = %+v", got)
 		}
 		checkFile(t, path, "durable")
@@ -93,11 +97,13 @@ func TestMountedCrashFS(t *testing.T) {
 			t.Fatal(err)
 		}
 		closeFile(t, f)
-		mount.DropDirty()
+		syncDir(t, dir)
+		dropFileData()
 		checkFile(t, newPath, "durable+")
 		if err := os.Remove(newPath); err != nil {
 			t.Fatal(err)
 		}
+		syncDir(t, dir)
 		if _, err := os.Stat(filepath.Join(backingDir, "dir", "new")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("backing after unlink: %v", err)
 		}
@@ -109,7 +115,7 @@ func TestMountedCrashFS(t *testing.T) {
 			writeString(t, f, "sync")
 			checkFile(t, backing, "sync")
 			closeFile(t, f)
-			if got := mount.DropDirty(); got != (DropStats{}) {
+			if got := dropFileData(); got != (DropStats{}) {
 				t.Fatalf("drop = %+v", got)
 			}
 			checkFile(t, path, "sync")
@@ -119,7 +125,7 @@ func TestMountedCrashFS(t *testing.T) {
 			}
 			closeFile(t, f)
 			checkFile(t, path, "s")
-			if got := mount.DropDirty(); got != (DropStats{Files: 1}) {
+			if got := dropFileData(); got != (DropStats{Files: 1}) {
 				t.Fatalf("drop after truncate = %+v", got)
 			}
 			checkFile(t, path, "sync")
@@ -137,7 +143,7 @@ func TestMountedCrashFS(t *testing.T) {
 				}
 			})
 		}
-		mount.DropDirty()
+		dropFileData()
 		writers.Wait()
 		if _, err := f.WriteAt([]byte("late"), 0); !errors.Is(err, syscall.EIO) {
 			t.Fatalf("write from pre-cut handle: %v", err)
@@ -192,7 +198,7 @@ func TestMountedCrashFS(t *testing.T) {
 		if remaining != 0 {
 			t.Fatalf("dirty entries remaining after closing open-unlinked file = %d; want 0", remaining)
 		}
-		if got := mount.DropDirty(); got != (DropStats{}) {
+		if got := dropFileData(); got != (DropStats{}) {
 			t.Fatalf("drop after closing open-unlinked dirty file = %+v; want zero", got)
 		}
 	})
@@ -205,7 +211,7 @@ func TestMountedCrashFS(t *testing.T) {
 		if err := os.Remove(tmp); err != nil {
 			t.Fatal(err)
 		}
-		if got := mount.DropDirty(); got != (DropStats{}) {
+		if got := dropFileData(); got != (DropStats{}) {
 			t.Fatalf("drop after unlink of closed dirty file = %+v; want zero", got)
 		}
 
@@ -226,7 +232,7 @@ func TestMountedCrashFS(t *testing.T) {
 		if err := os.Rename(repl, victim); err != nil {
 			t.Fatal(err)
 		}
-		if got := mount.DropDirty(); got != (DropStats{}) {
+		if got := dropFileData(); got != (DropStats{}) {
 			t.Fatalf("drop after rename overwrite of dirty file = %+v; want zero", got)
 		}
 		checkFile(t, victim, "clean")
@@ -266,7 +272,7 @@ func TestMountedCrashFS(t *testing.T) {
 			t.Fatal(err)
 		}
 		checkFile(t, dst, "dirty-link-data")
-		if got := mount.DropDirty(); got != (DropStats{Files: 1, Bytes: int64(len("dirty-link-data"))}) {
+		if got := dropFileData(); got != (DropStats{Files: 1, Bytes: int64(len("dirty-link-data"))}) {
 			t.Fatalf("drop with remaining hardlink = %+v", got)
 		}
 		checkFile(t, dst, "")
@@ -283,6 +289,7 @@ func TestMountedCrashFS(t *testing.T) {
 			t.Fatal(err)
 		}
 
+		syncDir(t, mountDir)
 		mount.Freeze()
 		if _, err := f.WriteAt([]byte("nope"), 0); !errors.Is(err, syscall.EIO) {
 			t.Fatalf("write while frozen = %v; want EIO", err)

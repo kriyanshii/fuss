@@ -17,8 +17,10 @@ var ErrPowerCutUnsupported = errors.New("crashfs power cuts unsupported")
 // DropStats counts the files with pending mutations and the distinct bytes
 // buffered in their dirty ranges. Size-only changes count as files.
 type DropStats struct {
-	Files int
-	Bytes int64
+	Files  int
+	Bytes  int64
+	DirOps int
+	Err    error
 }
 
 // File identity keeps dirty data with its inode across renames and hard links.
@@ -49,6 +51,7 @@ type pageCache struct {
 	generation uint64
 	dirty      map[fileID]*dirtyFile
 	openCount  map[fileID]int
+	hidden     map[fileID]uint64
 	frozen     bool
 	closed     bool
 }

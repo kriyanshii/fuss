@@ -15,16 +15,29 @@ opens persist the file's ranges and size, then sync the backing file.
 Closing a file leaves its dirty data in the simulated cache. A power cut
 discards that cache and fences mutations from pre-cut descriptors.
 
-Directory and other metadata operations take effect immediately in the
-backing directory and survive a simulated cut. Create leaves a directory
-entry pointing to an empty file until data is synced. Rename preserves the
-source inode's pending writes and replaces the destination immediately.
-Unlink removes the name immediately. A pending buffer follows the inode
-through renames and hard links, so it cannot be replayed into a different
-file at a reused path. Directory syncs go to the backing directory and do
-not sync individual files. The model covers file contents and length.
-Use separate tests for directory-entry loss, torn writes, writeback ordering,
-and backing-device failures.
+Creating a file, directory, symlink or hard link, removing an entry, and
+renaming an entry update the visible namespace immediately. A power cut
+undoes unsynced operations in reverse order. Sync the file to persist its
+contents and sync the containing directory to persist its name. For atomic
+replacement, sync the temporary file, rename it, then sync the parent.
+Directory fsync commits only after the backing directory fsync succeeds.
+
+The undo journal pins affected parents by inode. A private sibling of the
+backing directory holds hard links to removed files and displaced empty
+directories. The backing parent must be writable and on the same filesystem.
+Hard links preserve file identity and later file syncs through other names.
+When moving files between parents, sync both: syncing just the destination
+can leave both names after a cut. Directory moves and exchange renames
+remain atomic in this model and require syncing both parents before they
+commit; syncing only one parent still rolls the move back on a cut. Removing
+an empty directory requires read permission (`0400`) on that directory to
+verify emptiness before stashing it. Clean unmount releases backups and
+leaves the current namespace visible for trial inspection.
+
+`dropped_dir_ops` counts undone namespace operations, including steps in
+chains that cancel out. File and byte counters still describe volatile
+file contents. The model excludes permission rollback, torn writes,
+writeback ordering and backing-device failures.
 
 The FUSE mount opens files with `FOPEN_DIRECT_IO` and disables
 `CAP_DIRECT_IO_ALLOW_MMAP` so the kernel cannot serve stale page-cache data

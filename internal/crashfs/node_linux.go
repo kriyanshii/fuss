@@ -37,6 +37,7 @@ func (m *FS) newNode(root *fs.LoopbackRoot, _ *fs.Inode, _ string, st *syscall.S
 }
 
 func (c *pageCache) overlayAttr(id fileID, attr *fuse.Attr) {
+	attr.Nlink -= min(attr.Nlink, uint32(c.hidden[id]))
 	d := c.dirty[id]
 	if d == nil {
 		return
@@ -50,6 +51,7 @@ func (c *pageCache) overlayAttr(id fileID, attr *fuse.Attr) {
 }
 
 func (c *pageCache) overlayStatx(id fileID, out *fuse.StatxOut) {
+	out.Nlink -= min(out.Nlink, uint32(c.hidden[id]))
 	d := c.dirty[id]
 	if d == nil {
 		return
@@ -66,20 +68,28 @@ func (c *pageCache) overlayStatx(id fileID, out *fuse.StatxOut) {
 	}
 }
 
-func fdNlink(f *os.File) (uint64, error) {
+func (c *pageCache) visibleLinks(f *os.File) (uint64, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return 0, err
 	}
-	return uint64(st.Nlink), nil
+	hidden := c.hidden[fileID{uint64(st.Dev), st.Ino}]
+	if uint64(st.Nlink) <= hidden {
+		return 0, nil
+	}
+	return uint64(st.Nlink) - hidden, nil
 }
 
 func (c *pageCache) evictIfUnlinked(id fileID) {
-	c.maybeEvict(id, fdNlink)
+	c.maybeEvict(id, c.visibleLinks)
+}
+
+func (n *cacheNode) backingPath() string {
+	return filepath.Join(n.RootData.Path, n.Path(n.RootData.RootNode.EmbeddedInode()))
 }
 
 func (n *cacheNode) childID(name string) (fileID, bool) {
-	full := filepath.Join(n.RootData.Path, n.Path(nil), name)
+	full := filepath.Join(n.backingPath(), name)
 	var st unix.Stat_t
 	if err := unix.Lstat(full, &st); err != nil {
 		return fileID{}, false
@@ -149,15 +159,23 @@ func (n *cacheNode) Create(ctx context.Context, name string, flags, mode uint32,
 		return nil, nil, 0, syscall.EIO
 	}
 	// O_EXCL prevents a stale negative lookup from opening a replacement file.
+	j := &n.mount.journal
+	key, err := j.pin(n, name)
+	if err != nil {
+		return nil, nil, 0, fs.ToErrno(err)
+	}
 	child, handle, _, errno := n.LoopbackNode.Create(ctx, name, backingFlags(flags)|syscall.O_EXCL, mode, out)
 	if errno != 0 {
+		j.release(key)
 		return nil, nil, 0, errno
 	}
 	f, errno := c.wrap(ctx, handle, flags)
 	if errno != 0 {
 		_ = n.LoopbackNode.Unlink(ctx, name)
+		j.release(key)
 		return nil, nil, 0, errno
 	}
+	j.ops = append(j.ops, dirOp{to: key})
 	return child, f, fuse.FOPEN_DIRECT_IO, 0
 }
 
@@ -210,25 +228,24 @@ func (n *cacheNode) Statx(ctx context.Context, handle fs.FileHandle, flags uint3
 }
 
 func (n *cacheNode) Link(ctx context.Context, target fs.InodeEmbedder, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	c := &n.mount.cache
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed || ctx.Err() != nil {
-		return nil, syscall.EINTR
-	}
-	if c.frozen {
-		return nil, syscall.EIO
-	}
-	child, errno := n.LoopbackNode.Link(ctx, target, name, out)
-	if errno == 0 {
-		if cn, ok := child.Operations().(*cacheNode); ok {
-			c.overlayAttr(cn.id, &out.Attr)
+	return n.created(ctx, name, func() (*fs.Inode, syscall.Errno) {
+		child, errno := n.LoopbackNode.Link(ctx, target, name, out)
+		if errno == 0 {
+			if cn, ok := child.Operations().(*cacheNode); ok {
+				n.mount.cache.overlayAttr(cn.id, &out.Attr)
+			}
 		}
-	}
-	return child, errno
+		return child, errno
+	})
 }
 
 func (n *cacheNode) Unlink(ctx context.Context, name string) syscall.Errno {
+	return n.remove(ctx, name, false)
+}
+func (n *cacheNode) Rmdir(ctx context.Context, name string) syscall.Errno {
+	return n.remove(ctx, name, true)
+}
+func (n *cacheNode) remove(ctx context.Context, name string, directory bool) syscall.Errno {
 	c := &n.mount.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -238,12 +255,27 @@ func (n *cacheNode) Unlink(ctx context.Context, name string) syscall.Errno {
 	if c.frozen {
 		return syscall.EIO
 	}
-	id, ok := n.childID(name)
-	errno := n.LoopbackNode.Unlink(ctx, name)
-	if errno == 0 && ok {
-		c.evictIfUnlinked(id)
+	j := &n.mount.journal
+	key, err := j.pin(n, name)
+	if err != nil {
+		return fs.ToErrno(err)
 	}
-	return errno
+	op := dirOp{from: key}
+	if err = j.save(n, &op, key, directory); err != nil {
+		j.release(key)
+		_ = j.tidy()
+		return fs.ToErrno(err)
+	}
+	if !directory {
+		if errno := n.LoopbackNode.Unlink(ctx, name); errno != 0 {
+			_ = j.finish(c, op)
+			_ = j.tidy()
+			return errno
+		}
+		c.evictIfUnlinked(op.hidden)
+	}
+	j.ops = append(j.ops, op)
+	return 0
 }
 
 func (n *cacheNode) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
@@ -256,13 +288,83 @@ func (n *cacheNode) Rename(ctx context.Context, name string, newParent fs.InodeE
 	if c.frozen {
 		return syscall.EIO
 	}
-	var dstID fileID
-	var hasDst bool
-	if np, ok := newParent.(*cacheNode); ok {
-		dstID, hasDst = np.childID(newName)
+	np, ok := newParent.(*cacheNode)
+	if !ok || np.mount != n.mount {
+		return syscall.EXDEV
+	}
+	if flags != 0 && flags != unix.RENAME_NOREPLACE && flags != unix.RENAME_EXCHANGE {
+		return syscall.ENOTSUP
+	}
+	srcID, srcExists := n.childID(name)
+	dstID, hasDst := np.childID(newName)
+	if !srcExists {
+		return syscall.ENOENT
+	}
+	if hasDst && flags == unix.RENAME_NOREPLACE {
+		return syscall.EEXIST
+	}
+	if hasDst && srcID == dstID {
+		return 0
+	}
+	j := &n.mount.journal
+	from, err := j.pin(n, name)
+	if err != nil {
+		return fs.ToErrno(err)
+	}
+	to, err := j.pin(np, newName)
+	if err != nil {
+		j.release(from)
+		return fs.ToErrno(err)
+	}
+	op := dirOp{from: from, to: to}
+	op.exchange = flags == unix.RENAME_EXCHANGE
+	info, err := os.Lstat(j.path(from))
+	var source dirOp
+	if err == nil && !op.exchange && from.parent != to.parent && !info.IsDir() {
+		source.from = from
+		err = j.save(n, &source, from, false)
+	}
+	if err == nil && hasDst && !op.exchange {
+		err = j.save(n, &op, to, info.IsDir())
+	}
+	if err != nil {
+		if source.backup != "" {
+			op.from = entry{}
+			_ = j.finish(c, source)
+		}
+		_ = j.finish(c, op)
+		_ = j.tidy()
+		return fs.ToErrno(err)
 	}
 	errno := n.LoopbackNode.Rename(ctx, name, newParent, newName, flags)
-	if errno == 0 && hasDst {
+	if errno != 0 {
+		var restoreErr error
+		if op.backup != "" && op.hidden == (fileID{}) {
+			if err := os.Rename(op.backup, j.path(to)); err != nil {
+				restoreErr = err
+			} else {
+				op.backup = ""
+			}
+		}
+		if source.backup != "" {
+			op.from = entry{}
+			_ = j.finish(c, source)
+		}
+		_ = j.finish(c, op)
+		_ = j.tidy()
+		if restoreErr != nil {
+			return fs.ToErrno(restoreErr)
+		}
+		return errno
+	}
+	if source.backup != "" {
+		op.from = entry{}
+		source.group = j.serial
+		op.group = j.serial
+		j.ops = append(j.ops, source)
+	}
+	j.ops = append(j.ops, op)
+	if hasDst {
 		c.evictIfUnlinked(dstID)
 	}
 	return errno

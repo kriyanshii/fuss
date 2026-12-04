@@ -235,6 +235,24 @@ func formatNemesisSummary(b *strings.Builder, events []NemesisEvent) {
 				if bytes := nemesisDetail(beforeErr, "dropped_bytes"); bytes != "" {
 					fmt.Fprintf(b, " dropped_bytes=%s", bytes)
 				}
+				if ops := nemesisDetail(beforeErr, "dropped_dir_ops"); ops != "" {
+					fmt.Fprintf(b, " dropped_dir_ops=%s", ops)
+				}
+				if hasErr && errDetail != "" {
+					fmt.Fprintf(b, " error=%s", errDetail)
+				}
+			}
+			if ev.Action == "pause_node" {
+				beforeErr, errDetail, hasErr := strings.Cut(ev.Details, "error=")
+				if scope := nemesisDetail(beforeErr, "scope"); scope != "" {
+					fmt.Fprintf(b, " scope=%s", scope)
+				}
+				if dur := nemesisDetail(beforeErr, "pause_duration"); dur != "" {
+					fmt.Fprintf(b, " pause_duration=%s", dur)
+				}
+				if paused := nemesisDetail(beforeErr, "paused"); paused != "" {
+					fmt.Fprintf(b, " paused=%s", paused)
+				}
 				if hasErr && errDetail != "" {
 					fmt.Fprintf(b, " error=%s", errDetail)
 				}
@@ -343,23 +361,37 @@ func isFaultAction(action string) bool {
 	}
 }
 
-func powerCutDroppedFiles(details string) (int, bool) {
+func powerCutCount(details, key string) (int, bool) {
 	beforeErr, _, _ := strings.Cut(details, "error=")
-	raw := nemesisDetail(beforeErr, "dropped_files")
+	raw := nemesisDetail(beforeErr, key)
 	if raw == "" {
 		return 0, false
 	}
-	files, err := strconv.Atoi(raw)
-	if err != nil || files < 0 {
+	count, err := strconv.Atoi(raw)
+	if err != nil || count < 0 {
 		return 0, false
 	}
-	return files, true
+	return count, true
+}
+
+func pauseNodePartialCount(details string) (int, bool) {
+	beforeErr, _, _ := strings.Cut(details, "error=")
+	raw := nemesisDetail(beforeErr, "paused")
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // nemesisActionExecuted is false when the action was skipped or failed before
 // running. It includes power_cut events that cut at least one node and ran
 // DropDirty (recording dropped_files), even when dropped_files == 0 or another
 // target in the same power_cut errored, so summary.txt still records the cut.
+// It also includes multi-node pause_node events that paused at least one node.
 func nemesisActionExecuted(ev NemesisEvent) bool {
 	if ev.Action == "" {
 		return false
@@ -369,10 +401,17 @@ func nemesisActionExecuted(ev NemesisEvent) bool {
 		if len(ev.Targets) == 0 {
 			return false
 		}
-		if _, ok := powerCutDroppedFiles(d); ok {
+		_, filesOK := powerCutCount(d, "dropped_files")
+		_, dirsOK := powerCutCount(d, "dropped_dir_ops")
+		if filesOK || dirsOK {
 			return true
 		}
 		return !strings.Contains(d, "error=")
+	}
+	if ev.Action == "pause_node" {
+		if _, ok := pauseNodePartialCount(d); ok {
+			return true
+		}
 	}
 	if strings.Contains(d, "error=") ||
 		strings.Contains(d, "no peer links") ||
@@ -384,14 +423,15 @@ func nemesisActionExecuted(ev NemesisEvent) bool {
 }
 
 // nemesisActionFired is false when the action was skipped, failed, or was a
-// no-op for SOMETIMES coverage (such as power_cut with dropped_files == 0).
+// no-op for SOMETIMES coverage.
 func nemesisActionFired(ev NemesisEvent) bool {
 	if !nemesisActionExecuted(ev) {
 		return false
 	}
 	if ev.Action == "power_cut" {
-		files, ok := powerCutDroppedFiles(ev.Details)
-		return ok && files > 0
+		files, _ := powerCutCount(ev.Details, "dropped_files")
+		ops, _ := powerCutCount(ev.Details, "dropped_dir_ops")
+		return files > 0 || ops > 0
 	}
 	return true
 }

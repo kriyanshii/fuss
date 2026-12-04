@@ -322,6 +322,20 @@ func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev N
 		rt.recordNemesisAt(origin, when, replayEv)
 		return
 	}
+	if ev.Action == "pause_node" && len(ev.Targets) > 0 {
+		indices, err := parseTargetIndices(ev.Targets, len(rt.Nodes))
+		replayEv := NemesisEvent{
+			Action:  action.Type,
+			Targets: append([]string(nil), ev.Targets...),
+		}
+		if err != nil {
+			replayEv.Details = actionDetails(action, "error="+err.Error())
+		} else {
+			replayEv.Details = actionDetails(action, y.pauseNodesFor(rt, indices, action.pauseFor))
+		}
+		rt.recordNemesis(origin, replayEv)
+		return
+	}
 	y.fireNemesis(t, rt, action, rng, origin)
 }
 
@@ -382,6 +396,23 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 		}
 		if delay, err := time.ParseDuration(nemesisDetail(ev.Details, "restart_delay")); err == nil && delay >= 0 {
 			match.restartDelay = delay
+		}
+	}
+	if ev.Action == "pause_node" {
+		if scope := nemesisDetail(ev.Details, "scope"); scope != "" {
+			match.Scope = scope
+		} else if match.Scope == "" {
+			match.Scope = "single"
+		}
+		if raw := nemesisDetail(ev.Details, "pause_duration"); raw != "" {
+			if dur, err := time.ParseDuration(raw); err == nil && dur > 0 {
+				match.PauseDuration = raw
+				match.pauseFor = dur
+			}
+		}
+		if match.pauseFor <= 0 {
+			match.PauseDuration = "2s"
+			match.pauseFor = 2 * time.Second
 		}
 	}
 	switch ev.Action {
@@ -489,13 +520,16 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 		when = time.Now()
 		ev.Details = actionDetails(action, y.powerCutNodes(rt, indices, action.restartDelay))
 	case "pause_node":
-		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		indices, err := y.pauseTargetIndices(t, rt, action, rng)
 		if err != nil {
 			ev.Details = actionDetails(action, "error="+err.Error())
 			break
 		}
-		ev.Targets = []string{nodeName(idx)}
-		ev.Details = actionDetails(action, y.pauseNodeFor(rt, idx, action.pauseFor))
+		ev.Targets = make([]string, len(indices))
+		for i, idx := range indices {
+			ev.Targets[i] = nodeName(idx)
+		}
+		ev.Details = actionDetails(action, y.pauseNodesFor(rt, indices, action.pauseFor))
 	default:
 		ev.Details = actionDetails(action, "error=unknown action")
 	}
@@ -527,8 +561,17 @@ func actionDetails(a yamlNemesisAction, extra string) string {
 	if a.Type == "kill_node" && a.RestartDelay != "" {
 		parts = append(parts, "restart_delay="+a.RestartDelay)
 	}
-	if a.Type == "pause_node" && a.PauseDuration != "" {
-		parts = append(parts, "pause_duration="+a.PauseDuration)
+	if a.Type == "pause_node" {
+		if a.Scope != "" && a.Scope != "single" {
+			parts = append(parts, "scope="+a.Scope)
+		}
+		dur := a.PauseDuration
+		if dur == "" && a.pauseFor > 0 {
+			dur = a.pauseFor.String()
+		}
+		if dur != "" {
+			parts = append(parts, "pause_duration="+dur)
+		}
 	}
 	if extra != "" {
 		parts = append(parts, extra)
@@ -1008,6 +1051,7 @@ func (y *YAMLAdapter) nemesisHealAll(rt *topologyRuntime) {
 		l.cutFrom = nil
 		rt.mu.Unlock()
 	}
+	y.nemesisUnpauseAll(rt)
 }
 
 func (y *YAMLAdapter) nemesisRecover(t *BaseTrial, rt *topologyRuntime, origin time.Time) {
@@ -1044,7 +1088,14 @@ func (y *YAMLAdapter) nemesisUnpauseAll(rt *topologyRuntime) {
 	rt.mu.Lock()
 	var cmds []*exec.Cmd
 	for _, n := range rt.Nodes {
-		if n == nil || !n.paused {
+		if n == nil {
+			continue
+		}
+		if n.pauseTimer != nil {
+			n.pauseTimer.Stop()
+			n.pauseTimer = nil
+		}
+		if !n.paused {
 			continue
 		}
 		n.pauseGen++
@@ -1190,6 +1241,10 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 				st := m.DropDirty()
 				total.Files += st.Files
 				total.Bytes += st.Bytes
+				total.DirOps += st.DirOps
+				if st.Err != nil && firstErr == nil {
+					firstErr = fmt.Errorf("node %d rollback: %w", indices[i], st.Err)
+				}
 			}
 		}
 		rt.mu.Unlock()
@@ -1223,9 +1278,9 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 		return "error=" + firstErr.Error()
 	}
 	if firstErr != nil {
-		return fmt.Sprintf("dropped_files=%d dropped_bytes=%d %s error=%s", total.Files, total.Bytes, restartStatus, firstErr.Error())
+		return fmt.Sprintf("dropped_files=%d dropped_bytes=%d dropped_dir_ops=%d %s error=%s", total.Files, total.Bytes, total.DirOps, restartStatus, firstErr.Error())
 	}
-	return fmt.Sprintf("dropped_files=%d dropped_bytes=%d %s", total.Files, total.Bytes, restartStatus)
+	return fmt.Sprintf("dropped_files=%d dropped_bytes=%d dropped_dir_ops=%d %s", total.Files, total.Bytes, total.DirOps, restartStatus)
 }
 
 func (y *YAMLAdapter) scheduleNodeRestart(rt *topologyRuntime, idx, gen int, delay time.Duration) string {
@@ -1247,6 +1302,80 @@ func (y *YAMLAdapter) scheduleNodeRestart(rt *topologyRuntime, idx, gen int, del
 	return "restart_in=" + delay.String()
 }
 
+func (y *YAMLAdapter) pauseTargetIndices(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand) ([]int, error) {
+	scope := action.Scope
+	if scope == "" {
+		scope = "single"
+	}
+	switch scope {
+	case "single":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			return nil, err
+		}
+		return []int{idx}, nil
+	case "majority", "all":
+		rt.mu.Lock()
+		var running []int
+		if !rt.Stopped {
+			for i, n := range rt.Nodes {
+				if n != nil && !n.dead && !n.paused && !n.restarting && n.powerCutDone == nil && n.cmd != nil && n.cmd.Process != nil {
+					running = append(running, i)
+				}
+			}
+		}
+		totalNodes := len(rt.Nodes)
+		rt.mu.Unlock()
+		if len(running) == 0 {
+			return nil, fmt.Errorf("no running topology nodes")
+		}
+		if scope == "all" {
+			return running, nil
+		}
+		want := totalNodes/2 + 1
+		if want > len(running) {
+			want = len(running)
+		}
+		perm := rng.Perm(len(running))
+		picked := make([]int, want)
+		for i := 0; i < want; i++ {
+			picked[i] = running[perm[i]]
+		}
+		slices.Sort(picked)
+		return picked, nil
+	default:
+		return nil, fmt.Errorf("unknown pause_node scope %q", scope)
+	}
+}
+
+func (y *YAMLAdapter) pauseNodesFor(rt *topologyRuntime, indices []int, d time.Duration) string {
+	if len(indices) == 0 {
+		return "error=no running topology nodes"
+	}
+	if len(indices) == 1 {
+		return y.pauseNodeFor(rt, indices[0], d)
+	}
+	pausedCount := 0
+	var firstErr string
+	for _, idx := range indices {
+		res := y.pauseNodeFor(rt, idx, d)
+		if strings.HasPrefix(res, "error=") {
+			if firstErr == "" {
+				firstErr = strings.TrimPrefix(res, "error=")
+			}
+			continue
+		}
+		pausedCount++
+	}
+	if pausedCount == 0 {
+		return "error=" + firstErr
+	}
+	if firstErr != "" {
+		return fmt.Sprintf("paused=%d error=%s", pausedCount, firstErr)
+	}
+	return ""
+}
+
 func (y *YAMLAdapter) pauseNodeFor(rt *topologyRuntime, idx int, d time.Duration) string {
 	rt.mu.Lock()
 	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
@@ -1254,6 +1383,14 @@ func (y *YAMLAdapter) pauseNodeFor(rt *topologyRuntime, idx int, d time.Duration
 		return "error=no node"
 	}
 	n := rt.Nodes[idx]
+	if n.dead || n.restarting || n.powerCutDone != nil {
+		rt.mu.Unlock()
+		return "error=node not running"
+	}
+	if n.paused {
+		rt.mu.Unlock()
+		return "error=node already paused"
+	}
 	cmd := n.cmd
 	if cmd == nil || cmd.Process == nil {
 		rt.mu.Unlock()
@@ -1271,9 +1408,16 @@ func (y *YAMLAdapter) pauseNodeFor(rt *topologyRuntime, idx int, d time.Duration
 		rt.mu.Unlock()
 		return "error=" + err.Error()
 	}
-	time.AfterFunc(d, func() {
+	rt.mu.Lock()
+	if rt.Stopped || n.pauseGen != gen || !n.paused {
+		rt.mu.Unlock()
+		_ = signalTopologyCmd(cmd, syscall.SIGCONT)
+		return ""
+	}
+	n.pauseTimer = time.AfterFunc(d, func() {
 		y.contNode(rt, idx, gen)
 	})
+	rt.mu.Unlock()
 	return ""
 }
 func (y *YAMLAdapter) nemesisReady(t *BaseTrial, rt *topologyRuntime) {

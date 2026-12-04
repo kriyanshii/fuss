@@ -21,6 +21,7 @@ import (
 // FS owns one FUSE mount and its simulated volatile file data.
 type FS struct {
 	cache     pageCache
+	journal   dirJournal
 	mountDir  string
 	server    *fuse.Server
 	closeMu   sync.Mutex
@@ -89,7 +90,11 @@ func Mount(backingDir, mountDir string) (*FS, error) {
 	}
 	root := &fs.LoopbackRoot{Path: backingDir, Dev: uint64(st.Dev)}
 	root.NewNode = m.newNode
-	root.RootNode = &cacheNode{LoopbackNode: fs.LoopbackNode{RootData: root}, mount: m}
+	root.RootNode = &cacheNode{
+		LoopbackNode: fs.LoopbackNode{RootData: root},
+		mount:        m,
+		id:           fileID{uint64(st.Dev), st.Ino},
+	}
 
 	zero := time.Duration(0)
 	opts := &fs.Options{
@@ -153,7 +158,9 @@ func (m *FS) Unfreeze() {
 func (m *FS) DropDirty() DropStats {
 	m.cache.mu.Lock()
 	defer m.cache.mu.Unlock()
-	return m.cache.discardWith(fdNlink)
+	stats := m.cache.discardWith(m.cache.visibleLinks)
+	stats.DirOps, stats.Err = m.journal.rollback(&m.cache)
+	return stats
 }
 
 // Close discards dirty data and unmounts. It may be called more than once.
@@ -166,18 +173,19 @@ func (m *FS) Close() error {
 	m.cache.mu.Lock()
 	m.cache.closed = true
 	m.cache.discard()
+	cleanupErr := m.journal.clear(&m.cache)
 	m.cache.mu.Unlock()
 
 	if err := m.server.Unmount(); err != nil {
 		mounted, checkErr := isMounted(m.mountDir)
 		if mounted || checkErr != nil {
 			if detachErr := detach(m.mountDir); detachErr != nil {
-				return errors.Join(err, checkErr, detachErr)
+				return errors.Join(err, checkErr, detachErr, cleanupErr)
 			}
 		}
 	}
 	m.unmounted = true
-	return nil
+	return cleanupErr
 }
 
 func detach(path string) error {

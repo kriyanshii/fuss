@@ -90,7 +90,7 @@ func TestShrinkBundleKeepsTheOneFailingEvent(t *testing.T) {
 	if len(rep.kept) != 1 || rep.kept[0].Action != "isolate_node" || rep.kept[0].Targets[0] != "node_2" {
 		t.Fatalf("kept %+v", rep.kept)
 	}
-	for _, name := range []string{"scenario.yaml", "bundle.json", "nemesis_events.json", "history.jsonl", "porcupine.html", "summary.txt", "target.log"} {
+	for _, name := range []string{"scenario.yaml", "bundle.json", "nemesis_events.json", "history.jsonl", "porcupine.html", "summary.txt", "target.log", "triage.json"} {
 		if _, err := os.Stat(filepath.Join(out, name)); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}

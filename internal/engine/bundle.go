@@ -110,6 +110,10 @@ type replayFacts struct {
 	HasHistory     bool
 	PorcupineHTML  []byte
 	FailureSummary string
+	Properties     []PropertyOutcome
+	// LogLines is the combined target.log, already split. writeTriage caps it.
+	LogLines     []string
+	LogTruncated bool
 }
 
 func fileSHA256(path string) (string, error) {
@@ -261,7 +265,7 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 		summary = result.summary
 	}
 	sum, _ := fileSHA256(binaryPath)
-	return replayFacts{
+	facts := replayFacts{
 		Verdict:        verdict,
 		CheckReason:    reason,
 		Ack:            ack,
@@ -276,6 +280,17 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 		PorcupineHTML:  porcupineHTML,
 		FailureSummary: summary,
 	}
+	if result != nil {
+		facts.Properties = append([]PropertyOutcome(nil), result.properties...)
+		if result.dir != "" {
+			lines, trunc, err := readLogTail(filepath.Join(result.dir, "target.log"))
+			if err == nil {
+				facts.LogLines = lines
+				facts.LogTruncated = trunc
+			}
+		}
+	}
+	return facts
 }
 
 // missingReplayAck is why a PASS or LOST WRITE bundle cannot be saved.
@@ -361,6 +376,11 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 			body += "\n"
 		}
 		if err := os.WriteFile(filepath.Join(dir, "summary.txt"), []byte(body), 0o644); err != nil {
+			return err
+		}
+	}
+	if facts.Verdict != "" && facts.Verdict != "PASS" {
+		if err := writeTriage(dir, scenarioPath, targetName, seed, facts); err != nil {
 			return err
 		}
 	}

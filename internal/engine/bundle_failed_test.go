@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -110,7 +111,7 @@ func TestSaveFailedBundleSkipsPassWritesFail(t *testing.T) {
 	}
 	for _, seed := range []int64{1, 2} {
 		dir := filepath.Join(bugDir, fmt.Sprintf("seed-%d", seed))
-		for _, name := range []string{"porcupine.html", "summary.txt", "history.jsonl", "nemesis_events.json", "history.edn", "scenario.yaml", "bundle.json", "target.log"} {
+		for _, name := range []string{"porcupine.html", "summary.txt", "history.jsonl", "nemesis_events.json", "history.edn", "scenario.yaml", "bundle.json", "target.log", "triage.json"} {
 			st, err := os.Stat(filepath.Join(dir, name))
 			if err != nil {
 				t.Fatalf("%s/%s: %v", dir, name, err)
@@ -132,6 +133,23 @@ func TestSaveFailedBundleSkipsPassWritesFail(t *testing.T) {
 		}
 		if !strings.Contains(string(sum), "NONLINEARIZABLE") || !strings.Contains(string(sum), "first illegal:") || !strings.Contains(string(sum), "nemesis:") {
 			t.Fatalf("seed %d summary.txt:\n%s", seed, sum)
+		}
+		triageBody, err := os.ReadFile(filepath.Join(dir, "triage.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(triageBody) > triageMaxBytes {
+			t.Fatalf("seed %d triage.json is %d bytes", seed, len(triageBody))
+		}
+		var triage triageDoc
+		if err := json.Unmarshal(triageBody, &triage); err != nil {
+			t.Fatal(err)
+		}
+		if triage.Verdict != "NONLINEARIZABLE" || triage.Seed != seed || triage.ReplayCommand != triageReplayCommand {
+			t.Fatalf("seed %d triage %+v", seed, triage)
+		}
+		if len(triage.LogTails) != 1 || triage.LogTails[0].Source != "target.log" {
+			t.Fatalf("seed %d log tails %+v", seed, triage.LogTails)
 		}
 		found := false
 		for _, p := range raw {

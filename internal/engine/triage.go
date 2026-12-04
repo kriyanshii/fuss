@@ -1,0 +1,361 @@
+package engine
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/kriyanshii/fuss/history"
+)
+
+const (
+	triageFormat      = 1
+	triageMaxBytes    = 64 * 1024
+	triageLogMaxBytes = 4 * 1024
+	triageLogMaxLines = 200
+	triageReasonMax   = 1024
+)
+
+// triageReplayCommand is run with the bundle directory as the working
+// directory. A relative path still works after the bundle is downloaded.
+const triageReplayCommand = "fuss -replay-bundle ."
+
+// triageDoc is the on-disk triage.json document.
+type triageDoc struct {
+	Format               int                `json:"format"`
+	Verdict              string             `json:"verdict"`
+	Seed                 int64              `json:"seed"`
+	Target               string             `json:"target"`
+	ConfigPath           string             `json:"config_path"`
+	ReplayCommand        string             `json:"replay_command"`
+	FailedChecks         []triageCheck      `json:"failed_checks"`
+	UnobservedSometimes  []triageSometimes  `json:"unobserved_sometimes"`
+	FaultWindow          []NemesisEvent     `json:"fault_window"`
+	FaultWindowTruncated bool               `json:"fault_window_truncated"`
+	OpExcerpt            []history.OpRecord `json:"op_excerpt"`
+	OpExcerptTruncated   bool               `json:"op_excerpt_truncated"`
+	LogTails             []triageLogTail    `json:"log_tails"`
+}
+
+type triageCheck struct {
+	Name   string `json:"name"`
+	Kind   string `json:"kind"`
+	Reason string `json:"reason"`
+}
+
+type triageSometimes struct {
+	Name   string `json:"name"`
+	Reason string `json:"reason"`
+}
+
+type triageLogTail struct {
+	Source    string   `json:"source"`
+	Truncated bool     `json:"truncated"`
+	Lines     []string `json:"lines"`
+}
+
+// writeTriage writes triage.json for a non-PASS bundle. summary.txt and
+// nemesis_events.json are written by the caller and are left unchanged.
+func writeTriage(dir, scenarioPath, targetName string, seed int64, facts replayFacts) error {
+	doc := buildTriage(scenarioPath, targetName, seed, facts)
+	if err := fitTriage(&doc); err != nil {
+		return err
+	}
+	body, err := marshalTriage(doc)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "triage.json"), body, 0o644)
+}
+
+func buildTriage(scenarioPath, targetName string, seed int64, facts replayFacts) triageDoc {
+	failed, sometimes := triageChecks(facts)
+	ops := []history.OpRecord{}
+	if facts.HasHistory && len(facts.History) > 0 {
+		ops = facts.History
+	}
+	events := []NemesisEvent{}
+	if facts.HasNemesis && len(facts.Nemesis) > 0 {
+		events = facts.Nemesis
+	}
+	lines, trunc := capLogLines(facts.LogLines)
+	if facts.LogTruncated {
+		trunc = true
+	}
+	return triageDoc{
+		Format:              triageFormat,
+		Verdict:             facts.Verdict,
+		Seed:                seed,
+		Target:              targetName,
+		ConfigPath:          scenarioPath,
+		ReplayCommand:       triageReplayCommand,
+		FailedChecks:        failed,
+		UnobservedSometimes: sometimes,
+		FaultWindow:         events,
+		OpExcerpt:           ops,
+		LogTails: []triageLogTail{{
+			Source:    "target.log",
+			Truncated: trunc,
+			Lines:     lines,
+		}},
+	}
+}
+
+// triageChecks splits property misses. failed_checks are the always and
+// eventually misses that fail the trial, plus the verdict reason when no
+// listed check already states it. Unobserved sometimes checks are separate
+// because a miss on one seed does not fail that trial.
+func triageChecks(facts replayFacts) ([]triageCheck, []triageSometimes) {
+	failed := []triageCheck{}
+	sometimes := []triageSometimes{}
+	covered := map[string]struct{}{}
+	sawTrialFailure := false
+	for _, p := range facts.Properties {
+		if p.Hit {
+			continue
+		}
+		reason := boundBytes(p.Note, triageReasonMax)
+		switch p.Kind {
+		case "always", "eventually":
+			if reason == "" {
+				reason = "failed"
+			}
+			failed = append(failed, triageCheck{Name: p.Name, Kind: p.Kind, Reason: reason})
+			covered[p.Name] = struct{}{}
+			covered[reason] = struct{}{}
+			sawTrialFailure = true
+		case "sometimes":
+			if reason == "" {
+				reason = "not observed"
+			}
+			sometimes = append(sometimes, triageSometimes{Name: p.Name, Reason: reason})
+		}
+	}
+	if facts.CheckReason != "" {
+		reason := boundBytes(facts.CheckReason, triageReasonMax)
+		if _, ok := covered[reason]; !ok {
+			failed = append(failed, triageCheck{Name: reason, Kind: "verdict", Reason: reason})
+			covered[reason] = struct{}{}
+			sawTrialFailure = true
+		}
+	}
+	if !sawTrialFailure && facts.Verdict != "" {
+		reason := facts.CheckReason
+		if reason == "" {
+			reason = facts.Verdict
+		}
+		failed = append(failed, triageCheck{
+			Name:   facts.Verdict,
+			Kind:   "verdict",
+			Reason: boundBytes(reason, triageReasonMax),
+		})
+	}
+	return failed, sometimes
+}
+
+func fitTriage(doc *triageDoc) error {
+	for {
+		body, err := marshalTriage(*doc)
+		if err != nil {
+			return err
+		}
+		if len(body) <= triageMaxBytes {
+			return nil
+		}
+		opBytes := jsonSize(doc.OpExcerpt)
+		evBytes := jsonSize(doc.FaultWindow)
+		switch {
+		case len(doc.OpExcerpt) > 0 && (len(doc.FaultWindow) == 0 || opBytes >= evBytes):
+			n := len(doc.OpExcerpt) / 8
+			if n < 1 {
+				n = 1
+			}
+			doc.OpExcerpt = doc.OpExcerpt[n:]
+			if doc.OpExcerpt == nil {
+				doc.OpExcerpt = []history.OpRecord{}
+			}
+			doc.OpExcerptTruncated = true
+		case len(doc.FaultWindow) > 0:
+			n := len(doc.FaultWindow) / 8
+			if n < 1 {
+				n = 1
+			}
+			doc.FaultWindow = doc.FaultWindow[n:]
+			if doc.FaultWindow == nil {
+				doc.FaultWindow = []NemesisEvent{}
+			}
+			doc.FaultWindowTruncated = true
+		case shrinkLogTail(doc):
+		case shrinkReasons(doc):
+		default:
+			return fmt.Errorf("triage.json exceeds %d bytes", triageMaxBytes)
+		}
+	}
+}
+
+func shrinkLogTail(doc *triageDoc) bool {
+	if len(doc.LogTails) == 0 || len(doc.LogTails[0].Lines) == 0 {
+		return false
+	}
+	lines := doc.LogTails[0].Lines
+	n := len(lines) / 2
+	if n < 1 {
+		n = 1
+	}
+	doc.LogTails[0].Lines = lines[n:]
+	if doc.LogTails[0].Lines == nil {
+		doc.LogTails[0].Lines = []string{}
+	}
+	doc.LogTails[0].Truncated = true
+	return true
+}
+
+func shrinkReasons(doc *triageDoc) bool {
+	shrunk := false
+	for i := range doc.FailedChecks {
+		if len(doc.FailedChecks[i].Reason) > 64 {
+			doc.FailedChecks[i].Reason = boundBytes(doc.FailedChecks[i].Reason, len(doc.FailedChecks[i].Reason)/2)
+			shrunk = true
+		}
+	}
+	for i := range doc.UnobservedSometimes {
+		if len(doc.UnobservedSometimes[i].Reason) > 64 {
+			doc.UnobservedSometimes[i].Reason = boundBytes(doc.UnobservedSometimes[i].Reason, len(doc.UnobservedSometimes[i].Reason)/2)
+			shrunk = true
+		}
+	}
+	return shrunk
+}
+
+func marshalTriage(doc triageDoc) ([]byte, error) {
+	body, err := json.MarshalIndent(doc, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(body, '\n'), nil
+}
+
+func jsonSize(v any) int {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return 0
+	}
+	return len(b)
+}
+
+// capLogLines keeps the trailing lines of a combined target log.
+// The result is at most triageLogMaxLines lines and triageLogMaxBytes bytes.
+func capLogLines(lines []string) ([]string, bool) {
+	if len(lines) == 0 {
+		return []string{}, false
+	}
+	truncated := false
+	kept := make([]string, 0, min(len(lines), triageLogMaxLines))
+	used := 0
+	for i := len(lines) - 1; i >= 0; i-- {
+		if len(kept) >= triageLogMaxLines {
+			truncated = true
+			break
+		}
+		room := triageLogMaxBytes - used
+		if room <= 0 {
+			truncated = true
+			break
+		}
+		line := lines[i]
+		if len(line) > room {
+			kept = append(kept, suffixBytes(line, room))
+			truncated = true
+			break
+		}
+		kept = append(kept, line)
+		used += len(line) + 1
+	}
+	if len(kept) < len(lines) {
+		truncated = true
+	}
+	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
+		kept[i], kept[j] = kept[j], kept[i]
+	}
+	return kept, truncated
+}
+
+// readLogTail reads the trailing bytes of target.log. A missing file is an
+// empty tail. The byte window is what capLogLines then trims to whole lines.
+func readLogTail(path string) ([]string, bool, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []string{}, false, nil
+		}
+		return nil, false, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, false, err
+	}
+	start := int64(0)
+	cut := false
+	if st.Size() > triageLogMaxBytes {
+		start = st.Size() - triageLogMaxBytes
+		cut = true
+	}
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return nil, false, err
+	}
+	buf, err := io.ReadAll(io.LimitReader(f, triageLogMaxBytes))
+	if err != nil {
+		return nil, false, err
+	}
+	if cut {
+		if i := bytes.IndexByte(buf, '\n'); i >= 0 && i < len(buf)-1 {
+			buf = buf[i+1:]
+		}
+	}
+	text := string(buf)
+	var lines []string
+	if text != "" {
+		lines = strings.Split(text, "\n")
+		if strings.HasSuffix(text, "\n") && len(lines) > 0 {
+			lines = lines[:len(lines)-1]
+		}
+	}
+	kept, trunc := capLogLines(lines)
+	if cut {
+		trunc = true
+	}
+	return kept, trunc, nil
+}
+
+func boundBytes(s string, n int) string {
+	if n < 0 {
+		n = 0
+	}
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func suffixBytes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	if len(s) <= n {
+		return s
+	}
+	s = s[len(s)-n:]
+	for len(s) > 0 && !utf8.RuneStart(s[0]) {
+		s = s[1:]
+	}
+	return s
+}

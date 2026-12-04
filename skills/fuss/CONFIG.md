@@ -741,6 +741,27 @@ missing file is not a lost write. Both paths are in `skills/fuss/AUTHORING.md`.
 this. Any other verdict makes `RunControl` return `control BROKEN: ...`.
 Example: `expect_verdict: "LOST WRITE"`
 
+## Failure bundle `triage.json`
+
+A non-PASS bundle from `-save-failed-bundle`, a failing `-save-bundle`, or shrink includes `triage.json` beside `summary.txt` and `nemesis_events.json`. Those two files keep their existing text. A PASS bundle does not include `triage.json`. Replaying an older bundle does not require it.
+
+`format` is `1`. The written file is at most 64 KiB.
+
+| Field | Meaning |
+|---|---|
+| `verdict` | Trial verdict (`NONLINEARIZABLE`, `UNAVAILABLE`, `LOST WRITE`, and the other non-PASS verdicts). |
+| `seed` | Seed of this trial. |
+| `target` | Target name. |
+| `config_path` | Scenario path as it was passed in. It is not rewritten to an absolute path. |
+| `replay_command` | `fuss -replay-bundle .` Run it with the bundle directory as the working directory, so a downloaded artifact does not depend on the machine that produced it. |
+| `failed_checks` | Checks that failed this trial. Each object has `name`, `kind` (`always`, `eventually`, or `verdict`), and `reason`. A `sometimes` miss is not a trial failure and is not listed here. |
+| `unobserved_sometimes` | `sometimes` checks this seed did not observe. Each object has `name` and `reason`. A miss here did not fail the trial. |
+| `fault_window` | Nemesis events from the whole schedule. When the file would pass 64 KiB, the oldest events are dropped and `fault_window_truncated` is true. The kept events are the newest ones. |
+| `op_excerpt` | Client operations from the whole history, with the same cap. The oldest operations are dropped and `op_excerpt_truncated` is true. The kept operations are the newest ones. |
+| `log_tails` | Log tails. Each object has `source`, `truncated`, and `lines`. The only source today is `target.log`, the combined stdout and stderr of every node. `lines` is the trailing text, at most 200 lines and 4 KiB. `truncated` is true when earlier bytes were dropped. Later per-node logs can be added as more objects in this array. |
+
+`fault_window` events use the same object as `nemesis_events.json`. `dropped_files`, `dropped_bytes`, `dropped_dir_ops`, and `paused` stay inside `details` when the action recorded them. Check reasons are shortened to 1024 bytes. Empty lists are written as `[]`.
+
 ## Annotated example
 
 This is `examples/toykv/toykv.yaml`. Comments are the fields above applied to

@@ -36,6 +36,7 @@ type topologyNode struct {
 	env          []string
 	gen          int
 	pauseGen     int
+	pauseTimer   *time.Timer
 	dead         bool
 	paused       bool
 	restarting   bool
@@ -1078,7 +1079,14 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 	links = append(links, rt.ClientLinks...)
 	var cont []*exec.Cmd
 	for _, n := range nodes {
-		if n != nil && n.paused && n.cmd != nil && n.cmd.Process != nil {
+		if n == nil {
+			continue
+		}
+		if n.pauseTimer != nil {
+			n.pauseTimer.Stop()
+			n.pauseTimer = nil
+		}
+		if n.paused && n.cmd != nil && n.cmd.Process != nil {
 			cont = append(cont, n.cmd)
 			n.paused = false
 			n.pauseGen++
@@ -1278,6 +1286,10 @@ func (y *YAMLAdapter) killNode(rt *topologyRuntime, idx int, powerCut bool) (int
 	if powerCut {
 		n.powerCutDone = make(chan struct{})
 	}
+	if n.pauseTimer != nil {
+		n.pauseTimer.Stop()
+		n.pauseTimer = nil
+	}
 	n.paused = false
 	n.pauseGen++
 	n.StopHow = "SIGKILL"
@@ -1421,6 +1433,10 @@ func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []str
 	n.DataDir = dataDir
 	n.StartTime = time.Now()
 	n.ExitStatus = nil
+	if n.pauseTimer != nil {
+		n.pauseTimer.Stop()
+		n.pauseTimer = nil
+	}
 	n.dead = false
 	n.paused = false
 	n.Ready = false
@@ -1439,7 +1455,7 @@ func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []str
 }
 func (y *YAMLAdapter) contNode(rt *topologyRuntime, idx, gen int) {
 	rt.mu.Lock()
-	if idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
+	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
 		rt.mu.Unlock()
 		return
 	}
@@ -1450,6 +1466,7 @@ func (y *YAMLAdapter) contNode(rt *topologyRuntime, idx, gen int) {
 	}
 	cmd := n.cmd
 	n.paused = false
+	n.pauseTimer = nil
 	rt.mu.Unlock()
 	if cmd != nil && cmd.Process != nil {
 		_ = signalTopologyCmd(cmd, syscall.SIGCONT)

@@ -87,7 +87,7 @@ Network actions affect TCP traffic routed through Fuss proxies. Enable `topology
 | Action or trigger | Effect |
 | --- | --- |
 | `kill_node` | Sends `SIGKILL` to one node and restarts it after `restart_delay`. Omit the delay for an immediate restart. |
-| `pause_node` | Sends `SIGSTOP` to one node and schedules `SIGCONT` after `pause_duration`. End-of-schedule recovery also resumes paused nodes. |
+| `pause_node` | Sends `SIGSTOP` to the targeted node process group(s) (`-pgid`, `scope: single`, `majority`, or `all`) to simulate GC pauses or VM stalls, and schedules `SIGCONT` after `pause_duration` (default `2s`). `heal_all`, end-of-schedule recovery, and teardown resume paused nodes immediately. |
 | `fault.after.file` | Waits until a file matches the configured glob and contains the marker, then applies the one-shot `fault.isolate` or `fault.pause`. |
 | `kill.at: file` | Uses the matching file and marker to time the trial's `SIGKILL`. For a topology, this ends the runner's hold process so the trial can enter its check. Use `kill.at: delay` for a seeded delay. |
 
@@ -103,12 +103,12 @@ Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesys
 
 - **`scope`** selects blast radius: `single` (default, one node via `target`), `majority` (`floor(N/2)+1` running nodes simultaneously), or `all` (all running nodes simultaneously, simulating a rack/cluster power outage).
 - **Caveats (stated plainly):**
-  - Directory and metadata operations (`create`, `rename`, `unlink`, `link`) pass straight through to the backing directory; `crashfs` models regular-file data and length loss, not directory-entry loss, torn writes, or writeback reordering.
+  - Unsynced directory entries roll back on a cut. Sync the parent directory after creating, replacing or removing a name. See the [crashfs model](internal/crashfs/README.md).
   - Files open with `FOPEN_DIRECT_IO` and `CAP_DIRECT_IO_ALLOW_MMAP` disabled so the kernel cannot serve stale page-cache data after a cut. `MAP_SHARED` `mmap` engines (`bbolt`, LMDB) fail with `ENODEV` if placed directly on the mount; when the target has a separate WAL flag, put the WAL on `${data_dir}` and keep `mmap` files outside it (for example on `etcd`: `--wal-dir "${data_dir}/wal"` and `--data-dir "${dir}/etcd-data-${i}"`).
 
 ### Not supported yet
 
-Disk I/O errors (`EIO` injection), silent disk corruption, torn writes / writeback reordering, directory-entry loss, and `MAP_SHARED` `mmap` files directly on `crashfs` are outside Fuss's fault model. Network faults are limited to the TCP traffic routed through its proxies.
+Disk I/O errors (`EIO` injection), silent disk corruption, torn writes / writeback reordering, and `MAP_SHARED` `mmap` files directly on `crashfs` are outside Fuss's fault model. Network faults are limited to the TCP traffic routed through its proxies.
 
 ## Which promise, which scenario
 

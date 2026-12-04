@@ -845,16 +845,16 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 		return fmt.Errorf("target-config %s: power_cut requires topology.crash_fs: true", path)
 	}
 	if strings.TrimSpace(a.Scope) != "" {
-		if a.Type != "power_cut" {
+		if a.Type != "power_cut" && a.Type != "pause_node" {
 			return fmt.Errorf("target-config %s: nemesis %s does not support scope", path, a.Type)
 		}
 		a.Scope = strings.ToLower(strings.TrimSpace(a.Scope))
 		switch a.Scope {
 		case "single", "majority", "all":
 		default:
-			return fmt.Errorf("target-config %s: power_cut scope %q not supported (single, majority, or all)", path, a.Scope)
+			return fmt.Errorf("target-config %s: %s scope %q not supported (single, majority, or all)", path, a.Type, a.Scope)
 		}
-	} else if a.Type == "power_cut" {
+	} else if a.Type == "power_cut" || a.Type == "pause_node" {
 		a.Scope = "single"
 	}
 	if a.Weight <= 0 {
@@ -913,27 +913,29 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	}
 	if a.Type == "pause_node" {
 		if strings.TrimSpace(a.PauseDuration) == "" {
-			return fmt.Errorf("target-config %s: pause_node requires pause_duration", path)
-		}
-		if a.pauseFor, err = optionalNemesisDuration(path, "pause_duration", a.PauseDuration); err != nil {
-			return err
-		}
-		if a.pauseFor <= 0 {
-			return fmt.Errorf("target-config %s: pause_duration must be > 0", path)
+			a.PauseDuration = "2s"
+			a.pauseFor = 2 * time.Second
+		} else {
+			if a.pauseFor, err = optionalNemesisDuration(path, "pause_duration", a.PauseDuration); err != nil {
+				return err
+			}
+			if a.pauseFor <= 0 {
+				return fmt.Errorf("target-config %s: pause_duration must be > 0", path)
+			}
 		}
 	}
 	switch a.Type {
-	case "isolate_node", "isolate_client", "kill_node", "pause_node":
+	case "isolate_node", "isolate_client", "kill_node":
 		if err := validateNemesisTarget(path, cfg, a); err != nil {
 			return err
 		}
-	case "power_cut":
+	case "power_cut", "pause_node":
 		if a.Scope == "single" {
 			if err := validateNemesisTarget(path, cfg, a); err != nil {
 				return err
 			}
 		} else if strings.TrimSpace(a.Target) != "" {
-			return fmt.Errorf("target-config %s: power_cut scope %q does not accept target", path, a.Scope)
+			return fmt.Errorf("target-config %s: %s scope %q does not accept target", path, a.Type, a.Scope)
 		}
 	case "cut_link":
 		if err := validateCutLink(path, cfg, a); err != nil {

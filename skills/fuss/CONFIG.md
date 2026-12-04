@@ -548,8 +548,8 @@ the same `${data_dir}` after `restart_delay`.
   or `all`.
 
 The event's `details` includes `scope`, `restart_delay`, and aggregated
-`dropped_files` and `dropped_bytes`. A cut that discarded no dirty files
-(`dropped_files=0`) still appears in `summary.txt` but does not satisfy
+`dropped_files`, `dropped_bytes`, and `dropped_dir_ops`. A cut with zero
+dropped files and zero undone directory operations appears in `summary.txt` but does not satisfy
 `fault_action_fired` or `fault_during_inflight`. Replay and `-shrink-bundle`
 re-run the exact recorded `targets` list and `restart_delay`.
 
@@ -560,6 +560,29 @@ Examples:
 
 See [crash filesystem semantics](../../internal/crashfs/README.md) for
 the file and directory behavior.
+
+**`pause_node`** freezes targeted node process groups (`SIGSTOP` to `-pgid`) to
+simulate GC pauses, VM stalls, or lease-expiry windows without requiring proxies
+or FUSE, then resumes them (`SIGCONT` to `-pgid`) after `pause_duration`.
+`heal_all`, end-of-schedule recovery, and topology teardown resume any currently
+paused nodes immediately and cancel pending resume timers.
+
+- `pause_duration`: positive Go duration (default `2s`). Zero, negative, and
+  unparseable values are rejected at load.
+- `scope`: `single` (default), `majority` (`floor(N/2)+1` running, non-paused
+  nodes), or `all` (all running, non-paused nodes). Unknown values are rejected
+  at load.
+- `target`: required when `scope` is `single` (`random`, `leader`, or a node
+  index); rejected when `scope` is `majority` or `all`.
+
+Attempting to pause a dead, restarting, or already-paused node records an
+`error=` detail without modifying pause state; `summary.txt` and
+`fault_action_fired_pause_node` exclude failed or skipped pauses while retaining
+partial multi-node pauses that paused at least one node.
+
+Examples:
+- `{ type: pause_node, target: random, pause_duration: 2s }`
+- `{ type: pause_node, scope: majority, pause_duration: 3s }`
 
 **`cut_link`** faults one peer pair and leaves every other peer link and every
 client link up. With three nodes, `direction: both` is a bridge: `from` and

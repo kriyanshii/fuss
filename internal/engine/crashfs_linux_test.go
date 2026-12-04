@@ -38,9 +38,9 @@ topology:
     - /bin/sh
     - -ec
     - |
-      if [ ! -e "${data_dir}/value" ]; then
+      if [ ! -e "${dir}/started${i}" ]; then
+        : > "${dir}/started${i}"
         printf volatile > "${data_dir}/value"
-        sync "${data_dir}"
         sleep 60 &
         printf '%s' "$!" > "${dir}/original-child${i}"
       fi
@@ -481,9 +481,9 @@ topology:
     - /bin/sh
     - -ec
     - |
-      if [ ! -e "${data_dir}/value" ]; then
+      if [ ! -e "${dir}/started${i}" ]; then
+        : > "${dir}/started${i}"
         printf volatile > "${data_dir}/value"
-        sync "${data_dir}"
       fi
       printf '%s' "$$" > "${dir}/pid${i}"
       sleep 60 &

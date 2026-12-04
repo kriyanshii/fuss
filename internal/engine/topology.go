@@ -1077,7 +1077,6 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 	}
 	links := append([]*topologyLink(nil), rt.Links...)
 	links = append(links, rt.ClientLinks...)
-	var cont []*exec.Cmd
 	for _, n := range nodes {
 		if n == nil {
 			continue
@@ -1086,10 +1085,12 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 			n.pauseTimer.Stop()
 			n.pauseTimer = nil
 		}
-		if n.paused && n.cmd != nil && n.cmd.Process != nil {
-			cont = append(cont, n.cmd)
+		if n.paused {
 			n.paused = false
 			n.pauseGen++
+			if !n.dead && n.cmd != nil && n.cmd.Process != nil {
+				_ = signalTopologyCmd(n.cmd, syscall.SIGCONT)
+			}
 		}
 	}
 	pausedIdx := -1
@@ -1124,11 +1125,6 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 		}
 	}
 
-	for _, cmd := range cont {
-		if cmd != nil && cmd.Process != nil {
-			_ = signalTopologyCmd(cmd, syscall.SIGCONT)
-		}
-	}
 	// A SIGSTOP'd process ignores SIGTERM until continued. resume:end sends
 	// SIGCONT first; resume:never leaves it stopped and relies on SIGKILL.
 	if endCont != nil && endCont.Process != nil {
@@ -1238,6 +1234,12 @@ func (y *YAMLAdapter) watchCmd(rt *topologyRuntime, n *topologyNode, cmd *exec.C
 	if n != nil && n.cmd == cmd {
 		n.ExitStatus = &code
 		n.dead = true
+		if n.pauseTimer != nil {
+			n.pauseTimer.Stop()
+			n.pauseTimer = nil
+		}
+		n.paused = false
+		n.pauseGen++
 	}
 	rt.mu.Unlock()
 	close(done)
@@ -1439,6 +1441,7 @@ func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []str
 	}
 	n.dead = false
 	n.paused = false
+	n.pauseGen++
 	n.Ready = false
 	n.StopHow = ""
 	n.waitDone = done
@@ -1455,21 +1458,18 @@ func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []str
 }
 func (y *YAMLAdapter) contNode(rt *topologyRuntime, idx, gen int) {
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
-		rt.mu.Unlock()
 		return
 	}
 	n := rt.Nodes[idx]
 	if n.pauseGen != gen || !n.paused {
-		rt.mu.Unlock()
 		return
 	}
-	cmd := n.cmd
 	n.paused = false
 	n.pauseTimer = nil
-	rt.mu.Unlock()
-	if cmd != nil && cmd.Process != nil {
-		_ = signalTopologyCmd(cmd, syscall.SIGCONT)
+	if !n.dead && n.cmd != nil && n.cmd.Process != nil {
+		_ = signalTopologyCmd(n.cmd, syscall.SIGCONT)
 	}
 }
 func (y *YAMLAdapter) waitNodeReadyAlive(t *BaseTrial, rt *topologyRuntime, i int, deadline time.Time) bool {

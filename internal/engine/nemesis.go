@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math/rand"
 	"os"
-	"os/exec"
 	"slices"
 	"strconv"
 	"strings"
@@ -401,7 +400,7 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 	if ev.Action == "pause_node" {
 		if scope := nemesisDetail(ev.Details, "scope"); scope != "" {
 			match.Scope = scope
-		} else if match.Scope == "" {
+		} else {
 			match.Scope = "single"
 		}
 		if raw := nemesisDetail(ev.Details, "pause_duration"); raw != "" {
@@ -1086,7 +1085,7 @@ func (y *YAMLAdapter) nemesisRecover(t *BaseTrial, rt *topologyRuntime, origin t
 
 func (y *YAMLAdapter) nemesisUnpauseAll(rt *topologyRuntime) {
 	rt.mu.Lock()
-	var cmds []*exec.Cmd
+	defer rt.mu.Unlock()
 	for _, n := range rt.Nodes {
 		if n == nil {
 			continue
@@ -1100,13 +1099,9 @@ func (y *YAMLAdapter) nemesisUnpauseAll(rt *topologyRuntime) {
 		}
 		n.pauseGen++
 		n.paused = false
-		if n.cmd != nil && n.cmd.Process != nil {
-			cmds = append(cmds, n.cmd)
+		if !n.dead && n.cmd != nil && n.cmd.Process != nil {
+			_ = signalTopologyCmd(n.cmd, syscall.SIGCONT)
 		}
-	}
-	rt.mu.Unlock()
-	for _, cmd := range cmds {
-		_ = signalTopologyCmd(cmd, syscall.SIGCONT)
 	}
 }
 
@@ -1378,46 +1373,30 @@ func (y *YAMLAdapter) pauseNodesFor(rt *topologyRuntime, indices []int, d time.D
 
 func (y *YAMLAdapter) pauseNodeFor(rt *topologyRuntime, idx int, d time.Duration) string {
 	rt.mu.Lock()
+	defer rt.mu.Unlock()
 	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
-		rt.mu.Unlock()
 		return "error=no node"
 	}
 	n := rt.Nodes[idx]
 	if n.dead || n.restarting || n.powerCutDone != nil {
-		rt.mu.Unlock()
 		return "error=node not running"
 	}
 	if n.paused {
-		rt.mu.Unlock()
 		return "error=node already paused"
 	}
 	cmd := n.cmd
 	if cmd == nil || cmd.Process == nil {
-		rt.mu.Unlock()
 		return "error=no process"
+	}
+	if err := signalTopologyCmd(cmd, syscall.SIGSTOP); err != nil {
+		return "error=" + err.Error()
 	}
 	n.pauseGen++
 	gen := n.pauseGen
 	n.paused = true
-	rt.mu.Unlock()
-	if err := signalTopologyCmd(cmd, syscall.SIGSTOP); err != nil {
-		rt.mu.Lock()
-		if n.pauseGen == gen {
-			n.paused = false
-		}
-		rt.mu.Unlock()
-		return "error=" + err.Error()
-	}
-	rt.mu.Lock()
-	if rt.Stopped || n.pauseGen != gen || !n.paused {
-		rt.mu.Unlock()
-		_ = signalTopologyCmd(cmd, syscall.SIGCONT)
-		return ""
-	}
 	n.pauseTimer = time.AfterFunc(d, func() {
 		y.contNode(rt, idx, gen)
 	})
-	rt.mu.Unlock()
 	return ""
 }
 func (y *YAMLAdapter) nemesisReady(t *BaseTrial, rt *topologyRuntime) {

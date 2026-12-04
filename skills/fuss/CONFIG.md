@@ -444,7 +444,7 @@ Example: `port_name: raft`
 **`topology.proxy_mode`** (string, default: `per_pair`). How peer proxies are
 shaped when `via_proxy` is true:
 
-- `per_pair` — one `proxy.Link` per ordered pair `(i, j)`. Node `i` dials a
+- `per_pair`: one `proxy.Link` per ordered pair `(i, j)`. Node `i` dials a
   distinct listen addr to reach `j`. This is the historical default.
 - `per_node`: one inbound `proxy.Link` per node. Every peer dials the same
   listen addr to reach that node. Exposes `${node_proxy_addr_k}` and
@@ -503,8 +503,8 @@ Allowed alongside `fault.isolate`.
 
 **`fault.pause.resume`** (string, default: `end`):
 
-- `end` — send `SIGCONT` before topology teardown.
-- `never` — leave the process stopped; teardown still `SIGKILL`s it.
+- `end`: send `SIGCONT` before topology teardown.
+- `never`: leave the process stopped; teardown still `SIGKILL`s it.
 
 Trial JSON `evidence.pause` records `pause_time`, `target`, `resume`,
 `trigger_fired`, and `paused`. When the trigger never pauses a node, the

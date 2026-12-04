@@ -293,12 +293,17 @@ nemesis:
 		t.Cleanup(func() { _ = syscall.Kill(-leader, syscall.SIGKILL) })
 
 		// Wait until SIGSTOP puts the leader into stopped state (T).
+		stopped := false
 		for ctx.Err() == nil {
 			out, err := exec.Command("ps", "-o", "state=", "-p", fmt.Sprint(leader)).Output()
 			if err == nil && strings.Contains(string(out), "T") {
+				stopped = true
 				break
 			}
 			waitTrial(ctx, 10*time.Millisecond)
+		}
+		if !stopped {
+			t.Fatal("node never entered stopped state T")
 		}
 
 		if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
@@ -397,4 +402,74 @@ func TestPauseNodeReportingAndSometimes(t *testing.T) {
 			t.Fatalf("actionForReplay = %+v; want scope=majority pauseFor=750ms", got)
 		}
 	})
+
+	t.Run("actionForReplay preserves single scope when YAML also has majority pause_node", func(t *testing.T) {
+		y := &YAMLAdapter{cfg: yamlTarget{Nemesis: yamlNemesis{Actions: []yamlNemesisAction{
+			{Type: "pause_node", Scope: "majority", PauseDuration: "3s", pauseFor: 3 * time.Second},
+			{Type: "pause_node", Scope: "single", Target: "1", PauseDuration: "750ms", pauseFor: 750 * time.Millisecond},
+		}}}}
+		got := y.actionForReplay(NemesisEvent{
+			Action:  "pause_node",
+			Targets: []string{"node_1"},
+			Details: "pause_duration=750ms",
+		})
+		if got.Scope != "single" || got.Target != "node_1" || got.pauseFor != 750*time.Millisecond {
+			t.Fatalf("actionForReplay = %+v; want scope=single target=node_1 pauseFor=750ms", got)
+		}
+		if details := actionDetails(got, ""); strings.Contains(details, "scope=majority") {
+			t.Fatalf("replayed single-node actionDetails leaked majority scope: %q", details)
+		}
+	})
+}
+
+func TestPauseNodeExternalDeathDisarmsPauseState(t *testing.T) {
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{StopGrace: "200ms"}}}
+	rt := &topologyRuntime{Nodes: make([]*topologyNode, 1), procs: newProcTracker()}
+	node, tickFile := spawnTickingNode(t, y, rt, 0)
+	rt.Nodes[0] = node
+	t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+	waitFileSizeAbove(t, tickFile, 1, 2*time.Second)
+
+	if detail := y.pauseNodeFor(rt, 0, 50*time.Millisecond); detail != "" {
+		t.Fatalf("pauseNodeFor = %q; want empty", detail)
+	}
+	rt.mu.Lock()
+	genBeforeKill := node.pauseGen
+	pid := node.PID
+	done := node.waitDone
+	if !node.paused || node.pauseTimer == nil {
+		rt.mu.Unlock()
+		t.Fatalf("expected paused=true and non-nil pauseTimer before external kill")
+	}
+	rt.mu.Unlock()
+
+	// Externally SIGKILL the paused process group and wait for watchCmd to reap it.
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("external SIGKILL: %v", err)
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("watchCmd did not observe externally killed paused node")
+	}
+
+	rt.mu.Lock()
+	dead := node.dead
+	paused := node.paused
+	timer := node.pauseTimer
+	genAfterKill := node.pauseGen
+	rt.mu.Unlock()
+	if !dead || paused || timer != nil || genAfterKill <= genBeforeKill {
+		t.Fatalf("after external SIGKILL: dead=%v paused=%v timer=%v pauseGen=%d (before=%d)",
+			dead, paused, timer, genAfterKill, genBeforeKill)
+	}
+
+	// Neither stale timer expiry, heal_all, nor teardown should modify state or fail.
+	y.contNode(rt, 0, genBeforeKill)
+	y.nemesisUnpauseAll(rt)
+	time.Sleep(80 * time.Millisecond)
+	if err := y.stopTopology(rt); err != nil {
+		t.Fatalf("stopTopology after external kill: %v", err)
+	}
 }

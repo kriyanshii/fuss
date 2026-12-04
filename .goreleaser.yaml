@@ -8,6 +8,9 @@ builds:
     binary: fuss
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
+      - -mod=readonly
     ldflags:
       - -s -w
     goos:

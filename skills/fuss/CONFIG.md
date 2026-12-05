@@ -550,8 +550,20 @@ the same `${data_dir}` after `restart_delay`.
 The event's `details` includes `scope`, `restart_delay`, and aggregated
 `dropped_files`, `dropped_bytes`, and `dropped_dir_ops`. A cut with zero
 dropped files and zero undone directory operations appears in `summary.txt` but does not satisfy
-`fault_action_fired` or `fault_during_inflight`. Replay and `-shrink-bundle`
-re-run the exact recorded `targets` list and `restart_delay`.
+`fault_action_fired` or `fault_during_inflight`. Replay, `-shrink-bundle`, and
+`fuss shrink` re-run the exact recorded `targets` list, `scope`, `restart_delay`,
+and `pause_duration`.
+
+`fuss shrink <bundle-dir>` delta-debugs that bundle's `nemesis_events.json`
+down to the smallest subset that still reproduces the saved failure verdict.
+One replay decides each candidate. `-out` sets the destination (default
+`<bundle-dir>-shrunk`) and refuses to replace the input directory. `-max-steps`
+caps candidate replays (`0`, the default, means no cap). If the cap is hit,
+Fuss writes the smallest reproducing subset found so far. The written bundle
+uses the same files as `-shrink-bundle`, including `summary.txt`,
+`nemesis_events.json`, and `triage.json` whose `replay_command` is
+`fuss -replay-bundle .`. `-shrink-bundle` remains the flag form of the same
+shrinker, with `-shrink-attempts` (default 3) for a flaky verdict.
 
 Examples:
 - `{ type: power_cut, target: random, restart_delay: 250ms }`

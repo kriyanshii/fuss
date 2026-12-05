@@ -387,6 +387,17 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 	if ev.Flow != "" {
 		match.Flow = ev.Flow
 	}
+	if ev.Action == "kill_node" {
+		if raw := nemesisDetail(ev.Details, "restart_delay"); raw != "" {
+			if delay, err := time.ParseDuration(raw); err == nil && delay >= 0 {
+				match.RestartDelay = raw
+				match.restartDelay = delay
+			}
+		} else if slices.Contains(strings.Fields(ev.Details), "restarted") {
+			match.RestartDelay = ""
+			match.restartDelay = 0
+		}
+	}
 	if ev.Action == "power_cut" {
 		if scope := nemesisDetail(ev.Details, "scope"); scope != "" {
 			match.Scope = scope

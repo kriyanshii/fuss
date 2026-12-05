@@ -143,6 +143,11 @@ open ./runs/hraftd/seed-1/porcupine.html
 
 # Replay a saved or minimized bundle
 ./fuss -replay-bundle ./runs/hraftd/seed-1
+
+# Shrink a failure bundle to the smallest nemesis schedule that still fails.
+# The source bundle is left unchanged. Output defaults to <bundle-dir>-shrunk.
+./fuss shrink ./runs/hraftd/seed-1
+./fuss shrink ./runs/hraftd/seed-1 -out ./runs/hraftd/seed-1-min
 ```
 
 Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fuss verdict `NONLINEARIZABLE`. The red mark is Porcupine's first illegal linearization point.

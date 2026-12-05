@@ -2,6 +2,7 @@
 // program and checks the history with Porcupine.
 //
 //	go install github.com/kriyanshii/fuss@v0.3.0
+//	fuss shrink <bundle-dir> [-out dir] [-max-steps N]
 package main
 
 import (

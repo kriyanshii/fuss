@@ -29,6 +29,9 @@ const (
 
 // Main runs the fuss CLI. args are the arguments after the program name.
 func Main(args []string) int {
+	if len(args) > 0 && args[0] == "shrink" {
+		return shrinkCommand(args[1:])
+	}
 	fs := flag.NewFlagSet("fuss", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	adapterName := fs.String("adapter", "", `target adapter: "fake", or examples/<name>/<name>.yaml`)
@@ -81,7 +84,7 @@ func Main(args []string) int {
 		if *targetConfig != "" || *adapterName != "" {
 			fatal(fmt.Errorf("-shrink-bundle loads the scenario from the bundle"))
 		}
-		return shrinkSavedBundle(*shrinkBundle, *shrinkOut, *target, *shrinkAttempts, *jsonFlag)
+		return shrinkSavedBundle(*shrinkBundle, *shrinkOut, *target, *shrinkAttempts, 0, *jsonFlag)
 	}
 	if *replayBundlePath != "" {
 		if *targetConfig != "" || *adapterName != "" {
@@ -135,6 +138,52 @@ func Main(args []string) int {
 		fatal(fmt.Errorf("unknown -control %q", *control))
 	}
 	return runHarnessControls(*seed, names)
+}
+
+// shrinkCommand runs `fuss shrink <bundle-dir>`. One replay decides each
+// candidate because the nemesis schedule is the recorded event list.
+func shrinkCommand(args []string) int {
+	fs := flag.NewFlagSet("fuss shrink", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	out := fs.String("out", "", "directory for the shrunk bundle (default: <bundle-dir>-shrunk)")
+	maxSteps := fs.Int("max-steps", 0, "maximum candidate replays; 0 means no cap")
+	if err := fs.Parse(reorderShrinkArgs(args)); err != nil {
+		return exitSetup
+	}
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "fuss: usage: fuss shrink <bundle-dir> [-out dir] [-max-steps N]")
+		return exitSetup
+	}
+	return shrinkSavedBundle(fs.Arg(0), *out, "", 1, *maxSteps, false)
+}
+
+// reorderShrinkArgs lets flags follow the bundle directory. The standard
+// flag parser stops at the first positional argument.
+func reorderShrinkArgs(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if len(a) > 1 && strings.HasPrefix(a, "-") {
+			flags = append(flags, a)
+			name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+			if (name == "out" || name == "max-steps") && !hasValue {
+				i++
+				if i < len(args) {
+					flags = append(flags, args[i])
+				}
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) > 0 {
+		return append(append(flags, "--"), pos...)
+	}
+	return flags
 }
 
 // runHarnessControls runs zombie and stranded checks on the built-in fake

@@ -83,10 +83,6 @@ func buildTriage(scenarioPath, targetName string, seed int64, facts replayFacts)
 	if facts.HasNemesis && len(facts.Nemesis) > 0 {
 		events = facts.Nemesis
 	}
-	lines, trunc := capLogLines(facts.LogLines)
-	if facts.LogTruncated {
-		trunc = true
-	}
 	return triageDoc{
 		Format:              triageFormat,
 		Verdict:             facts.Verdict,
@@ -98,12 +94,26 @@ func buildTriage(scenarioPath, targetName string, seed int64, facts replayFacts)
 		UnobservedSometimes: sometimes,
 		FaultWindow:         events,
 		OpExcerpt:           ops,
-		LogTails: []triageLogTail{{
-			Source:    "target.log",
-			Truncated: trunc,
-			Lines:     lines,
-		}},
+		LogTails:            triageLogTails(facts),
 	}
+}
+
+// triageLogTails is the combined target.log tail. A missing log is an empty
+// tail. A log that exists but cannot be read is omitted, so the file does
+// not claim the tail was present and empty.
+func triageLogTails(facts replayFacts) []triageLogTail {
+	if facts.LogUnreadable {
+		return []triageLogTail{}
+	}
+	lines, trunc := capLogLines(facts.LogLines)
+	if facts.LogTruncated {
+		trunc = true
+	}
+	return []triageLogTail{{
+		Source:    "target.log",
+		Truncated: trunc,
+		Lines:     lines,
+	}}
 }
 
 // triageChecks splits property misses. failed_checks are the always and
@@ -314,8 +324,15 @@ func readLogTail(path string) ([]string, bool, error) {
 		return nil, false, err
 	}
 	if cut {
-		if i := bytes.IndexByte(buf, '\n'); i >= 0 && i < len(buf)-1 {
+		// A newline anywhere in the window, including the final byte, means
+		// the first line is partial. Drop it. With no newline, the window
+		// may begin on a continuation byte; skip those so the line is valid UTF-8.
+		if i := bytes.IndexByte(buf, '\n'); i >= 0 {
 			buf = buf[i+1:]
+		} else {
+			for len(buf) > 0 && !utf8.RuneStart(buf[0]) {
+				buf = buf[1:]
+			}
 		}
 	}
 	text := string(buf)

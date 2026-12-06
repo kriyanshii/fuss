@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/kriyanshii/fuss/history"
 )
@@ -314,6 +316,93 @@ func TestTriageBoundsUTF8(t *testing.T) {
 	}
 	if got := boundBytes("ok", 10); got != "ok" {
 		t.Fatalf("short bound %q", got)
+	}
+}
+
+func TestTriageLogCutKeepsValidUTF8(t *testing.T) {
+	// é is C3 A9. The 4096-byte window starts on A9.
+	const eAcute = "é"
+	dir := t.TempDir()
+	scenario := filepath.Join(dir, "scenario.yaml")
+	if err := os.WriteFile(scenario, []byte("name: demo\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	noNL := []byte(eAcute + strings.Repeat("a", triageLogMaxBytes-1))
+	if len(noNL) != triageLogMaxBytes+1 {
+		t.Fatalf("no-newline fixture len %d", len(noNL))
+	}
+	if noNL[0] != 0xC3 || noNL[1] != 0xA9 {
+		t.Fatalf("fixture bytes %x", noNL[:2])
+	}
+	writeCutFixture(t, dir, scenario, "no-nl", noNL)
+
+	// One newline, and it is the final byte. The window still starts on A9.
+	withNL := append([]byte("X"+eAcute+strings.Repeat("b", triageLogMaxBytes-2)), '\n')
+	window := withNL[len(withNL)-triageLogMaxBytes:]
+	if window[0] != 0xA9 || window[len(window)-1] != '\n' || bytes.Count(window, []byte{'\n'}) != 1 {
+		t.Fatalf("newline fixture window %x ... %x newlines %d", window[0], window[len(window)-1], bytes.Count(window, []byte{'\n'}))
+	}
+	writeCutFixture(t, dir, scenario, "trail-nl", withNL)
+}
+
+func writeCutFixture(t *testing.T, dir, scenario, name string, raw []byte) {
+	t.Helper()
+	logPath := filepath.Join(dir, name+".log")
+	if err := os.WriteFile(logPath, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lines, trunc, err := readLogTail(logPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !trunc {
+		t.Fatal("expected a cut tail")
+	}
+	for _, ln := range lines {
+		if !utf8.ValidString(ln) || strings.ContainsRune(ln, '\uFFFD') {
+			t.Fatalf("line %q", ln)
+		}
+	}
+	out := filepath.Join(dir, name)
+	facts := replayFacts{Verdict: "FAIL", LogLines: lines, LogTruncated: trunc}
+	if err := writeReplayBundle(out, scenario, scenario, "demo", 1, facts); err != nil {
+		t.Fatal(err)
+	}
+	body := readTestFile(t, filepath.Join(out, "triage.json"))
+	if bytes.Contains(body, []byte("\uFFFD")) || bytes.Contains(bytes.ToLower(body), []byte(`\ufffd`)) {
+		t.Fatalf("%s triage.json contains U+FFFD", name)
+	}
+	var doc triageDoc
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.LogTails) != 1 {
+		t.Fatalf("%s tails %+v", name, doc.LogTails)
+	}
+	for _, ln := range doc.LogTails[0].Lines {
+		if !utf8.ValidString(ln) || strings.ContainsRune(ln, '\uFFFD') {
+			t.Fatalf("%s line %q", name, ln)
+		}
+	}
+}
+
+func TestTriageUnreadableLogOmitsTail(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "target.log")
+	if err := os.Mkdir(logPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := readLogTail(logPath); err == nil || os.IsNotExist(err) {
+		t.Fatalf("directory log err = %v", err)
+	}
+	facts := collectReplayFacts(&adapterTrialResult{dir: dir, verdict: "FAIL"}, "/bin/sh")
+	if !facts.LogUnreadable || facts.LogTruncated || len(facts.LogLines) != 0 {
+		t.Fatalf("facts unreadable=%v trunc=%v lines=%v", facts.LogUnreadable, facts.LogTruncated, facts.LogLines)
+	}
+	doc := buildTriage("cfg.yaml", "demo", 1, facts)
+	if len(doc.LogTails) != 0 {
+		t.Fatalf("unreadable log emitted %+v", doc.LogTails)
 	}
 }
 

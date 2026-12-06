@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -116,6 +118,17 @@ type replayFacts struct {
 	// LogUnreadable is set when target.log exists but could not be read.
 	// The triage tail is then omitted.
 	LogUnreadable bool
+	// NodeLogs are node_<id>.log tails, sorted by id. When this is non-empty,
+	// triage uses these instead of the combined target.log tail.
+	NodeLogs []nodeLogTail
+}
+
+// nodeLogTail is one topology node's stdout and stderr.
+type nodeLogTail struct {
+	ID         int
+	Lines      []string
+	Truncated  bool
+	Unreadable bool
 }
 
 func fileSHA256(path string) (string, error) {
@@ -294,9 +307,56 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 			default:
 				facts.LogUnreadable = true
 			}
+			facts.NodeLogs = readNodeLogs(result.dir)
 		}
 	}
 	return facts
+}
+
+// readNodeLogs loads every node_<id>.log in the trial directory, sorted by id.
+func readNodeLogs(dir string) []nodeLogTail {
+	matches, err := filepath.Glob(filepath.Join(dir, "node_*.log"))
+	if err != nil || len(matches) == 0 {
+		return nil
+	}
+	ids := make([]int, 0, len(matches))
+	for _, match := range matches {
+		id, ok := nodeLogID(filepath.Base(match))
+		if !ok {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Ints(ids)
+	out := make([]nodeLogTail, 0, len(ids))
+	for _, id := range ids {
+		tail := nodeLogTail{ID: id}
+		lines, trunc, readErr := readLogTail(filepath.Join(dir, fmt.Sprintf("node_%d.log", id)))
+		if readErr != nil {
+			tail.Unreadable = true
+		} else {
+			tail.Lines = lines
+			tail.Truncated = trunc
+		}
+		out = append(out, tail)
+	}
+	return out
+}
+
+func nodeLogID(name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, "node_")
+	if !ok {
+		return 0, false
+	}
+	rest, ok = strings.CutSuffix(rest, ".log")
+	if !ok || rest == "" {
+		return 0, false
+	}
+	id, err := strconv.Atoi(rest)
+	if err != nil || id < 0 || strconv.Itoa(id) != rest {
+		return 0, false
+	}
+	return id, true
 }
 
 // missingReplayAck is why a PASS or LOST WRITE bundle cannot be saved.
@@ -393,18 +453,47 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 	return nil
 }
 
-// copyTrialLog adds the trial's combined stdout/stderr to a bundle directory.
+// copyTrialLog adds the trial's combined stdout/stderr and each node_<id>.log
+// to a bundle directory.
 func copyTrialLog(bundleDir, trialDir string) error {
-	src := filepath.Join(trialDir, "target.log")
-	in, err := os.Open(src)
+	if err := copyNamedLog(bundleDir, trialDir, "target.log"); err != nil {
+		return err
+	}
+	matches, err := filepath.Glob(filepath.Join(trialDir, "node_*.log"))
 	if err != nil {
+		return err
+	}
+	sort.Strings(matches)
+	for _, src := range matches {
+		name := filepath.Base(src)
+		if _, ok := nodeLogID(name); !ok {
+			continue
+		}
+		if err := copyFileTo(bundleDir, src, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyNamedLog(bundleDir, trialDir, name string) error {
+	src := filepath.Join(trialDir, name)
+	if _, err := os.Stat(src); err != nil {
 		if os.IsNotExist(err) {
 			return nil
 		}
 		return err
 	}
+	return copyFileTo(bundleDir, src, name)
+}
+
+func copyFileTo(bundleDir, src, name string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
 	defer in.Close()
-	out, err := os.Create(filepath.Join(bundleDir, "target.log"))
+	out, err := os.Create(filepath.Join(bundleDir, name))
 	if err != nil {
 		return err
 	}

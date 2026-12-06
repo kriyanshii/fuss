@@ -406,6 +406,53 @@ func TestTriageUnreadableLogOmitsTail(t *testing.T) {
 	}
 }
 
+func TestTriageNodeLogsAreSorted(t *testing.T) {
+	doc := buildTriage("cfg.yaml", "demo", 1, replayFacts{
+		Verdict:  "FAIL",
+		LogLines: []string{"combined"},
+		NodeLogs: []nodeLogTail{
+			{ID: 2, Lines: []string{"from-2"}},
+			{ID: 0, Lines: []string{"from-0"}},
+		},
+	})
+	if len(doc.LogTails) != 2 || doc.LogTails[0].Source != "node_0.log" || doc.LogTails[0].Lines[0] != "from-0" || doc.LogTails[1].Source != "node_2.log" {
+		t.Fatalf("%+v", doc.LogTails)
+	}
+}
+
+func TestCopyTrialLogCopiesNodeLogs(t *testing.T) {
+	trial := t.TempDir()
+	bundle := t.TempDir()
+	if err := os.WriteFile(filepath.Join(trial, "target.log"), []byte("combined\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trial, "node_1.log"), []byte("one\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trial, "node_0.log"), []byte("zero\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(trial, "node_x.log"), []byte("skip\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyTrialLog(bundle, trial); err != nil {
+		t.Fatal(err)
+	}
+	if string(readTestFile(t, filepath.Join(bundle, "node_0.log"))) != "zero\n" {
+		t.Fatal("node_0")
+	}
+	if string(readTestFile(t, filepath.Join(bundle, "node_1.log"))) != "one\n" {
+		t.Fatal("node_1")
+	}
+	if _, err := os.Stat(filepath.Join(bundle, "node_x.log")); !os.IsNotExist(err) {
+		t.Fatal("non-id log was copied")
+	}
+	logs := readNodeLogs(trial)
+	if len(logs) != 2 || logs[0].ID != 0 || logs[1].ID != 1 || logs[0].Lines[0] != "zero" {
+		t.Fatalf("%+v", logs)
+	}
+}
+
 func lastOrEmpty(lines []string) string {
 	if len(lines) == 0 {
 		return ""

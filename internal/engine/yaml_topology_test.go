@@ -1577,3 +1577,81 @@ func TestRestartedNodeReadyAfterQuietRecheck(t *testing.T) {
 		t.Fatalf("failed probe evidence %+v", ev)
 	}
 }
+
+func TestTopologyNodeLogsAppendAcrossRestart(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "node-logs.yaml")
+	body := []byte(`name: node-logs
+binary:
+  default: sh
+topology:
+  nodes: 2
+  start:
+    - /bin/sh
+    - -c
+    - echo boot-${i}; echo READY > ${dir}/ready-${i}; exec sleep 30
+  ready:
+    file: ${dir}/ready-${i}
+    contains: READY
+    timeout: 5s
+  stop_grace: 200ms
+`)
+	if err := os.WriteFile(cfg, body, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a, err := LoadYAMLTarget(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin, _, err := a.ResolveBinary("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	trial := t.TempDir()
+	at, err := a.Init(1, trial, bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log, err := os.Create(filepath.Join(trial, "target.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	hold, err := a.Start(at, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rt := at.Data()["topology"].(*topologyRuntime)
+	t.Cleanup(func() {
+		_ = a.stopTopology(rt)
+		if hold.Process != nil {
+			_ = hold.Process.Kill()
+			_, _ = hold.Process.Wait()
+		}
+	})
+	zero := string(readTestFile(t, filepath.Join(trial, "node_0.log")))
+	one := string(readTestFile(t, filepath.Join(trial, "node_1.log")))
+	if !strings.Contains(zero, "boot-0") || strings.Contains(zero, "boot-1") {
+		t.Fatalf("node_0.log %q", zero)
+	}
+	if !strings.Contains(one, "boot-1") || strings.Contains(one, "boot-0") {
+		t.Fatalf("node_1.log %q", one)
+	}
+	gen, err := a.killNode(rt, 0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.restartNode(rt, 0, gen, false); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for strings.Count(string(readTestFile(t, filepath.Join(trial, "node_0.log"))), "boot-0") < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("restart did not append: %q", readTestFile(t, filepath.Join(trial, "node_0.log")))
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if strings.Count(string(readTestFile(t, filepath.Join(trial, "node_1.log"))), "boot-1") != 1 {
+		t.Fatal("node 1 log changed")
+	}
+}

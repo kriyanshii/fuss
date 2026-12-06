@@ -148,8 +148,17 @@ func TestSaveFailedBundleSkipsPassWritesFail(t *testing.T) {
 		if triage.Verdict != "NONLINEARIZABLE" || triage.Seed != seed || triage.ReplayCommand != triageReplayCommand {
 			t.Fatalf("seed %d triage %+v", seed, triage)
 		}
-		if len(triage.LogTails) != 1 || triage.LogTails[0].Source != "target.log" {
+		if len(triage.LogTails) != 3 {
 			t.Fatalf("seed %d log tails %+v", seed, triage.LogTails)
+		}
+		for i, tail := range triage.LogTails {
+			name := fmt.Sprintf("node_%d.log", i)
+			if tail.Source != name {
+				t.Fatalf("seed %d log tails %+v", seed, triage.LogTails)
+			}
+			if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+				t.Fatalf("seed %d bundle missing %s: %v", seed, name, err)
+			}
 		}
 		found := false
 		for _, p := range raw {

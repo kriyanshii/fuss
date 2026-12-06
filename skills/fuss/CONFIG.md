@@ -785,7 +785,7 @@ A non-PASS bundle from `-save-failed-bundle`, a failing `-save-bundle`, or shrin
 | `unobserved_sometimes` | `sometimes` checks this seed did not observe. Each object has `name` and `reason`. A miss here did not fail the trial. |
 | `fault_window` | Nemesis events from the whole schedule. When the file would pass 64 KiB, the oldest events are dropped and `fault_window_truncated` is true. The kept events are the newest ones. |
 | `op_excerpt` | Client operations from the whole history, with the same cap. The oldest operations are dropped and `op_excerpt_truncated` is true. The kept operations are the newest ones. |
-| `log_tails` | Log tails. Each object has `source`, `truncated`, and `lines`. The only source today is `target.log`, the combined stdout and stderr of every node. `lines` is the trailing text, at most 200 lines and 4 KiB. `truncated` is true when earlier bytes were dropped. Later per-node logs can be added as more objects in this array. |
+| `log_tails` | Log tails. Each object has `source`, `truncated`, and `lines`. A topology trial has one entry per node, `source` `node_<id>.log`, sorted by id. Each file is that node's stdout and stderr, appended across restarts. A trial with no node logs uses `target.log`. `lines` is the trailing text, at most 200 lines and 4 KiB. `truncated` is true when earlier bytes were dropped. |
 
 `fault_window` events use the same object as `nemesis_events.json`. `dropped_files`, `dropped_bytes`, `dropped_dir_ops`, and `paused` stay inside `details` when the action recorded them. Check reasons are shortened to 1024 bytes. Empty lists are written as `[]`.
 

@@ -115,8 +115,11 @@ type topologyRuntime struct {
 	Pause      *pauseState
 	Nemesis    *nemesisRun
 	log        io.Writer
-	AllReady   bool
-	Stopped    bool
+	// nodeLogs are node_<id>.log, opened append-only for the life of the
+	// topology so a restart keeps the earlier output.
+	nodeLogs []*os.File
+	AllReady bool
+	Stopped  bool
 	// restarts are pending kill_node restart timers. stopTopology stops them
 	// under mu before it snapshots node processes, so a delayed restart cannot
 	// spawn a node after teardown begins.
@@ -642,6 +645,17 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 
 	rt := &topologyRuntime{ports: append(fixedPorts, listenerPorts(heldListeners)...), procs: newProcTracker(), Nodes: make([]*topologyNode, n), ProxyMode: topo.ProxyMode, log: log, NamedPorts: namedPorts}
 	t.Data()["topology"] = rt
+	if log != nil {
+		rt.nodeLogs = make([]*os.File, n)
+		logDir := filepath.Dir(log.Name())
+		for i := 0; i < n; i++ {
+			f, openErr := os.OpenFile(filepath.Join(logDir, fmt.Sprintf("node_%d.log", i)), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+			if openErr != nil {
+				return nil, fmt.Errorf("topology node %d log: %w", i, openErr)
+			}
+			rt.nodeLogs[i] = f
+		}
+	}
 	var backingRoot string
 	var mountDirs []string
 	defer func() {
@@ -815,8 +829,10 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			}
 			cmd := exec.Command(args[0], args[1:]...)
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			cmd.Stdout = log
-			cmd.Stderr = log
+			if w := rt.nodeWriter(i); w != nil {
+				cmd.Stdout = w
+				cmd.Stderr = w
+			}
 			y.applyEnv(cmd, vars)
 			startTime := time.Now()
 			if err := cmd.Start(); err != nil {
@@ -1198,6 +1214,11 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 		}
 	}
 	var err error
+	for _, f := range rt.nodeLogs {
+		if f != nil {
+			err = errors.Join(err, f.Close())
+		}
+	}
 	for i := len(rt.crashMounts) - 1; i >= 0; i-- {
 		if mount := rt.crashMounts[i]; mount != nil {
 			if closeErr := mount.Close(); closeErr != nil {
@@ -1206,6 +1227,18 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 		}
 	}
 	return err
+}
+
+// nodeWriter is the append-only log for one node. A nil writer means the
+// node shares the combined trial log.
+func (rt *topologyRuntime) nodeWriter(i int) io.Writer {
+	if rt != nil && i >= 0 && i < len(rt.nodeLogs) && rt.nodeLogs[i] != nil {
+		return rt.nodeLogs[i]
+	}
+	if rt != nil {
+		return rt.log
+	}
+	return nil
 }
 
 func signalTopologyCmd(cmd *exec.Cmd, signal syscall.Signal) error {
@@ -1410,9 +1443,9 @@ func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []str
 	if len(env) > 0 {
 		cmd.Env = append([]string(nil), env...)
 	}
-	if rt.log != nil {
-		cmd.Stdout = rt.log
-		cmd.Stderr = rt.log
+	if w := rt.nodeWriter(idx); w != nil {
+		cmd.Stdout = w
+		cmd.Stderr = w
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	rt.mu.Lock()

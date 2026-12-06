@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"unicode/utf8"
 
@@ -98,10 +99,30 @@ func buildTriage(scenarioPath, targetName string, seed int64, facts replayFacts)
 	}
 }
 
-// triageLogTails is the combined target.log tail. A missing log is an empty
-// tail. A log that exists but cannot be read is omitted, so the file does
-// not claim the tail was present and empty.
+// triageLogTails is one bounded tail per topology node, sorted by id.
+// A trial with no node logs keeps the combined target.log tail. A log that
+// exists but cannot be read is omitted.
 func triageLogTails(facts replayFacts) []triageLogTail {
+	if len(facts.NodeLogs) > 0 {
+		logs := append([]nodeLogTail(nil), facts.NodeLogs...)
+		sort.Slice(logs, func(i, j int) bool { return logs[i].ID < logs[j].ID })
+		tails := make([]triageLogTail, 0, len(logs))
+		for _, n := range logs {
+			if n.Unreadable {
+				continue
+			}
+			lines, trunc := capLogLines(n.Lines)
+			if n.Truncated {
+				trunc = true
+			}
+			tails = append(tails, triageLogTail{
+				Source:    fmt.Sprintf("node_%d.log", n.ID),
+				Truncated: trunc,
+				Lines:     lines,
+			})
+		}
+		return tails
+	}
 	if facts.LogUnreadable {
 		return []triageLogTail{}
 	}
@@ -209,19 +230,27 @@ func fitTriage(doc *triageDoc) error {
 }
 
 func shrinkLogTail(doc *triageDoc) bool {
-	if len(doc.LogTails) == 0 || len(doc.LogTails[0].Lines) == 0 {
+	best := -1
+	bestN := 0
+	for i := range doc.LogTails {
+		if n := len(doc.LogTails[i].Lines); n > bestN {
+			best = i
+			bestN = n
+		}
+	}
+	if best < 0 {
 		return false
 	}
-	lines := doc.LogTails[0].Lines
+	lines := doc.LogTails[best].Lines
 	n := len(lines) / 2
 	if n < 1 {
 		n = 1
 	}
-	doc.LogTails[0].Lines = lines[n:]
-	if doc.LogTails[0].Lines == nil {
-		doc.LogTails[0].Lines = []string{}
+	doc.LogTails[best].Lines = lines[n:]
+	if doc.LogTails[best].Lines == nil {
+		doc.LogTails[best].Lines = []string{}
 	}
-	doc.LogTails[0].Truncated = true
+	doc.LogTails[best].Truncated = true
 	return true
 }
 

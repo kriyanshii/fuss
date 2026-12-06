@@ -1,0 +1,55 @@
+# Planted stale read. Mode stale acknowledges a write after a majority and
+# keeps serving the old leader's local value after that leader is isolated.
+# The healthy baseline is repkv.yaml (mode correct), which exits 0.
+name: repkv-stale
+binary:
+  default: repkv
+  extra: ["./examples/repkv/repkv"]
+topology:
+  nodes: 3
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  peers:
+    port_name: raft
+    via_proxy: true
+  start:
+    - /bin/sh
+    - -c
+    - |
+      if [ "${i}" = "0" ]; then
+        ${binary} -drive-stale -dir ${dir} -n 3 -key ${seed}-0 -cut ${dir}/cut_now &
+      fi
+      exec ${binary} -id ${i} -data-dir ${data_dir} -peer-listen 127.0.0.1:${port} -peer-addrs '${peer_addr_0},${peer_addr_1},${peer_addr_2}' -client 127.0.0.1:0 -mode stale
+  ready:
+    file: "${data_dir}/ready"
+    contains: READY
+    timeout: 5s
+  stop_grace: 500ms
+fault:
+  isolate: node_0
+  after:
+    file:
+      glob: "${dir}/cut_now"
+      contains: NOW
+      poll: 10ms
+      timeout: 15s
+kill:
+  at: file
+  file:
+    glob: "${dir}/drive_done"
+    contains: DONE
+    poll: 10ms
+    timeout: 20s
+check:
+  command:
+    command: ["${binary}", "-verify-stale", "-dir", "${dir}", "-n", "3", "-key", "${seed}-0"]
+    as: out
+  rules:
+    - if: { out_contains: "NONLINEARIZABLE stale_read read_from=node_0 value=v1 new_leader=node_1 new_value=v2 after_cut=yes" }
+      verdict: NONLINEARIZABLE
+    - if: { out_contains: "NONLINEARIZABLE stale_read read_from=node_0 value=v1 new_leader=node_2 new_value=v2 after_cut=yes" }
+      verdict: NONLINEARIZABLE
+    - if: { out_contains: "UNKNOWN" }
+      verdict: UNKNOWN
+    - else: FAIL

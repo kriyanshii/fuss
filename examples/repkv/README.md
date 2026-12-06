@@ -6,6 +6,8 @@ Tiny three-node replicated KV for Fuss scenarios. Stdlib only.
 - Peer TCP through Fuss proxies when `topology.peers.via_proxy` is set
 - `-mode=correct`: the leader acks a PUT only after every follower has stored it
 - `-mode=bug`: the leader acks a PUT before replication. The isolate fixture holds replication behind a file gate.
+- `-mode=stale`: the leader acks a PUT after a majority and keeps serving its local value after it is isolated
+- `-mode=nofsync`: the process acknowledges a value by writing its data file without `fsync`
 
 `repkv.yaml` and `repkv-bug.yaml` are the isolate scenarios CI runs: one acknowledged write, a cut of `node_0`, then a read from a surviving leader. `repkv-http.yaml` and `repkv-http-bug.yaml` drive the same binaries with the core `http_kv` workload, one isolate nemesis, and the core `porcupine` and `eventually_available` checkers.
 
@@ -39,6 +41,8 @@ go build -o fuss .
 ```
 
 In [correct mode](repkv.yaml), the leader waits for every follower before acknowledging. The expected result is `PASS` and exit 0. In bug mode, the expected result is `LOST WRITE` and exit 1. Compare `evidence.isolate` for the cut and `evidence.check.out` for the read. See the [verdict reference](../../docs/verdicts.md).
+
+CI also runs two planted failures. [repkv-stale.yaml](repkv-stale.yaml) isolates the old leader after `v2` commits on the new one. The old leader still serves `v1`, the verdict is `NONLINEARIZABLE`, and fuss exits 1. [repkv-power-cut.yaml](repkv-power-cut.yaml) acknowledges a value without `fsync` and then takes `power_cut`. That step runs on Linux when `/dev/fuse` is present. The verdict is `LOST WRITE` and fuss exits 1. Both failure bundles include `triage.json`. The correct-mode run is the passing baseline.
 
 ## Replay
 

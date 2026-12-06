@@ -23,16 +23,20 @@ const electionTimeout = time.Second
 
 func main() {
 	drive := flag.Bool("drive", false, "PUT then fire isolate trigger")
+	driveStale := flag.Bool("drive-stale", false, "ack v1, isolate node 0, ack v2 on the new leader")
 	armCut := flag.Bool("arm-cut", false, "fire the isolate trigger once the leader is up, without a client write")
 	inflight := flag.Bool("inflight", false, "replicate, cut the leader, and let the client time out before any response")
 	verify := flag.Bool("verify", false, "GET key from new leader among nodes 1..n-1")
+	verifyStale := flag.Bool("verify-stale", false, "GET the isolated old leader after a newer write committed")
+	verifyNofsync := flag.Bool("verify-nofsync", false, "GET a key acknowledged before an unsynced power cut")
 	id := flag.Int("id", 0, "node index")
 	dataDir := flag.String("data-dir", "", "node data directory")
 	peerListen := flag.String("peer-listen", "", "peer listen addr (real port)")
 	peerAddrs := flag.String("peer-addrs", "", "comma list of peer dial addrs by index (empty=self)")
 	client := flag.String("client", "127.0.0.1:0", "client HTTP listen")
-	mode := flag.String("mode", "correct", "correct|bug")
+	mode := flag.String("mode", "correct", "correct|bug|stale|nofsync")
 	gate := flag.String("gate", "", "bug mode: hold replication until this file exists")
+	ackFile := flag.String("ack-file", "", "nofsync: acknowledgement recorded outside the data dir")
 	dir := flag.String("dir", "", "trial dir (drive/verify)")
 	n := flag.Int("n", 3, "node count (drive/verify)")
 	key := flag.String("key", "", "key (drive/verify)")
@@ -111,12 +115,18 @@ func main() {
 	switch {
 	case *verify:
 		os.Exit(runVerify(*dir, *n, *key, *cutNode, *readFault, *porcupineCheck, *initialValue, *schedule))
+	case *verifyStale:
+		os.Exit(runVerifyStale(*dir, *n, *key))
+	case *verifyNofsync:
+		os.Exit(runVerifyNofsync(*dir, *key, *ackFile))
 	case *schedule != "":
 		os.Exit(runSchedule(*dir, *n, *key, *cut, *gate, *schedule))
 	case *inflight:
 		os.Exit(runInflight(*dir, *n, *key, *cut, *gate))
 	case *armCut:
 		os.Exit(runArmCut(*dir, *n, *cut))
+	case *driveStale:
+		os.Exit(runDriveStale(*dir, *n, *key, *cut))
 	case *drive:
 		os.Exit(runDrive(*dir, *n, *key, *record, *cut, *gate, *mode))
 	default:
@@ -124,7 +134,7 @@ func main() {
 			fmt.Fprintln(os.Stderr, "repkv: -data-dir and -peer-listen required")
 			os.Exit(2)
 		}
-		os.Exit(runNode(*id, *dataDir, *peerListen, *peerAddrs, *client, *mode, *gate))
+		os.Exit(runNode(*id, *dataDir, *peerListen, *peerAddrs, *client, *mode, *gate, *ackFile, *key))
 	}
 }
 
@@ -143,7 +153,7 @@ type node struct {
 	pending     map[string]string // bug mode: waiting for gate
 }
 
-func runNode(id int, dataDir, peerListen, peerAddrs, client, mode, gate string) int {
+func runNode(id int, dataDir, peerListen, peerAddrs, client, mode, gate, ackFile, key string) int {
 	_ = os.MkdirAll(dataDir, 0o755)
 	peers := strings.Split(peerAddrs, ",")
 	for len(peers) <= id {
@@ -153,6 +163,12 @@ func runNode(id int, dataDir, peerListen, peerAddrs, client, mode, gate string) 
 		id: id, mode: mode, gate: gate, peers: peers,
 		store: map[string]string{}, pending: map[string]string{},
 		leader: 0, lastHB: time.Now(), heardLeader: id == 0,
+	}
+	if mode == "nofsync" {
+		if err := n.plantUnsynced(dataDir, ackFile, key); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
 	}
 	// Node 0 starts as leader; others follow until heartbeats stop.
 	if id != 0 {
@@ -263,6 +279,17 @@ func (n *node) handleK(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
+		// stale: ack after a majority, and keep serving the local value
+		// after this node loses the quorum. An isolated old leader can
+		// then return the previous value once a new leader has committed.
+		if n.mode == "stale" {
+			if !n.commitMajority(key, val) {
+				http.Error(w, "replicate failed", http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		// correct: ack only after every follower has stored this value.
 		if !n.commit(key, val) {
 			http.Error(w, "replicate failed", http.StatusServiceUnavailable)
@@ -286,6 +313,50 @@ func (n *node) replicateEvery(key, val string) bool {
 		}
 	}
 	return need > 0 && okN == need
+}
+
+// commitMajority stores val after a majority of voters, including this
+// node, have accepted it. Voters that are unreachable are not rolled back
+// onto, and this node still serves its previous value if it was not in
+// the majority.
+func (n *node) commitMajority(key, val string) bool {
+	n.writeMu.Lock()
+	defer n.writeMu.Unlock()
+	voters := 1
+	for j, addr := range n.peers {
+		if j != n.id && addr != "" {
+			voters++
+		}
+	}
+	need := remoteVotesNeeded(voters)
+	okN := 0
+	for j, addr := range n.peers {
+		if j == n.id || addr == "" {
+			continue
+		}
+		if sendRepl(addr, n.id, key, val) {
+			okN++
+		}
+		if okN >= need {
+			break
+		}
+	}
+	if okN < need {
+		return false
+	}
+	n.mu.Lock()
+	n.store[key] = val
+	n.mu.Unlock()
+	return true
+}
+
+// remoteVotesNeeded is the number of other voters a leader must reach
+// before its own vote completes a majority.
+func remoteVotesNeeded(voters int) int {
+	if voters < 1 {
+		return 0
+	}
+	return voters / 2
 }
 
 // commit replicates val to every follower, then stores it locally.
@@ -776,6 +847,241 @@ func waitFile(path string, timeout time.Duration) error {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+}
+
+// plantUnsynced acknowledges key=v by writing the data file without fsync.
+// The ack file lives outside the data directory, so a later power cut can
+// drop the data file and still leave the acknowledgement in place. A
+// restart loads whatever the data file still contains and does not write
+// the key again.
+func (n *node) plantUnsynced(dataDir, ackFile, key string) error {
+	loaded, err := loadKV(filepath.Join(dataDir, "kv"))
+	if err != nil {
+		return err
+	}
+	n.store = loaded
+	if ackFile == "" || key == "" {
+		return nil
+	}
+	if _, err := os.Stat(ackFile); err == nil {
+		return nil
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if err := writeNoSync(filepath.Join(dataDir, "kv"), key+"\tv\n"); err != nil {
+		return err
+	}
+	n.store[key] = "v"
+	return os.WriteFile(ackFile, []byte("ack "+key+"\n"), 0o644)
+}
+
+func loadKV(path string) (map[string]string, error) {
+	store := map[string]string{}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return store, nil
+		}
+		return nil, err
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		if line == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		store[k] = v
+	}
+	return store, nil
+}
+
+// writeNoSync creates or replaces path and does not call Sync.
+func writeNoSync(path, data string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return err
+	}
+	_, werr := f.WriteString(data)
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+func staleReadLine(value string, newLead int, newValue string) string {
+	return fmt.Sprintf("NONLINEARIZABLE stale_read read_from=node_0 value=%s new_leader=node_%d new_value=%s after_cut=yes", value, newLead, newValue)
+}
+
+func nofsyncLostLine(key string) string {
+	return fmt.Sprintf("LOST WRITE value_missing=yes acked=yes key=%s", key)
+}
+
+// runDriveStale acknowledges v1 on node 0, cuts that node away, then
+// acknowledges v2 on the leader that remains.
+func runDriveStale(dir string, n int, key, cut string) int {
+	defer func() {
+		_ = os.WriteFile(filepath.Join(dir, "drive_done"), []byte("DONE\n"), 0o644)
+	}()
+	clients, ok := waitClients(dir, n, 5*time.Second)
+	if !ok {
+		return 1
+	}
+	if !waitLeader(clients[0], 8*time.Second) {
+		fmt.Fprintln(os.Stderr, "stale: node 0 not leader")
+		return 1
+	}
+	if !putOK(clients[0], key, "v1", 5*time.Second) {
+		fmt.Fprintln(os.Stderr, "stale: v1 was not acknowledged")
+		return 1
+	}
+	if err := os.WriteFile(cut, []byte("NOW\n"), 0o644); err != nil {
+		fmt.Fprintf(os.Stderr, "stale: %v\n", err)
+		return 1
+	}
+	if err := waitIsolateApplied(dir, "node_0", 8*time.Second); err != nil {
+		fmt.Fprintf(os.Stderr, "stale: %v\n", err)
+		return 0
+	}
+	newLead := waitNewLeader(clients, 8*time.Second)
+	if newLead < 1 {
+		fmt.Fprintln(os.Stderr, "stale: no new leader")
+		return 0
+	}
+	if !putOK(clients[newLead], key, "v2", 5*time.Second) {
+		fmt.Fprintln(os.Stderr, "stale: v2 was not acknowledged")
+		return 0
+	}
+	return 0
+}
+
+func putOK(addr, key, val string, timeout time.Duration) bool {
+	put := &http.Client{Timeout: 3 * time.Second}
+	deadline := time.Now().Add(timeout)
+	for {
+		status, err := httpPut(put, addr, key, val)
+		if err == nil && status == http.StatusOK {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(40 * time.Millisecond)
+	}
+}
+
+func httpPut(client *http.Client, addr, key, val string) (int, error) {
+	req, err := http.NewRequest(http.MethodPut, "http://"+addr+"/k/"+key, strings.NewReader(val))
+	if err != nil {
+		return 0, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.StatusCode, nil
+}
+
+func httpGet(client *http.Client, addr, key string) (int, string, error) {
+	resp, err := client.Get("http://" + addr + "/k/" + key)
+	if err != nil {
+		return 0, "", err
+	}
+	defer resp.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return resp.StatusCode, "", err
+	}
+	return resp.StatusCode, string(b), nil
+}
+
+func waitNewLeader(clients []string, timeout time.Duration) int {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		for i := 1; i < len(clients); i++ {
+			id, err := leaderID(clients[i])
+			if err == nil && id == i {
+				return i
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return -1
+}
+
+func runVerifyStale(dir string, n int, key string) int {
+	doc, err := readIsolateApplied(dir)
+	if err != nil || !appliedOK(doc, "node_0") {
+		fmt.Println("UNKNOWN reason=cut_not_applied")
+		return 0
+	}
+	clients := make([]string, n)
+	for i := 0; i < n; i++ {
+		b, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("node%d", i), "client"))
+		if err != nil {
+			fmt.Println("UNKNOWN reason=no_client")
+			return 0
+		}
+		clients[i] = strings.TrimSpace(string(b))
+	}
+	newLead := waitNewLeader(clients, 8*time.Second)
+	if newLead < 1 {
+		fmt.Println("UNKNOWN reason=no_new_leader")
+		return 0
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	status, body, err := httpGet(client, clients[newLead], key)
+	if err != nil || status != http.StatusOK || strings.TrimSpace(body) != "v2" {
+		fmt.Printf("UNKNOWN reason=new_value status=%d\n", status)
+		return 0
+	}
+	status, body, err = httpGet(client, clients[0], key)
+	if err != nil {
+		fmt.Println("UNKNOWN reason=old_read_error")
+		return 0
+	}
+	if status == http.StatusOK && strings.TrimSpace(body) == "v1" {
+		fmt.Println(staleReadLine("v1", newLead, "v2"))
+		return 0
+	}
+	fmt.Printf("PASS read_from=node_0 status=%d value=%s new_leader=node_%d new_value=v2\n", status, strings.TrimSpace(body), newLead)
+	return 0
+}
+
+func runVerifyNofsync(dir, key, ackFile string) int {
+	if ackFile == "" {
+		ackFile = filepath.Join(dir, "acked")
+	}
+	b, err := os.ReadFile(ackFile)
+	if err != nil || !strings.Contains(string(b), "ack "+key+"\n") {
+		fmt.Println("UNKNOWN reason=no_ack")
+		return 0
+	}
+	addrB, err := os.ReadFile(filepath.Join(dir, "node0", "client"))
+	if err != nil {
+		fmt.Println("UNKNOWN reason=no_client")
+		return 0
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	status, body, err := httpGet(client, strings.TrimSpace(string(addrB)), key)
+	if err != nil {
+		fmt.Println("UNKNOWN reason=read_error")
+		return 0
+	}
+	if status == http.StatusNotFound {
+		fmt.Println(nofsyncLostLine(key))
+		return 0
+	}
+	if status == http.StatusOK && strings.TrimSpace(body) == "v" {
+		fmt.Printf("PASS value_present=yes key=%s\n", key)
+		return 0
+	}
+	fmt.Printf("UNKNOWN reason=read_unexpected status=%d\n", status)
+	return 0
 }
 
 // runArmCut opens the isolate for the read-error scenario. A slow or missed

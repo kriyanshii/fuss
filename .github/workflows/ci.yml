@@ -115,6 +115,9 @@ jobs:
         go build -o fuss .
         go build -o examples/repkv/repkv ./examples/repkv
 
+    # Healthy baseline. A correct cluster must exit 0. The two planted
+    # targets below must exit 1, and each failure bundle must contain
+    # triage.json. power_cut runs only on Linux when /dev/fuse exists.
     - name: Correct mode
       run: |
         set +e
@@ -153,3 +156,36 @@ jobs:
           exit 1
         fi
         python3 scripts/assert_repkv_json.py repkv-read-error.json UNKNOWN 10
+
+    - name: Stale read from isolated old leader
+      run: |
+        set +e
+        rm -rf repkv-stale-bundle
+        ./fuss -target-config=examples/repkv/repkv-stale.yaml -target=./examples/repkv/repkv -seed=1 -n=1 -json -save-failed-bundle repkv-stale-bundle > repkv-stale.json
+        rc=$?
+        set -e
+        if [ "$rc" -ne 1 ]; then
+          echo "fuss exited $rc, want 1"
+          cat repkv-stale.json
+          exit 1
+        fi
+        python3 scripts/assert_planted_bundle.py repkv-stale.json NONLINEARIZABLE 1 repkv-stale-bundle/seed-1
+
+    - name: Unfsynced power_cut
+      if: runner.os == 'Linux'
+      run: |
+        if [ ! -e /dev/fuse ]; then
+          echo "skip: /dev/fuse is not available"
+          exit 0
+        fi
+        set +e
+        rm -rf repkv-power-cut-bundle
+        ./fuss -target-config=examples/repkv/repkv-power-cut.yaml -target=./examples/repkv/repkv -seed=1 -n=1 -json -save-failed-bundle repkv-power-cut-bundle > repkv-power-cut.json
+        rc=$?
+        set -e
+        if [ "$rc" -ne 1 ]; then
+          echo "fuss exited $rc, want 1"
+          cat repkv-power-cut.json
+          exit 1
+        fi
+        python3 scripts/assert_planted_bundle.py repkv-power-cut.json "LOST WRITE" 1 repkv-power-cut-bundle/seed-1 power_cut

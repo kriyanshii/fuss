@@ -68,16 +68,23 @@ func (c *pageCache) overlayStatx(id fileID, out *fuse.StatxOut) {
 	}
 }
 
+func (c *pageCache) visibleLinkCount(id fileID, nlink uint64) uint64 {
+	if c == nil {
+		return nlink
+	}
+	hidden := c.hidden[id]
+	if nlink <= hidden {
+		return 0
+	}
+	return nlink - hidden
+}
+
 func (c *pageCache) visibleLinks(f *os.File) (uint64, error) {
 	var st unix.Stat_t
 	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
 		return 0, err
 	}
-	hidden := c.hidden[fileID{uint64(st.Dev), st.Ino}]
-	if uint64(st.Nlink) <= hidden {
-		return 0, nil
-	}
-	return uint64(st.Nlink) - hidden, nil
+	return c.visibleLinkCount(fileID{uint64(st.Dev), st.Ino}, uint64(st.Nlink)), nil
 }
 
 func (c *pageCache) evictIfUnlinked(id fileID) {
@@ -175,7 +182,11 @@ func (n *cacheNode) Create(ctx context.Context, name string, flags, mode uint32,
 		j.release(key)
 		return nil, nil, 0, errno
 	}
-	j.ops = append(j.ops, dirOp{to: key})
+	op := dirOp{to: key}
+	if cn, ok := child.Operations().(*cacheNode); ok {
+		op.created = cn.id
+	}
+	j.ops = append(j.ops, op)
 	return child, f, fuse.FOPEN_DIRECT_IO, 0
 }
 
@@ -228,7 +239,7 @@ func (n *cacheNode) Statx(ctx context.Context, handle fs.FileHandle, flags uint3
 }
 
 func (n *cacheNode) Link(ctx context.Context, target fs.InodeEmbedder, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	return n.created(ctx, name, func() (*fs.Inode, syscall.Errno) {
+	return n.created(ctx, name, false, func() (*fs.Inode, syscall.Errno) {
 		child, errno := n.LoopbackNode.Link(ctx, target, name, out)
 		if errno == 0 {
 			if cn, ok := child.Operations().(*cacheNode); ok {

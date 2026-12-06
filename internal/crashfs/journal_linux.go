@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	iofs "io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -35,6 +36,7 @@ type dirOp struct {
 	backup     string
 	hidden     fileID
 	savedDir   fileID
+	created    fileID // new inode whose unsynced create rollback removes
 }
 
 func (op dirOp) twoParents() bool {
@@ -245,6 +247,138 @@ func (j *dirJournal) commit(cache *pageCache, parent fileID) error {
 	return errors.Join(err, j.tidy())
 }
 
+// removedInodes returns file inodes whose remaining visible link count drops
+// to 0 after rollback executes its os.RemoveAll(j.path(op.to)) operations.
+// PowerCut skips torn-flushing these inodes so TornFiles and TornBytes never
+// report files that rollback immediately deletes.
+func (j *dirJournal) removedInodes(cache *pageCache) map[fileID]bool {
+	removed := make(map[fileID]uint64)
+	nlinks := make(map[fileID]uint64)
+	visitedEntries := make(map[entry]bool)
+	visitedDirs := make(map[fileID]bool)
+	var forced map[fileID]bool
+
+	recordFile := func(id fileID, nlink uint64) {
+		removed[id]++
+		nlinks[id] = nlink
+	}
+
+	walkDir := func(rootPath string, rootID fileID) {
+		if visitedDirs[rootID] {
+			return
+		}
+		visitedDirs[rootID] = true
+		dirIDs := map[string]fileID{rootPath: rootID}
+		_ = filepath.WalkDir(rootPath, func(p string, d iofs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return nil
+			}
+			if p == rootPath {
+				return nil
+			}
+			if parentID, ok := dirIDs[filepath.Dir(p)]; ok {
+				e := entry{parent: parentID, name: d.Name()}
+				if visitedEntries[e] {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				visitedEntries[e] = true
+			}
+			var st unix.Stat_t
+			if err := unix.Lstat(p, &st); err != nil {
+				return nil
+			}
+			id := fileID{uint64(st.Dev), st.Ino}
+			if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+				if visitedDirs[id] {
+					return filepath.SkipDir
+				}
+				visitedDirs[id] = true
+				dirIDs[p] = id
+				return nil
+			}
+			recordFile(id, uint64(st.Nlink))
+			return nil
+		})
+	}
+
+	for i, op := range j.ops {
+		if op.reversed || op.to.name == "" || op.from.name != "" {
+			continue
+		}
+		cur := op.to
+		for _, next := range j.ops[i+1:] {
+			if next.reversed {
+				continue
+			}
+			if next.exchange {
+				if next.from == cur {
+					cur = next.to
+				} else if next.to == cur {
+					cur = next.from
+				}
+			} else if next.from == cur {
+				if next.to.name != "" {
+					cur = next.to
+				} else {
+					cur = entry{}
+					break
+				}
+			} else if next.to == cur {
+				cur = entry{}
+				break
+			}
+		}
+		matchedCreated := false
+		if cur.name != "" && j.pins[cur.parent] != nil && !visitedEntries[cur] {
+			visitedEntries[cur] = true
+			p := j.path(cur)
+			var st unix.Stat_t
+			if err := unix.Lstat(p, &st); err == nil {
+				id := fileID{uint64(st.Dev), st.Ino}
+				if id == op.created {
+					matchedCreated = true
+				}
+				if st.Mode&unix.S_IFMT == unix.S_IFDIR {
+					walkDir(p, id)
+				} else {
+					recordFile(id, uint64(st.Nlink))
+				}
+			}
+		} else if cur.name != "" && visitedEntries[cur] && op.created != (fileID{}) {
+			matchedCreated = true
+		}
+		if op.created != (fileID{}) && !matchedCreated {
+			if forced == nil {
+				forced = make(map[fileID]bool)
+			}
+			forced[op.created] = true
+		}
+	}
+
+	if len(removed) == 0 && len(forced) == 0 {
+		return nil
+	}
+	var out map[fileID]bool
+	add := func(id fileID) {
+		if out == nil {
+			out = make(map[fileID]bool)
+		}
+		out[id] = true
+	}
+	for id := range forced {
+		add(id)
+	}
+	for id, count := range removed {
+		if cache.visibleLinkCount(id, nlinks[id]) <= count {
+			add(id)
+		}
+	}
+	return out
+}
+
 func (j *dirJournal) rollback(cache *pageCache) (int, error) {
 	defer func() { j.ops = slices.DeleteFunc(j.ops, func(op dirOp) bool { return op == (dirOp{}) }) }()
 	count := 0
@@ -361,7 +495,7 @@ func (dir *cacheDir) Fsyncdir(ctx context.Context, flags uint32) syscall.Errno {
 	return fs.ToErrno(dir.node.mount.journal.commit(cache, dir.node.id))
 }
 
-func (n *cacheNode) created(ctx context.Context, name string, makeNode func() (*fs.Inode, syscall.Errno)) (*fs.Inode, syscall.Errno) {
+func (n *cacheNode) created(ctx context.Context, name string, fresh bool, makeNode func() (*fs.Inode, syscall.Errno)) (*fs.Inode, syscall.Errno) {
 	cache := &n.mount.cache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -380,16 +514,22 @@ func (n *cacheNode) created(ctx context.Context, name string, makeNode func() (*
 	if errno != 0 {
 		j.release(key)
 	} else {
-		j.ops = append(j.ops, dirOp{to: key})
+		op := dirOp{to: key}
+		if fresh {
+			if cn, ok := node.Operations().(*cacheNode); ok {
+				op.created = cn.id
+			}
+		}
+		j.ops = append(j.ops, op)
 	}
 	return node, errno
 }
 func (n *cacheNode) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	return n.created(ctx, name, func() (*fs.Inode, syscall.Errno) { return n.LoopbackNode.Mkdir(ctx, name, mode, out) })
+	return n.created(ctx, name, true, func() (*fs.Inode, syscall.Errno) { return n.LoopbackNode.Mkdir(ctx, name, mode, out) })
 }
 func (n *cacheNode) Mknod(ctx context.Context, name string, mode, rdev uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	return n.created(ctx, name, func() (*fs.Inode, syscall.Errno) { return n.LoopbackNode.Mknod(ctx, name, mode, rdev, out) })
+	return n.created(ctx, name, true, func() (*fs.Inode, syscall.Errno) { return n.LoopbackNode.Mknod(ctx, name, mode, rdev, out) })
 }
 func (n *cacheNode) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
-	return n.created(ctx, name, func() (*fs.Inode, syscall.Errno) { return n.LoopbackNode.Symlink(ctx, target, name, out) })
+	return n.created(ctx, name, true, func() (*fs.Inode, syscall.Errno) { return n.LoopbackNode.Symlink(ctx, target, name, out) })
 }

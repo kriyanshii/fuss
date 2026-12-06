@@ -316,7 +316,7 @@ func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev N
 		if err != nil {
 			replayEv.Details = actionDetails(action, "error="+err.Error())
 		} else {
-			replayEv.Details = actionDetails(action, y.powerCutNodes(rt, indices, action.restartDelay))
+			replayEv.Details = actionDetails(action, y.powerCutNodes(rt, indices, action.restartDelay, cutOptions(t, rt, action)))
 		}
 		rt.recordNemesisAt(origin, when, replayEv)
 		return
@@ -399,13 +399,36 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 		}
 	}
 	if ev.Action == "power_cut" {
-		if scope := nemesisDetail(ev.Details, "scope"); scope != "" {
+		beforeErr, _, _ := strings.Cut(ev.Details, "error=")
+		if scope := nemesisDetail(beforeErr, "scope"); scope != "" {
 			match.Scope = scope
 		} else if match.Scope == "" {
 			match.Scope = "single"
 		}
-		if delay, err := time.ParseDuration(nemesisDetail(ev.Details, "restart_delay")); err == nil && delay >= 0 {
+		if delay, err := time.ParseDuration(nemesisDetail(beforeErr, "restart_delay")); err == nil && delay >= 0 {
 			match.restartDelay = delay
+		}
+		if raw := nemesisDetail(beforeErr, "torn_seed"); raw != "" {
+			if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				match.tornSeed = n
+				match.tornSeedSet = true
+				match.TornWrites = true
+				if rawSector := nemesisDetail(beforeErr, "sector_size"); rawSector != "" {
+					if s, err := strconv.Atoi(rawSector); err == nil && validSectorSize(s) {
+						match.SectorSize = s
+					}
+				}
+			} else {
+				match.TornWrites = false
+				match.SectorSize = 0
+				match.tornSeed = 0
+				match.tornSeedSet = false
+			}
+		} else {
+			match.TornWrites = false
+			match.SectorSize = 0
+			match.tornSeed = 0
+			match.tornSeedSet = false
 		}
 	}
 	if ev.Action == "pause_node" {
@@ -528,7 +551,7 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 			ev.Targets[i] = nodeName(idx)
 		}
 		when = time.Now()
-		ev.Details = actionDetails(action, y.powerCutNodes(rt, indices, action.restartDelay))
+		ev.Details = actionDetails(action, y.powerCutNodes(rt, indices, action.restartDelay, cutOptions(t, rt, action)))
 	case "pause_node":
 		indices, err := y.pauseTargetIndices(t, rt, action, rng)
 		if err != nil {
@@ -1183,10 +1206,72 @@ func (y *YAMLAdapter) powerCutTargetIndices(t *BaseTrial, rt *topologyRuntime, a
 }
 
 func (y *YAMLAdapter) powerCutNode(rt *topologyRuntime, idx int, delay time.Duration) string {
-	return y.powerCutNodes(rt, []int{idx}, delay)
+	return y.powerCutNodes(rt, []int{idx}, delay, crashfs.CutOptions{})
 }
 
-func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay time.Duration) string {
+// tornWriteSeed is an independent generator seed for one power_cut.
+// It does not draw from the schedule RNG, so live, replay, and shrink keep
+// the same workload draws. Replay and shrink reuse the recorded torn_seed.
+func tornWriteSeed(trialSeed int64, eventIndex int) int64 {
+	x := uint64(trialSeed) ^ (uint64(eventIndex+1) * 0x9E3779B97F4A7C15)
+	x ^= x >> 30
+	x *= 0xBF58476D1CE4E5B9
+	x ^= x >> 27
+	x *= 0x94D049BB133111EB
+	x ^= x >> 31
+	if x == 0 {
+		x = 1
+	}
+	return int64(x)
+}
+
+func cutOptions(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction) crashfs.CutOptions {
+	if !action.TornWrites {
+		return crashfs.CutOptions{}
+	}
+	seed := action.tornSeed
+	if !action.tornSeedSet {
+		idx := 0
+		if rt != nil {
+			rt.mu.Lock()
+			if rt.Nemesis != nil {
+				idx = len(rt.Nemesis.Events)
+			}
+			rt.mu.Unlock()
+		}
+		trial := int64(0)
+		if t != nil {
+			trial = t.Seed()
+		}
+		seed = tornWriteSeed(trial, idx)
+	}
+	sector := action.SectorSize
+	if sector == 0 {
+		sector = 4096
+	}
+	return crashfs.CutOptions{TornWrites: true, SectorSize: sector, Seed: seed}
+}
+
+func formatPowerCutDetail(total crashfs.DropStats, restartStatus string, opts crashfs.CutOptions, firstErr error) string {
+	detail := fmt.Sprintf("dropped_files=%d dropped_bytes=%d dropped_dir_ops=%d", total.Files, total.Bytes, total.DirOps)
+	if opts.TornWrites {
+		if total.TornFiles > 0 || total.TornBytes > 0 {
+			detail += fmt.Sprintf(" torn_files=%d torn_bytes=%d", total.TornFiles, total.TornBytes)
+		}
+		sector := opts.SectorSize
+		if sector <= 0 {
+			sector = 4096
+		}
+		detail += fmt.Sprintf(" torn_seed=%d sector_size=%d", opts.Seed, sector)
+	}
+	detail += " " + restartStatus
+	if firstErr != nil {
+		detail += " error=" + firstErr.Error()
+	}
+	return detail
+}
+
+func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay time.Duration, opts crashfs.CutOptions) string {
 	if len(indices) == 0 {
 		return "error=no running topology nodes"
 	}
@@ -1244,10 +1329,16 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 		}
 		for i, m := range mounts {
 			if errs[i] == nil {
-				st := m.DropDirty()
+				nodeOpts := opts
+				if nodeOpts.TornWrites {
+					nodeOpts.Seed = tornWriteSeed(opts.Seed, indices[i])
+				}
+				st := m.PowerCut(nodeOpts)
 				total.Files += st.Files
 				total.Bytes += st.Bytes
 				total.DirOps += st.DirOps
+				total.TornFiles += st.TornFiles
+				total.TornBytes += st.TornBytes
 				if st.Err != nil && firstErr == nil {
 					firstErr = fmt.Errorf("node %d rollback: %w", indices[i], st.Err)
 				}
@@ -1283,10 +1374,7 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 	if killedCount == 0 {
 		return "error=" + firstErr.Error()
 	}
-	if firstErr != nil {
-		return fmt.Sprintf("dropped_files=%d dropped_bytes=%d dropped_dir_ops=%d %s error=%s", total.Files, total.Bytes, total.DirOps, restartStatus, firstErr.Error())
-	}
-	return fmt.Sprintf("dropped_files=%d dropped_bytes=%d dropped_dir_ops=%d %s", total.Files, total.Bytes, total.DirOps, restartStatus)
+	return formatPowerCutDetail(total, restartStatus, opts, firstErr)
 }
 
 func (y *YAMLAdapter) scheduleNodeRestart(rt *topologyRuntime, idx, gen int, delay time.Duration) string {

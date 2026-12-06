@@ -547,12 +547,26 @@ the same `${data_dir}` after `restart_delay`.
   `random`, `leader`, or a node index); rejected when `scope` is `majority`
   or `all`.
 
+- `torn_writes` (default `false`): when `true`, unsynced regular-file data
+  that spans at least two sectors keeps a deterministic prefix of those
+  sectors and drops the tail. `false` drops every unsynced write, the same
+  as v0.8.0. Synced data is never torn. A create that directory rollback
+  will remove is not partially flushed.
+- `sector_size` (default `4096` when `torn_writes` is true): power of two
+  from 512 to 65536. Rejected when `torn_writes` is false, or when the
+  value is not in that set.
+
 The event's `details` includes `scope`, `restart_delay`, and aggregated
-`dropped_files`, `dropped_bytes`, and `dropped_dir_ops`. A cut with zero
-dropped files and zero undone directory operations appears in `summary.txt` but does not satisfy
-`fault_action_fired` or `fault_during_inflight`. Replay, `-shrink-bundle`, and
+`dropped_files`, `dropped_bytes`, and `dropped_dir_ops`. With `torn_writes`
+enabled it also includes `torn_seed` and `sector_size`, plus `torn_files`
+and `torn_bytes` when they are non-zero. `torn_bytes` is the persisted
+prefix. `dropped_bytes` remains the discarded remainder. A cut with zero
+dropped files, zero torn files, and zero undone directory operations appears in `summary.txt` but does not satisfy
+`fault_action_fired` or `fault_during_inflight`. `torn_files` greater than
+zero counts as fired, and the count is read from the text before `error=`.
+Replay, `-shrink-bundle`, and
 `fuss shrink` re-run the exact recorded `targets` list, `scope`, `restart_delay`,
-and `pause_duration`.
+`torn_seed`, `sector_size`, and `pause_duration`.
 
 `fuss shrink <bundle-dir>` delta-debugs that bundle's `nemesis_events.json`
 down to the smallest subset that still reproduces the saved failure verdict.
@@ -569,6 +583,7 @@ Examples:
 - `{ type: power_cut, target: random, restart_delay: 250ms }`
 - `{ type: power_cut, scope: majority, restart_delay: 1s }`
 - `{ type: power_cut, scope: all, restart_delay: 1s }`
+- `{ type: power_cut, target: "0", torn_writes: true, sector_size: 4096 }`
 
 See [crash filesystem semantics](../../internal/crashfs/README.md) for
 the file and directory behavior.

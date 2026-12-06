@@ -238,6 +238,12 @@ func formatNemesisSummary(b *strings.Builder, events []NemesisEvent) {
 				if ops := nemesisDetail(beforeErr, "dropped_dir_ops"); ops != "" {
 					fmt.Fprintf(b, " dropped_dir_ops=%s", ops)
 				}
+				if files := nemesisDetail(beforeErr, "torn_files"); files != "" {
+					fmt.Fprintf(b, " torn_files=%s", files)
+				}
+				if nbytes := nemesisDetail(beforeErr, "torn_bytes"); nbytes != "" {
+					fmt.Fprintf(b, " torn_bytes=%s", nbytes)
+				}
 				if hasErr && errDetail != "" {
 					fmt.Fprintf(b, " error=%s", errDetail)
 				}
@@ -431,7 +437,8 @@ func nemesisActionFired(ev NemesisEvent) bool {
 	if ev.Action == "power_cut" {
 		files, _ := powerCutCount(ev.Details, "dropped_files")
 		ops, _ := powerCutCount(ev.Details, "dropped_dir_ops")
-		return files > 0 || ops > 0
+		torn, _ := powerCutCount(ev.Details, "torn_files")
+		return files > 0 || ops > 0 || torn > 0
 	}
 	return true
 }

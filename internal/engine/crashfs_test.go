@@ -36,6 +36,118 @@ properties:
       fault_action_fired: {action: power_cut}
 `
 
+func TestPowerCutTornConfigValidation(t *testing.T) {
+	base := `
+name: torn
+topology:
+  nodes: 1
+  crash_fs: true
+  start: ["/bin/sleep", "1"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+    - %s
+`
+	if _, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(base, `{ type: power_cut, target: "0", torn_writes: true }`))); err != nil {
+		t.Fatal(err)
+	}
+	y, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(base, `{ type: power_cut, target: "0", torn_writes: true, sector_size: 512 }`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !y.cfg.Nemesis.Actions[0].TornWrites || y.cfg.Nemesis.Actions[0].SectorSize != 512 {
+		t.Fatalf("parsed action = %+v", y.cfg.Nemesis.Actions[0])
+	}
+	for _, tc := range []struct{ action, want string }{
+		{`{ type: heal_all, torn_writes: true }`, "torn_writes is only valid on power_cut"},
+		{`{ type: power_cut, target: "0", sector_size: 4096 }`, "sector_size requires torn_writes: true"},
+		{`{ type: power_cut, target: "0", torn_writes: true, sector_size: 1000 }`, "power of two"},
+		{`{ type: power_cut, target: "0", torn_writes: true, sector_size: 256 }`, "power of two"},
+	} {
+		_, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(base, tc.action)))
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: %v", tc.action, err)
+		}
+	}
+}
+
+func TestPowerCutTornReportingAndReplay(t *testing.T) {
+	ev := NemesisEvent{
+		TimestampNS: 20,
+		Action:      "power_cut",
+		Targets:     []string{"node_0"},
+		Details:     "scope=single restart_delay=0s dropped_files=1 dropped_bytes=4096 dropped_dir_ops=0 torn_files=1 torn_bytes=8192 torn_seed=99 sector_size=4096 restarted",
+	}
+	if !faultActionFired([]NemesisEvent{ev}, "power_cut") {
+		t.Fatal("torn power_cut did not satisfy fault_action_fired")
+	}
+	masked := ev
+	masked.Details = "dropped_files=0 dropped_bytes=0 dropped_dir_ops=0 error=torn_files=4"
+	if faultActionFired([]NemesisEvent{masked}, "power_cut") {
+		t.Fatal("torn_files after error= counted as fired")
+	}
+	var summary strings.Builder
+	formatNemesisSummary(&summary, []NemesisEvent{ev})
+	if !strings.Contains(summary.String(), "dropped_files=1") || !strings.Contains(summary.String(), "torn_files=1") || !strings.Contains(summary.String(), "torn_bytes=8192") {
+		t.Fatalf("summary missing torn metrics:\n%s", summary.String())
+	}
+	trial := NewBaseTrial(1, t.TempDir(), "/bin/sh", "torn")
+	trial.Data()["topology"] = &topologyRuntime{Nemesis: &nemesisRun{Events: []NemesisEvent{ev}}}
+	ruled := (&YAMLAdapter{}).withTornSummary(trial, CheckResult{Verdict: "FAIL"})
+	if !strings.Contains(ruled.Summary, "torn_files=1") || !strings.Contains(ruled.Summary, "torn_bytes=8192") || !strings.Contains(ruled.Summary, "dropped_files=1") {
+		t.Fatalf("rule summary = %q", ruled.Summary)
+	}
+	if kept := (&YAMLAdapter{}).withTornSummary(trial, CheckResult{Verdict: "PASS"}); kept.Summary != "" {
+		t.Fatalf("PASS summary = %q", kept.Summary)
+	}
+	maskedTrial := NewBaseTrial(1, t.TempDir(), "/bin/sh", "torn")
+	maskedTrial.Data()["topology"] = &topologyRuntime{Nemesis: &nemesisRun{Events: []NemesisEvent{masked}}}
+	if ignored := (&YAMLAdapter{}).withTornSummary(maskedTrial, CheckResult{Verdict: "FAIL"}); ignored.Summary != "" {
+		t.Fatalf("withTornSummary matched torn_files after error=: %q", ignored.Summary)
+	}
+	zeroTorn := ev
+	zeroTorn.Details = "scope=single restart_delay=0s dropped_files=1 dropped_bytes=4096 dropped_dir_ops=0 torn_files=0 torn_bytes=0 torn_seed=99 sector_size=4096 restarted"
+	zeroTrial := NewBaseTrial(1, t.TempDir(), "/bin/sh", "torn")
+	zeroTrial.Data()["topology"] = &topologyRuntime{Nemesis: &nemesisRun{Events: []NemesisEvent{zeroTorn}}}
+	if ignored := (&YAMLAdapter{}).withTornSummary(zeroTrial, CheckResult{Verdict: "FAIL"}); ignored.Summary != "" {
+		t.Fatalf("withTornSummary matched torn_files=0: %q", ignored.Summary)
+	}
+	y := &YAMLAdapter{cfg: yamlTarget{Nemesis: yamlNemesis{Actions: []yamlNemesisAction{{
+		Type: "power_cut", Target: "0", TornWrites: false, SectorSize: 0,
+	}}}}}
+	got := y.actionForReplay(ev)
+	if !got.TornWrites || !got.tornSeedSet || got.tornSeed != 99 || got.SectorSize != 4096 || got.restartDelay != 0 {
+		t.Fatalf("actionForReplay = %+v", got)
+	}
+	// Mixed torn/non-torn YAML: a non-torn event must not inherit torn settings
+	// from a torn power_cut action listed first in YAML.
+	mixed := &YAMLAdapter{cfg: yamlTarget{Nemesis: yamlNemesis{Actions: []yamlNemesisAction{
+		{Type: "power_cut", Target: "0", TornWrites: true, SectorSize: 512},
+		{Type: "power_cut", Target: "0", TornWrites: false, SectorSize: 0},
+	}}}}
+	nonTornEv := NemesisEvent{
+		TimestampNS: 30,
+		Action:      "power_cut",
+		Targets:     []string{"node_0"},
+		Details:     "scope=single restart_delay=0s dropped_files=1 dropped_bytes=8 dropped_dir_ops=0 restarted",
+	}
+	gotNonTorn := mixed.actionForReplay(nonTornEv)
+	if gotNonTorn.TornWrites || gotNonTorn.SectorSize != 0 || gotNonTorn.tornSeed != 0 || gotNonTorn.tornSeedSet {
+		t.Fatalf("non-torn event inherited torn fields: %+v", gotNonTorn)
+	}
+	errTornEv := nonTornEv
+	errTornEv.Details = "scope=single restart_delay=0s dropped_files=0 dropped_bytes=0 dropped_dir_ops=0 error=torn_seed=99 sector_size=4096"
+	gotErrTorn := mixed.actionForReplay(errTornEv)
+	if gotErrTorn.TornWrites || gotErrTorn.SectorSize != 0 || gotErrTorn.tornSeed != 0 || gotErrTorn.tornSeedSet {
+		t.Fatalf("error text torn_seed leaked into replay action: %+v", gotErrTorn)
+	}
+	plain := formatPowerCutDetail(crashfs.DropStats{Files: 1, Bytes: 8, DirOps: 0}, "restarted", crashfs.CutOptions{}, nil)
+	if plain != "dropped_files=1 dropped_bytes=8 dropped_dir_ops=0 restarted" {
+		t.Fatalf("default detail = %q", plain)
+	}
+}
+
 func TestPowerCutValidationAndHostSupport(t *testing.T) {
 	_, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(powerCutYAML, false)))
 	if err == nil || !strings.Contains(err.Error(), "power_cut requires topology.crash_fs: true") {
@@ -170,7 +282,8 @@ func TestDurabilityChecksRequireWritesAndPreserveSafetySummary(t *testing.T) {
 }
 
 type fakeCrashFS struct {
-	calls []string
+	calls   []string
+	cutOpts []crashfs.CutOptions
 }
 
 func (f *fakeCrashFS) Freeze()   { f.calls = append(f.calls, "freeze") }
@@ -179,7 +292,58 @@ func (f *fakeCrashFS) DropDirty() crashfs.DropStats {
 	f.calls = append(f.calls, "drop")
 	return crashfs.DropStats{}
 }
+func (f *fakeCrashFS) PowerCut(opts crashfs.CutOptions) crashfs.DropStats {
+	f.cutOpts = append(f.cutOpts, opts)
+	return f.DropDirty()
+}
 func (f *fakeCrashFS) Close() error { f.calls = append(f.calls, "close"); return nil }
+
+func TestPowerCutMultiNodeDerivesDistinctTornSeeds(t *testing.T) {
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{CrashFS: true, StopGrace: "20ms"}}}
+	spawn := func(rt *topologyRuntime, idx int) *topologyNode {
+		t.Helper()
+		cmd := exec.Command("/bin/sleep", "60")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		n := &topologyNode{
+			Index:    idx,
+			PID:      cmd.Process.Pid,
+			DataDir:  t.TempDir(),
+			cmd:      cmd,
+			waitDone: done,
+			args:     []string{"/bin/sleep", "60"},
+		}
+		go y.watchCmd(rt, n, cmd, done, n.PID)
+		return n
+	}
+	m0, m1 := &fakeCrashFS{}, &fakeCrashFS{}
+	rt := &topologyRuntime{
+		Nodes:       make([]*topologyNode, 2),
+		crashMounts: []nodeCrashFS{m0, m1},
+	}
+	rt.Nodes[0] = spawn(rt, 0)
+	rt.Nodes[1] = spawn(rt, 1)
+	t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+	opts := crashfs.CutOptions{TornWrites: true, SectorSize: 4096, Seed: 77}
+	detail := y.powerCutNodes(rt, []int{0, 1}, 0, opts)
+	if len(m0.cutOpts) != 1 || len(m1.cutOpts) != 1 {
+		t.Fatalf("cutOpts lens = %d, %d; want 1, 1", len(m0.cutOpts), len(m1.cutOpts))
+	}
+	if m0.cutOpts[0].Seed != tornWriteSeed(77, 0) || m1.cutOpts[0].Seed != tornWriteSeed(77, 1) {
+		t.Fatalf("per-node seeds = %d, %d; want %d, %d",
+			m0.cutOpts[0].Seed, m1.cutOpts[0].Seed, tornWriteSeed(77, 0), tornWriteSeed(77, 1))
+	}
+	if m0.cutOpts[0].Seed == m1.cutOpts[0].Seed {
+		t.Fatalf("multi-node seeds collided: %d", m0.cutOpts[0].Seed)
+	}
+	if nemesisDetail(detail, "torn_seed") != "77" || nemesisDetail(detail, "sector_size") != "4096" {
+		t.Fatalf("detail did not preserve event-level seed/sector: %q", detail)
+	}
+}
 
 func TestPowerCutFreezeUnfreezeOnError(t *testing.T) {
 	y := &YAMLAdapter{}
@@ -482,7 +646,7 @@ func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
 			return fmt.Errorf("process group %d still alive after SIGKILL", pid)
 		}
 
-		detail := y.powerCutNodes(rt, []int{0}, 0)
+		detail := y.powerCutNodes(rt, []int{0}, 0, crashfs.CutOptions{})
 		if !strings.Contains(detail, "error=process group") {
 			t.Fatalf("detail = %q; want drain error", detail)
 		}
@@ -521,7 +685,7 @@ func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
 			return origDrain(pid, d)
 		}
 
-		detail := y.powerCutNodes(rt, []int{0, 1}, 0)
+		detail := y.powerCutNodes(rt, []int{0, 1}, 0, crashfs.CutOptions{})
 		if !strings.Contains(detail, "error=process group") {
 			t.Fatalf("partial multi-node detail = %q; want surfaced drain error", detail)
 		}

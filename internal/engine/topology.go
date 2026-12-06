@@ -89,6 +89,7 @@ type nodeCrashFS interface {
 	Freeze()
 	Unfreeze()
 	DropDirty() crashfs.DropStats
+	PowerCut(crashfs.CutOptions) crashfs.DropStats
 	Close() error
 }
 

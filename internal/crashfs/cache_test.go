@@ -2,6 +2,7 @@ package crashfs
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -148,4 +149,321 @@ func TestPageCacheEvictUnlinkedAndFreeze(t *testing.T) {
 	if c.frozen {
 		t.Fatal("unfreeze did not clear frozen")
 	}
+}
+
+func threeSectors() []byte {
+	buf := make([]byte, 4096*3)
+	for i := range buf {
+		buf[i] = byte('A' + i/4096)
+	}
+	return buf
+}
+
+func TestPowerCutDefaultDropsUnsyncedWrites(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload := threeSectors()
+	var c pageCache
+	d, err := c.edit(fileID{ino: 1}, 0, func() (*os.File, error) {
+		return os.OpenFile(path, os.O_RDWR, 0)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.write(0, payload)
+	stats := c.powerCut(nil, CutOptions{}, nil)
+	if stats.Files != 1 || stats.Bytes != int64(len(payload)) || stats.TornFiles != 0 || stats.TornBytes != 0 || stats.Err != nil {
+		t.Fatalf("default cut = %+v", stats)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || len(got) != 0 {
+		t.Fatalf("backing = %q, %v; want empty", got, err)
+	}
+}
+
+func TestTornWritePrefixIsDeterministic(t *testing.T) {
+	payload := threeSectors()
+	cut := func(seed int64) (DropStats, []byte) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "file")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var c pageCache
+		d, err := c.edit(fileID{ino: 1}, 0, func() (*os.File, error) {
+			return os.OpenFile(path, os.O_RDWR, 0)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.write(0, payload)
+		stats := c.powerCut(nil, CutOptions{TornWrites: true, SectorSize: 4096, Seed: seed}, nil)
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stats, got
+	}
+	first, firstBytes := cut(42)
+	second, secondBytes := cut(42)
+	if first != second || !bytes.Equal(firstBytes, secondBytes) {
+		t.Fatalf("seed 42 diverged: %+v/%d vs %+v/%d", first, len(firstBytes), second, len(secondBytes))
+	}
+	if first.TornFiles != 1 || first.TornBytes <= 0 || int(first.TornBytes) != len(firstBytes) {
+		t.Fatalf("torn stats = %+v, backing %d", first, len(firstBytes))
+	}
+	if len(firstBytes) == 0 || len(firstBytes) >= len(payload) || !bytes.Equal(firstBytes, payload[:len(firstBytes)]) {
+		t.Fatalf("backing is not a proper prefix (%d bytes)", len(firstBytes))
+	}
+	if first.Bytes != int64(len(payload)-len(firstBytes)) {
+		t.Fatalf("dropped remainder = %d, want %d", first.Bytes, len(payload)-len(firstBytes))
+	}
+	other, _ := cut(99)
+	if other.TornBytes == 0 {
+		t.Fatal("second seed did not tear")
+	}
+
+	path := filepath.Join(t.TempDir(), "synced")
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var c pageCache
+	id := fileID{ino: 4}
+	d, err := c.edit(id, int64(len(payload)), func() (*os.File, error) {
+		return os.OpenFile(path, os.O_RDWR, 0)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.sync(id, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if stats := c.powerCut(nil, CutOptions{TornWrites: true, SectorSize: 4096, Seed: 42}, nil); stats != (DropStats{}) {
+		t.Fatalf("cut after fsync = %+v", stats)
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, payload) {
+		t.Fatalf("fsynced bytes changed: %v len %d", err, len(got))
+	}
+	d, err = c.edit(id, int64(len(payload)), func() (*os.File, error) {
+		return os.OpenFile(path, os.O_RDWR, 0)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirty := bytes.Repeat([]byte{'N'}, len(payload))
+	d.write(0, dirty)
+	stats := c.powerCut(nil, CutOptions{TornWrites: true, SectorSize: 4096, Seed: 42}, nil)
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.TornFiles != 1 || len(got) != len(payload) {
+		t.Fatalf("overwrite cut = %+v, len %d", stats, len(got))
+	}
+	n := int(stats.TornBytes)
+	if !bytes.Equal(got[:n], dirty[:n]) || !bytes.Equal(got[n:], payload[n:]) {
+		t.Fatal("fsynced tail was not preserved")
+	}
+
+	// A create that dirsync will roll back is fully dropped, not flushed.
+	skipped := filepath.Join(t.TempDir(), "fresh")
+	if err := os.WriteFile(skipped, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var fresh pageCache
+	fid := fileID{ino: 9}
+	d, err = fresh.edit(fid, 0, func() (*os.File, error) {
+		return os.OpenFile(skipped, os.O_RDWR, 0)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.write(0, payload)
+	stats = fresh.powerCut(nil, CutOptions{TornWrites: true, SectorSize: 4096, Seed: 42}, map[fileID]bool{fid: true})
+	if stats.TornFiles != 0 || stats.TornBytes != 0 || stats.Files != 1 || stats.Bytes != int64(len(payload)) {
+		t.Fatalf("skipped create = %+v", stats)
+	}
+	if got, err := os.ReadFile(skipped); err != nil || len(got) != 0 {
+		t.Fatalf("skipped create was flushed: %q %v", got, err)
+	}
+}
+
+func TestTornWriteMultiFileOrderIndependentOfInode(t *testing.T) {
+	payload := make([]byte, 4096*4)
+	for i := range payload {
+		payload[i] = byte('A' + i/4096)
+	}
+	runPair := func(idA, idB fileID, seed int64) (DropStats, []byte, []byte) {
+		t.Helper()
+		dir := t.TempDir()
+		pathA := filepath.Join(dir, "a")
+		pathB := filepath.Join(dir, "b")
+		if err := os.WriteFile(pathA, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(pathB, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var c pageCache
+		da, err := c.edit(idA, 0, func() (*os.File, error) { return os.OpenFile(pathA, os.O_RDWR, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		da.write(0, payload)
+		db, err := c.edit(idB, 0, func() (*os.File, error) { return os.OpenFile(pathB, os.O_RDWR, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		db.write(0, payload)
+		stats := c.powerCut(nil, CutOptions{TornWrites: true, SectorSize: 4096, Seed: seed}, nil)
+		gotA, err := os.ReadFile(pathA)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotB, err := os.ReadFile(pathB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return stats, gotA, gotB
+	}
+
+	sawDistinct := false
+	for seed := int64(1); seed <= 20; seed++ {
+		stats1, a1, b1 := runPair(fileID{dev: 1, ino: 100}, fileID{dev: 1, ino: 200}, seed)
+		stats2, a2, b2 := runPair(fileID{dev: 9, ino: 999}, fileID{dev: 1, ino: 2}, seed)
+		if stats1 != stats2 || !bytes.Equal(a1, a2) || !bytes.Equal(b1, b2) {
+			t.Fatalf("seed %d depended on inode order: stats %+v vs %+v, lens (%d,%d) vs (%d,%d)",
+				seed, stats1, stats2, len(a1), len(b1), len(a2), len(b2))
+		}
+		if len(a1) != len(b1) {
+			sawDistinct = true
+		}
+	}
+	if !sawDistinct {
+		t.Fatal("expected at least one seed to tear the two files to different lengths")
+	}
+}
+
+func TestTornWritePartialWriteAtErrorAccounting(t *testing.T) {
+	payload := make([]byte, 4096*4)
+	for i := range payload {
+		payload[i] = byte('A' + i/4096)
+	}
+	total := int64(len(payload))
+	injectErr := errors.New("simulated ENOSPC")
+
+	// Find a seed where flushPrefix keeps at least 2 sectors (so the 2nd WriteAt fails).
+	var multiSectorSeed int64
+	for seed := int64(1); seed <= 100; seed++ {
+		path := filepath.Join(t.TempDir(), "probe")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var probe pageCache
+		d, err := probe.edit(fileID{ino: 1}, 0, func() (*os.File, error) { return os.OpenFile(path, os.O_RDWR, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.write(0, payload)
+		st := probe.powerCut(nil, CutOptions{TornWrites: true, SectorSize: 4096, Seed: seed}, nil)
+		if st.TornBytes >= 8192 {
+			multiSectorSeed = seed
+			break
+		}
+	}
+	if multiSectorSeed == 0 {
+		t.Fatal("failed to find seed keeping >= 2 sectors")
+	}
+
+	t.Run("error after first sector avoids double counting", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "partial")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var backing *os.File
+		var c pageCache
+		d, err := c.edit(fileID{ino: 1}, 0, func() (*os.File, error) {
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			backing = f
+			return f, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.write(0, payload)
+		calls := 0
+		d.writeAt = func(p []byte, off int64) (int, error) {
+			calls++
+			if calls == 1 {
+				return backing.WriteAt(p, off)
+			}
+			return 0, injectErr
+		}
+		stats := c.powerCut(nil, CutOptions{TornWrites: true, SectorSize: 4096, Seed: multiSectorSeed}, nil)
+		if !errors.Is(stats.Err, injectErr) {
+			t.Fatalf("stats.Err = %v; want %v", stats.Err, injectErr)
+		}
+		if stats.TornFiles != 1 || stats.TornBytes != 4096 || stats.Files != 1 || stats.Bytes != total-4096 {
+			t.Fatalf("stats = %+v; want TornFiles=1 TornBytes=4096 Files=1 Bytes=%d", stats, total-4096)
+		}
+		if _, err := backing.Stat(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("backing file not closed after partial WriteAt error: %v", err)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, payload[:4096]) {
+			t.Fatalf("backing len %d err %v; want 4096-byte prefix", len(got), err)
+		}
+	})
+
+	t.Run("short write with error accounts for persisted bytes", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "short")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var backing *os.File
+		var c pageCache
+		d, err := c.edit(fileID{ino: 2}, 0, func() (*os.File, error) {
+			f, err := os.OpenFile(path, os.O_RDWR, 0)
+			backing = f
+			return f, err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.write(0, payload)
+		d.writeAt = func(p []byte, off int64) (int, error) {
+			n, _ := backing.WriteAt(p[:512], off)
+			return n, injectErr
+		}
+		stats := c.powerCut(nil, CutOptions{TornWrites: true, SectorSize: 4096, Seed: multiSectorSeed}, nil)
+		if !errors.Is(stats.Err, injectErr) {
+			t.Fatalf("stats.Err = %v; want %v", stats.Err, injectErr)
+		}
+		if stats.TornFiles != 1 || stats.TornBytes != 512 || stats.Files != 1 || stats.Bytes != total-512 {
+			t.Fatalf("stats = %+v; want TornFiles=1 TornBytes=512 Files=1 Bytes=%d", stats, total-512)
+		}
+	})
+
+	t.Run("zero-byte WriteAt error counts full file as dropped", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "zero")
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		var c pageCache
+		d, err := c.edit(fileID{ino: 3}, 0, func() (*os.File, error) { return os.OpenFile(path, os.O_RDWR, 0) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		d.write(0, payload)
+		d.writeAt = func([]byte, int64) (int, error) { return 0, injectErr }
+		stats := c.powerCut(nil, CutOptions{TornWrites: true, SectorSize: 4096, Seed: multiSectorSeed}, nil)
+		if !errors.Is(stats.Err, injectErr) {
+			t.Fatalf("stats.Err = %v; want %v", stats.Err, injectErr)
+		}
+		if stats.TornFiles != 0 || stats.TornBytes != 0 || stats.Files != 1 || stats.Bytes != total {
+			t.Fatalf("stats = %+v; want TornFiles=0 TornBytes=0 Files=1 Bytes=%d", stats, total)
+		}
+	})
 }

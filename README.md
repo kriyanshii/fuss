@@ -101,7 +101,7 @@ Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesys
 
 | Action | Effect |
 | --- | --- |
-| `power_cut` | Freezes the targeted mount(s), kills and drains each targeted node's process group, discards unsynced regular-file writes and truncations (bytes not persisted via `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`), unfreezes, and restarts the node(s) after `restart_delay`. |
+| `power_cut` | Freezes the targeted mount(s), kills and drains each targeted node's process group, discards unsynced regular-file writes and truncations (bytes not persisted via `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`), unfreezes, and restarts the node(s) after `restart_delay`. Opt-in `torn_writes: true` instead persists a seeded prefix of unsynced dirty sectors (`sector_size`, default 4096) and reports `torn_files` and `torn_bytes` when they are non-zero. |
 
 - **`scope`** selects blast radius: `single` (default, one node via `target`), `majority` (`floor(N/2)+1` running nodes simultaneously), or `all` (all running nodes simultaneously, simulating a rack/cluster power outage).
 - **Caveats (stated plainly):**
@@ -110,7 +110,7 @@ Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesys
 
 ### Not supported yet
 
-Disk I/O errors (`EIO` injection), silent disk corruption, torn writes / writeback reordering, and `MAP_SHARED` `mmap` files directly on `crashfs` are outside Fuss's fault model. Network faults are limited to the TCP traffic routed through its proxies.
+Disk I/O errors (`EIO` injection), silent disk corruption, writeback reordering, and `MAP_SHARED` `mmap` files directly on `crashfs` are outside Fuss's fault model. Torn writes are opt-in on `power_cut` (`torn_writes: true`). Network faults are limited to the TCP traffic routed through its proxies.
 
 ## Which promise, which scenario
 

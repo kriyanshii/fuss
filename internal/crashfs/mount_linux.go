@@ -156,10 +156,19 @@ func (m *FS) Unfreeze() {
 
 // DropDirty discards pending data and fences mutations from pre-cut handles.
 func (m *FS) DropDirty() DropStats {
+	return m.PowerCut(CutOptions{})
+}
+
+// PowerCut applies opts, then rolls back unsynced directory operations.
+// Synced file data is already absent from the cache. Inodes whose remaining
+// visible links will be removed by directory rollback are not partially flushed.
+func (m *FS) PowerCut(opts CutOptions) DropStats {
 	m.cache.mu.Lock()
 	defer m.cache.mu.Unlock()
-	stats := m.cache.discardWith(m.cache.visibleLinks)
-	stats.DirOps, stats.Err = m.journal.rollback(&m.cache)
+	stats := m.cache.powerCut(m.cache.visibleLinks, opts, m.journal.removedInodes(&m.cache))
+	dirOps, err := m.journal.rollback(&m.cache)
+	stats.DirOps = dirOps
+	stats.Err = errors.Join(stats.Err, err)
 	return stats
 }
 

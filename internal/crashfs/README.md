@@ -36,8 +36,19 @@ leaves the current namespace visible for trial inspection.
 
 `dropped_dir_ops` counts undone namespace operations, including steps in
 chains that cancel out. File and byte counters still describe volatile
-file contents. The model excludes permission rollback, torn writes,
-writeback ordering and backing-device failures.
+file contents. The model excludes permission rollback, writeback ordering
+and backing-device failures.
+
+`power_cut` drops every unsynced regular-file mutation unless the action
+sets `torn_writes: true`. That mode keeps a deterministic prefix of dirty
+sectors (`sector_size`, default 4096) and drops the tail. The prefix length
+comes from a generator seeded by the trial seed and the fault index.
+`fsync`, `fdatasync`, and `O_SYNC` / `O_DSYNC` data is never torn. A file
+whose create is still unsynced is not partially flushed; directory rollback
+removes it. When a tear happens, the event reports `torn_files` and
+`torn_bytes` along with `dropped_files`, `dropped_bytes`, and
+`dropped_dir_ops`. `torn_bytes` is the prefix that was persisted.
+`dropped_bytes` is the discarded tail and any fully dropped files.
 
 The FUSE mount opens files with `FOPEN_DIRECT_IO` and disables
 `CAP_DIRECT_IO_ALLOW_MMAP` so the kernel cannot serve stale page-cache data

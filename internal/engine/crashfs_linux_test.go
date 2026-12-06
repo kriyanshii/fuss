@@ -3,7 +3,9 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -574,6 +576,349 @@ check:
 		})
 	}
 }
+
+func TestPowerCutTornWriteReported(t *testing.T) {
+	requireFuseDevice(t)
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	helper := buildTornPrep(t, tmp)
+	bin := buildFuss(t)
+	pattern := tornPattern()
+	type run struct {
+		events []NemesisEvent
+		body   []byte
+		bundle string
+	}
+	var runs [2]run
+	for i := range runs {
+		obs := filepath.Join(tmp, "observed-"+strconv.Itoa(i))
+		bundle := filepath.Join(tmp, "bundle-"+strconv.Itoa(i))
+		scenario := tornScenario(helper, obs)
+		cmd := exec.Command(bin, "-target-config", writeYAML(t, scenario), "-target", helper, "-seed", "7", "-save-bundle", bundle, "-json")
+		log, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != exitFail {
+			t.Fatalf("run %d returned %v\n%s", i, err, log)
+		}
+		events, err := loadNemesisEvents(bundle)
+		if err != nil {
+			t.Fatal(err)
+		}
+		events = shrinkableFaults(events)
+		if len(events) != 1 || events[0].Action != "power_cut" {
+			t.Fatalf("run %d events: %+v", i, events)
+		}
+		body, err := os.ReadFile(obs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs[i] = run{events: events, body: body, bundle: bundle}
+		var doc triageDoc
+		if err := json.Unmarshal(readTestFile(t, filepath.Join(bundle, "triage.json")), &doc); err != nil {
+			t.Fatal(err)
+		}
+		sawTorn := false
+		for _, ev := range doc.FaultWindow {
+			if ev.Action == "power_cut" && strings.Contains(ev.Details, "torn_files=") && strings.Contains(ev.Details, "torn_bytes=") && strings.Contains(ev.Details, "dropped_files=") {
+				sawTorn = true
+			}
+		}
+		if !sawTorn {
+			t.Fatalf("triage fault window: %+v", doc.FaultWindow)
+		}
+		summary := string(readTestFile(t, filepath.Join(bundle, "summary.txt")))
+		if !strings.Contains(summary, "torn_files=") || !strings.Contains(summary, "torn_bytes=") || !strings.Contains(summary, "dropped_files=") {
+			t.Fatalf("summary.txt:\n%s", summary)
+		}
+		assertNoCrashMounts(t, tmp)
+	}
+	if runs[0].events[0].Details != runs[1].events[0].Details || !bytes.Equal(runs[0].body, runs[1].body) {
+		t.Fatalf("not deterministic:\n%s\n%s\nlens %d %d", runs[0].events[0].Details, runs[1].events[0].Details, len(runs[0].body), len(runs[1].body))
+	}
+	ev := runs[0].events[0]
+	tornFiles := nemesisDetail(ev.Details, "torn_files")
+	tornBytes := nemesisDetail(ev.Details, "torn_bytes")
+	dropped := nemesisDetail(ev.Details, "dropped_bytes")
+	if tornFiles != "1" || tornBytes == "" || tornBytes == "0" || dropped == "" {
+		t.Fatalf("details %q", ev.Details)
+	}
+	n, err := strconv.Atoi(tornBytes)
+	if err != nil || n != len(runs[0].body) || n == 0 || n >= len(pattern) || !bytes.Equal(runs[0].body, pattern[:n]) {
+		t.Fatalf("torn bytes %s file %d", tornBytes, len(runs[0].body))
+	}
+	if nemesisDetail(ev.Details, "dropped_files") == "" || nemesisDetail(ev.Details, "dropped_dir_ops") == "" {
+		t.Fatalf("dropped counters missing: %s", ev.Details)
+	}
+	before := append([]byte(nil), runs[0].body...)
+	tornSeed := nemesisDetail(ev.Details, "torn_seed")
+	if tornSeed == "" {
+		t.Fatalf("torn_seed missing from live details: %q", ev.Details)
+	}
+	cmd := exec.Command(bin, "-replay-bundle", runs[0].bundle, "-target", helper, "-json")
+	log, _ := cmd.CombinedOutput()
+	after, err := os.ReadFile(filepath.Join(tmp, "observed-0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) || !strings.Contains(string(log), "torn_files=1") || !strings.Contains(string(log), "torn_bytes="+tornBytes) {
+		t.Fatalf("replay tear len %d, live len %d\n%s", len(after), len(before), log)
+	}
+	assertNoCrashMounts(t, tmp)
+
+	// End-to-end shrink with preceding noise events and a mixed torn/non-torn YAML
+	// (with a different sector_size: 512 on the torn action): torn_seed and
+	// sector_size=4096 must survive shrinking with identical torn bytes.
+	shrinkObs := filepath.Join(tmp, "observed-shrink-torn")
+	shrinkIn := filepath.Join(tmp, "shrink-torn-in")
+	shrinkOut := filepath.Join(tmp, "shrink-torn-out")
+	tornEv := ev
+	tornEv.TimestampNS = int64(20 * time.Millisecond)
+	noisyTorn := []NemesisEvent{
+		{Action: "heal_all", TimestampNS: int64(5 * time.Millisecond)},
+		{Action: "heal_all", TimestampNS: int64(10 * time.Millisecond)},
+		tornEv,
+	}
+	if err := writeReplayBundle(shrinkIn, writeYAML(t, mixedTornScenario(helper, shrinkObs, "torn")), helper, "torn-write-mixed", 7,
+		replayFacts{Verdict: "FAIL", HasNemesis: true, Nemesis: noisyTorn}); err != nil {
+		t.Fatal(err)
+	}
+	cmd = exec.Command(bin, "-shrink-bundle", shrinkIn, "-shrink-out", shrinkOut, "-shrink-attempts", "1", "-target", helper, "-json")
+	log, err = cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("shrink torn bundle returned %v\n%s", err, log)
+	}
+	keptTorn, err := loadNemesisEvents(shrinkOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keptTorn = shrinkableFaults(keptTorn)
+	if len(keptTorn) != 1 || keptTorn[0].Action != "power_cut" ||
+		nemesisDetail(keptTorn[0].Details, "torn_seed") != tornSeed ||
+		nemesisDetail(keptTorn[0].Details, "sector_size") != "4096" ||
+		nemesisDetail(keptTorn[0].Details, "torn_files") != "1" ||
+		nemesisDetail(keptTorn[0].Details, "torn_bytes") != tornBytes {
+		t.Fatalf("shrunk torn schedule = %+v (want torn_seed=%s sector_size=4096 torn_bytes=%s)\n%s",
+			keptTorn, tornSeed, tornBytes, log)
+	}
+	_ = os.Remove(shrinkObs)
+	cmd = exec.Command(bin, "-replay-bundle", shrinkOut, "-target", helper, "-json")
+	log, err = cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("replay shrunk torn bundle returned %v\n%s", err, log)
+	}
+	shrunkBody, err := os.ReadFile(shrinkObs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, shrunkBody) {
+		t.Fatalf("shrunk torn file len %d != live len %d", len(shrunkBody), len(before))
+	}
+	assertNoCrashMounts(t, tmp)
+
+	// Shrink a non-torn power_cut against the same mixed YAML (where torn_writes: true
+	// is listed first): the non-torn event must stay non-torn.
+	plainObs := filepath.Join(tmp, "observed-shrink-plain")
+	plainIn := filepath.Join(tmp, "shrink-plain-in")
+	plainOut := filepath.Join(tmp, "shrink-plain-out")
+	noisyPlain := []NemesisEvent{
+		{Action: "heal_all", TimestampNS: int64(5 * time.Millisecond)},
+		{
+			TimestampNS: int64(20 * time.Millisecond),
+			Action:      "power_cut",
+			Targets:     []string{"node_0"},
+			Details:     "scope=single restart_delay=0s dropped_files=1 dropped_bytes=12288 dropped_dir_ops=0 restarted",
+		},
+	}
+	if err := writeReplayBundle(plainIn, writeYAML(t, mixedTornScenario(helper, plainObs, "clean_drop")), helper, "torn-write-mixed", 7,
+		replayFacts{Verdict: "FAIL", HasNemesis: true, Nemesis: noisyPlain}); err != nil {
+		t.Fatal(err)
+	}
+	cmd = exec.Command(bin, "-shrink-bundle", plainIn, "-shrink-out", plainOut, "-shrink-attempts", "1", "-target", helper, "-json")
+	log, err = cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("shrink plain bundle returned %v\n%s", err, log)
+	}
+	keptPlain, err := loadNemesisEvents(plainOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keptPlain = shrinkableFaults(keptPlain)
+	if len(keptPlain) != 1 || keptPlain[0].Action != "power_cut" ||
+		nemesisDetail(keptPlain[0].Details, "torn_seed") != "" ||
+		nemesisDetail(keptPlain[0].Details, "sector_size") != "" ||
+		nemesisDetail(keptPlain[0].Details, "torn_files") != "" ||
+		nemesisDetail(keptPlain[0].Details, "torn_bytes") != "" ||
+		nemesisDetail(keptPlain[0].Details, "dropped_bytes") != "12288" {
+		t.Fatalf("non-torn event did not stay non-torn after shrink: %+v\n%s", keptPlain, log)
+	}
+	_ = os.Remove(plainObs)
+	cmd = exec.Command(bin, "-replay-bundle", plainOut, "-target", helper, "-json")
+	log, err = cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("replay shrunk plain bundle returned %v\n%s", err, log)
+	}
+	plainBody, err := os.ReadFile(plainObs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plainBody) != 0 {
+		t.Fatalf("non-torn shrink left %d bytes in backing file; want 0", len(plainBody))
+	}
+	assertNoCrashMounts(t, tmp)
+}
+
+func tornPattern() []byte {
+	buf := make([]byte, 4096*3)
+	for i := range buf {
+		buf[i] = byte('A' + i/4096)
+	}
+	copy(buf[len(buf)-4:], []byte("ZZZZ"))
+	return buf
+}
+
+func tornScenario(helper, observed string) string {
+	return `
+name: torn-write
+topology:
+  nodes: 1
+  crash_fs: true
+  data_dir: "${dir}/node${i}"
+  start:
+    - ` + helper + `
+    - "${data_dir}/value"
+    - "${dir}/boot"
+    - "${dir}/pid"
+  ready:
+    file: "${dir}/pid"
+    timeout: 2s
+  stop_grace: 30ms
+nemesis:
+  duration: 20ms
+  interval: 20ms
+  quiet_period: 20ms
+  actions:
+    - { type: power_cut, target: "0", restart_delay: 0s, torn_writes: true, sector_size: 4096 }
+check:
+  command:
+    command: ["/bin/sh", "-c", "cp \"${dir}/node0/value\" \"` + observed + `\""]
+  rules:
+    - else: FAIL
+`
+}
+
+func mixedTornScenario(helper, observed, failOn string) string {
+	cond := `[ "$sz" -gt 0 ] && [ "$sz" -lt 12288 ]`
+	if failOn == "clean_drop" {
+		cond = `[ "$sz" -eq 0 ]`
+	}
+	return `
+name: torn-write-mixed
+topology:
+  nodes: 1
+  crash_fs: true
+  data_dir: "${dir}/node${i}"
+  start:
+    - ` + helper + `
+    - "${data_dir}/value"
+    - "${dir}/boot"
+    - "${dir}/pid"
+  ready:
+    file: "${dir}/pid"
+    timeout: 2s
+  stop_grace: 30ms
+nemesis:
+  duration: 40ms
+  interval: 20ms
+  quiet_period: 20ms
+  actions:
+    - { type: power_cut, target: "0", restart_delay: 0s, torn_writes: true, sector_size: 512 }
+    - { type: power_cut, target: "0", restart_delay: 0s }
+check:
+  command:
+    command: ["/bin/sh", "-c", 'cp "${dir}/node0/value" "` + observed + `" && sz=$(wc -c < "${dir}/node0/value"); if ` + cond + `; then echo MATCH; else echo OTHER; fi']
+    contains: MATCH
+    as: check
+  rules:
+    - if: { check_hits_gt: 0 }
+      verdict: FAIL
+    - else: PASS
+`
+}
+
+func buildTornPrep(t *testing.T, tmp string) string {
+	t.Helper()
+	dir := filepath.Join(tmp, "prep-src")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module prep\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(tornPrepSource), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(tmp, "prep")
+	cmd := exec.Command("go", "build", "-o", bin, ".")
+	cmd.Dir = dir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+const tornPrepSource = `package main
+
+import (
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+)
+
+func main() {
+	path, boot, pid := os.Args[1], os.Args[2], os.Args[3]
+	if _, err := os.Stat(boot); err == nil {
+		if err := os.WriteFile(pid, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+			panic(err)
+		}
+		time.Sleep(time.Hour)
+		return
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		panic(err)
+	}
+	if err := f.Sync(); err != nil {
+		panic(err)
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		panic(err)
+	}
+	if err := d.Sync(); err != nil {
+		panic(err)
+	}
+	d.Close()
+	buf := make([]byte, 4096*3)
+	for i := range buf {
+		buf[i] = byte('A' + i/4096)
+	}
+	copy(buf[len(buf)-4:], []byte("ZZZZ"))
+	if _, err := f.Write(buf); err != nil {
+		panic(err)
+	}
+	f.Close()
+	if err := os.WriteFile(boot, []byte("1"), 0o644); err != nil {
+		panic(err)
+	}
+	if err := os.WriteFile(pid, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+		panic(err)
+	}
+	time.Sleep(time.Hour)
+}
+`
 
 func assertNoCrashMounts(t *testing.T, dir string) {
 	t.Helper()

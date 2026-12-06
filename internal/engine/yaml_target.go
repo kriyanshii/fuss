@@ -1001,17 +1001,47 @@ func (y *YAMLAdapter) evalRules(t *BaseTrial, c yamlCheck, publish bool) CheckRe
 	}
 	for _, r := range c.Rules {
 		if r.Else != "" && len(r.If) == 0 {
-			return CheckResult{Verdict: r.Else, Evidence: evidence}
+			return y.withTornSummary(t, CheckResult{Verdict: r.Else, Evidence: evidence})
 		}
 		if matchYAMLRule(r.If, vals) {
 			v := r.Verdict
 			if v == "" {
 				v = "FAIL"
 			}
-			return CheckResult{Verdict: v, Evidence: evidence}
+			return y.withTornSummary(t, CheckResult{Verdict: v, Evidence: evidence})
 		}
 	}
-	return CheckResult{Verdict: "FAIL", Evidence: evidence, Problems: []error{fmt.Errorf("no rule matched %v", vals)}}
+	return y.withTornSummary(t, CheckResult{Verdict: "FAIL", Evidence: evidence, Problems: []error{fmt.Errorf("no rule matched %v", vals)}})
+}
+
+// withTornSummary records torn_files and torn_bytes in summary.txt when a
+// non-PASS rule check ran a torn power_cut. Default cuts omit those fields,
+// so their summaries stay unchanged.
+func (y *YAMLAdapter) withTornSummary(t *BaseTrial, cr CheckResult) CheckResult {
+	if cr.Summary != "" || cr.Verdict == "" || cr.Verdict == "PASS" || t == nil {
+		return cr
+	}
+	rt, _ := t.Data()["topology"].(*topologyRuntime)
+	if rt == nil {
+		return cr
+	}
+	events, _ := rt.nemesisEvents()
+	var torn []NemesisEvent
+	for _, ev := range events {
+		if ev.Action == "power_cut" && nemesisActionExecuted(ev) {
+			if n, _ := powerCutCount(ev.Details, "torn_files"); n > 0 {
+				torn = append(torn, ev)
+			}
+		}
+	}
+	if len(torn) == 0 {
+		return cr
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s\n", cr.Verdict)
+	formatNemesisSummary(&b, torn)
+	cr.Summary = b.String()
+	return cr
 }
 
 // countMatchingFiles is filepath.Glob, then optionally keeps only files whose

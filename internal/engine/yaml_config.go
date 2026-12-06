@@ -203,11 +203,15 @@ type yamlNemesisAction struct {
 	Weight        int     `yaml:"weight"`
 	RestartDelay  string  `yaml:"restart_delay"`
 	PauseDuration string  `yaml:"pause_duration"`
+	TornWrites    bool    `yaml:"torn_writes"`
+	SectorSize    int     `yaml:"sector_size"`
 
 	latency      time.Duration
 	jitter       time.Duration
 	restartDelay time.Duration
 	pauseFor     time.Duration
+	tornSeed     int64
+	tornSeedSet  bool
 }
 
 // NemesisEvent is one fired action. TimestampNS is nanoseconds since the
@@ -737,6 +741,13 @@ func validateProperties(path string, cfg *yamlTarget) error {
 	return nil
 }
 
+func validSectorSize(n int) bool {
+	if n < 512 || n > 65536 {
+		return false
+	}
+	return n&(n-1) == 0
+}
+
 func knownNemesisAction(action string) bool {
 	switch action {
 	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "heal_all":
@@ -843,6 +854,19 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	}
 	if a.Type == "power_cut" && !cfg.Topology.CrashFS {
 		return fmt.Errorf("target-config %s: power_cut requires topology.crash_fs: true", path)
+	}
+	if a.TornWrites && a.Type != "power_cut" {
+		return fmt.Errorf("target-config %s: torn_writes is only valid on power_cut", path)
+	}
+	if a.SectorSize != 0 && !a.TornWrites {
+		return fmt.Errorf("target-config %s: sector_size requires torn_writes: true", path)
+	}
+	if a.TornWrites {
+		if a.SectorSize == 0 {
+			a.SectorSize = 4096
+		} else if !validSectorSize(a.SectorSize) {
+			return fmt.Errorf("target-config %s: sector_size %d must be a power of two from 512 to 65536", path, a.SectorSize)
+		}
 	}
 	if strings.TrimSpace(a.Scope) != "" {
 		if a.Type != "power_cut" && a.Type != "pause_node" {

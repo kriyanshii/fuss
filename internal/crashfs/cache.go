@@ -4,6 +4,7 @@ package crashfs
 import (
 	"errors"
 	"io"
+	"math/rand"
 	"os"
 	"slices"
 	"sort"
@@ -16,11 +17,23 @@ var ErrPowerCutUnsupported = errors.New("crashfs power cuts unsupported")
 
 // DropStats counts the files with pending mutations and the distinct bytes
 // buffered in their dirty ranges. Size-only changes count as files.
+// TornFiles and TornBytes count unsynced files whose dirty sector prefix was
+// persisted. Files and Bytes still count the discarded remainder.
 type DropStats struct {
-	Files  int
-	Bytes  int64
-	DirOps int
-	Err    error
+	Files     int
+	Bytes     int64
+	DirOps    int
+	TornFiles int
+	TornBytes int64
+	Err       error
+}
+
+// CutOptions selects power-cut behavior. The zero value drops every unsynced
+// mutation. TornWrites persists a deterministic prefix of dirty sectors.
+type CutOptions struct {
+	TornWrites bool
+	SectorSize int
+	Seed       int64
 }
 
 // File identity keeps dirty data with its inode across renames and hard links.
@@ -37,11 +50,13 @@ type dirtyRange struct {
 func (r dirtyRange) end() int64 { return r.off + int64(len(r.data)) }
 
 type dirtyFile struct {
+	order   uint64
 	size    int64
 	baseEnd int64 // durable bytes beyond this offset were truncated in memory
 	mtime   time.Time
 	ranges  []dirtyRange
 	backing *os.File // an owned writable descriptor pins the inode while dirty
+	writeAt func([]byte, int64) (int, error)
 }
 
 // Hold mu for each operation, including backing I/O. Drop advances the
@@ -49,6 +64,7 @@ type dirtyFile struct {
 type pageCache struct {
 	mu         sync.Mutex
 	generation uint64
+	nextOrder  uint64
 	dirty      map[fileID]*dirtyFile
 	openCount  map[fileID]int
 	hidden     map[fileID]uint64
@@ -101,7 +117,8 @@ func (c *pageCache) edit(id fileID, size int64, pin func() (*os.File, error)) (*
 	if err != nil {
 		return nil, err
 	}
-	d := &dirtyFile{size: size, baseEnd: size, backing: f}
+	c.nextOrder++
+	d := &dirtyFile{order: c.nextOrder, size: size, baseEnd: size, backing: f}
 	if c.dirty == nil {
 		c.dirty = make(map[fileID]*dirtyFile)
 	}
@@ -194,7 +211,7 @@ func (c *pageCache) sync(id fileID, cleanSync func() error) error {
 
 // discard is called with mu held.
 func (c *pageCache) discard() DropStats {
-	return c.discardWith(nil)
+	return c.powerCut(nil, CutOptions{}, nil)
 }
 
 // discardWith discards every dirty entry and closes its backing descriptor.
@@ -202,12 +219,66 @@ func (c *pageCache) discard() DropStats {
 // inflating DropStats (for example when async FUSE_RELEASE has not run yet).
 // Caller must hold c.mu.
 func (c *pageCache) discardWith(nlink func(*os.File) (uint64, error)) DropStats {
+	return c.powerCut(nlink, CutOptions{}, nil)
+}
+
+// powerCut drops unsynced mutations. When opts.TornWrites is set, each
+// reachable dirty file that is not in skip and that spans at least two
+// sectors keeps a proper prefix of those sectors. skip is the set of inodes
+// whose remaining visible links will be removed by directory rollback.
+// Caller must hold c.mu.
+func (c *pageCache) powerCut(nlink func(*os.File) (uint64, error), opts CutOptions, skip map[fileID]bool) DropStats {
 	var stats DropStats
-	for _, d := range c.dirty {
+	sector := opts.SectorSize
+	if sector <= 0 {
+		sector = 4096
+	}
+	var rng *rand.Rand
+	if opts.TornWrites {
+		seed := opts.Seed
+		if seed == 0 {
+			seed = 1
+		}
+		rng = rand.New(rand.NewSource(seed))
+	}
+	ids := make([]fileID, 0, len(c.dirty))
+	for id := range c.dirty {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		return c.dirty[ids[i]].order < c.dirty[ids[j]].order
+	})
+	for _, id := range ids {
+		d := c.dirty[id]
 		reachable := true
 		if nlink != nil {
 			if n, err := nlink(d.backing); err == nil && n == 0 {
 				reachable = false
+			}
+		}
+		if reachable && opts.TornWrites && !skip[id] {
+			kept, dropped, err := d.flushPrefix(sector, rng)
+			if err != nil {
+				stats.Err = errors.Join(stats.Err, err)
+				if kept > 0 {
+					var total int64
+					for _, r := range d.ranges {
+						total += int64(len(r.data))
+					}
+					stats.TornFiles++
+					stats.TornBytes += kept
+					stats.Files++
+					stats.Bytes += total - kept
+					_ = d.backing.Close()
+					continue
+				}
+			} else if kept > 0 && dropped > 0 {
+				stats.TornFiles++
+				stats.TornBytes += kept
+				stats.Files++
+				stats.Bytes += dropped
+				_ = d.backing.Close()
+				continue
 			}
 		}
 		if reachable {
@@ -221,4 +292,69 @@ func (c *pageCache) discardWith(nlink func(*os.File) (uint64, error)) DropStats 
 	c.dirty = nil
 	c.generation++
 	return stats
+}
+
+// flushPrefix writes the dirty bytes in a proper prefix of occupied sectors.
+// A file that occupies fewer than two sectors is left untouched (kept == 0)
+// and does not draw from rng.
+func (d *dirtyFile) flushPrefix(sector int, rng *rand.Rand) (kept, dropped int64, err error) {
+	sectors := occupiedSectors(d, sector)
+	if len(sectors) < 2 || rng == nil {
+		return 0, 0, nil
+	}
+	k := 1 + rng.Intn(len(sectors)-1)
+	limit := sectors[k-1]
+	step := int64(sector)
+	writeAt := d.writeAt
+	if writeAt == nil {
+		writeAt = d.backing.WriteAt
+	}
+	for _, r := range d.ranges {
+		for off := r.off; off < r.end(); {
+			seg := off / step
+			next := (seg + 1) * step
+			if next > r.end() {
+				next = r.end()
+			}
+			chunk := r.data[off-r.off : next-r.off]
+			if seg <= limit {
+				n, err := writeAt(chunk, off)
+				if n > 0 {
+					kept += int64(n)
+				}
+				if err != nil {
+					return kept, dropped, err
+				}
+			} else {
+				dropped += int64(len(chunk))
+			}
+			off = next
+		}
+	}
+	return kept, dropped, nil
+}
+
+func occupiedSectors(d *dirtyFile, sector int) []int64 {
+	if sector <= 0 {
+		return nil
+	}
+	step := int64(sector)
+	seen := make(map[int64]struct{})
+	var ids []int64
+	for _, r := range d.ranges {
+		if len(r.data) == 0 {
+			continue
+		}
+		first := r.off / step
+		last := (r.end() - 1) / step
+		for s := first; s <= last; s++ {
+			if _, ok := seen[s]; ok {
+				continue
+			}
+			seen[s] = struct{}{}
+			ids = append(ids, s)
+		}
+	}
+	slices.Sort(ids)
+	return ids
 }

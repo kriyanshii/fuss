@@ -18,4 +18,6 @@ func (*FS) Unfreeze() {}
 
 func (*FS) DropDirty() DropStats { return DropStats{} }
 
+func (*FS) PowerCut(CutOptions) DropStats { return DropStats{} }
+
 func (*FS) Close() error { return nil }

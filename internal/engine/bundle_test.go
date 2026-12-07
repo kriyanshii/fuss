@@ -139,6 +139,38 @@ func TestReplayElectedLeaderDifferentNode(t *testing.T) {
 	}
 }
 
+func TestReplayMatchesRulesBundleWithoutAck(t *testing.T) {
+	want := &replayBundle{
+		Verdict: "NONLINEARIZABLE",
+		Cut:     bundleCut{Target: "node_0", Direction: "both", TriggerFired: true, LinksCut: 4},
+	}
+	got := replayFacts{
+		Verdict: "NONLINEARIZABLE",
+		Cut:     bundleCut{Target: "node_0", Direction: "both", TriggerFired: true, LinksCut: 4, LeaderNode: "node_0"},
+		Read:    parseReadLine("NONLINEARIZABLE stale_read read_from=node_0 value=v1 new_leader=node_1 new_value=v2 after_cut=yes"),
+	}
+	if err := replayMatches(want, got, true); err != nil {
+		t.Fatal(err)
+	}
+	want.Ack = bundleAck{Line: "ack 1-0", Key: "1-0"}
+	err := replayMatches(want, got, true)
+	if err == nil || !strings.Contains(err.Error(), "no write acknowledgement") {
+		t.Fatal(err)
+	}
+	want.Ack = bundleAck{}
+	want.Cut.TriggerFired = false
+	got.Cut.TriggerFired = false
+	got.Cut.LinksCut = 0
+	if err := replayMatches(want, got, true); err != nil {
+		t.Fatal(err)
+	}
+	want.Cut.TriggerFired = true
+	err = replayMatches(want, got, true)
+	if err == nil || !strings.Contains(err.Error(), "partition was not applied") {
+		t.Fatal(err)
+	}
+}
+
 func TestWriteReplayBundleRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	scenario := filepath.Join(dir, "scenario.yaml")

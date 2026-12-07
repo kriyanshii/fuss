@@ -568,10 +568,13 @@ func loadReplayBundle(dir string) (*replayBundle, error) {
 // replayMatches reports why a new run does not show the saved failure or pass.
 // A lost-write bundle matches only when the new run recorded an acknowledgement,
 // an applied partition, and a successful read that found the value missing.
-// pinNode requires the same node index. Otherwise the scenario isolates the
-// elected leader, and a different index still matches when that index was the leader.
+// An acknowledgement is required only when the saved bundle recorded one.
+// A rules check can pass with an empty ack line. A fired cut is required only
+// when the saved bundle recorded one. pinNode requires the same node index.
+// Otherwise the scenario isolates the elected leader, and a different index
+// still matches when that index was the leader.
 func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
-	if want.Minimized {
+	if want.Minimized || got.HasNemesis {
 		if got.Verdict != want.Verdict || got.CheckReason != want.CheckReason {
 			return fmt.Errorf("verdict %s (%s), bundle %s (%s)", got.Verdict, got.CheckReason, want.Verdict, want.CheckReason)
 		}
@@ -581,19 +584,23 @@ func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
 	if got.Verdict != want.Verdict {
 		problems = append(problems, fmt.Sprintf("verdict %s, bundle %s", got.Verdict, want.Verdict))
 	}
-	if got.Ack.Line == "" {
-		problems = append(problems, "no write acknowledgement")
-	} else if want.Ack.Line != "" && got.Ack.Line != want.Ack.Line {
-		problems = append(problems, fmt.Sprintf("ack %q, bundle %q", got.Ack.Line, want.Ack.Line))
-	}
-	if !got.Cut.TriggerFired || got.Cut.LinksCut < 1 {
-		problems = append(problems, "partition was not applied")
-	} else if pinNode {
-		if want.Cut.Target != "" && got.Cut.Target != want.Cut.Target {
-			problems = append(problems, fmt.Sprintf("cut target %s, bundle %s", got.Cut.Target, want.Cut.Target))
+	if want.Ack.Line != "" {
+		if got.Ack.Line == "" {
+			problems = append(problems, "no write acknowledgement")
+		} else if got.Ack.Line != want.Ack.Line {
+			problems = append(problems, fmt.Sprintf("ack %q, bundle %q", got.Ack.Line, want.Ack.Line))
 		}
-	} else if err := electedLeaderCut(got); err != nil {
-		problems = append(problems, err.Error())
+	}
+	if want.Cut.TriggerFired {
+		if !got.Cut.TriggerFired || got.Cut.LinksCut < 1 {
+			problems = append(problems, "partition was not applied")
+		} else if pinNode {
+			if want.Cut.Target != "" && got.Cut.Target != want.Cut.Target {
+				problems = append(problems, fmt.Sprintf("cut target %s, bundle %s", got.Cut.Target, want.Cut.Target))
+			}
+		} else if err := electedLeaderCut(got); err != nil {
+			problems = append(problems, err.Error())
+		}
 	}
 	switch want.Verdict {
 	case "LOST WRITE", "PASS":
@@ -668,7 +675,7 @@ func printReplayReport(want *replayBundle, got *replayFacts, pinNode bool) {
 	if got.Version != "" && got.Version != want.Target.Version {
 		fmt.Printf("replay: this_target_version=%s\n", got.Version)
 	}
-	if want.Minimized {
+	if want.Minimized || got.HasNemesis {
 		fmt.Printf("verdict: %s\n", got.Verdict)
 		return
 	}
@@ -714,7 +721,7 @@ func replaySavedBundle(dir, targetFlag string, json bool) int {
 	if err != nil {
 		fatal(err)
 	}
-	if b.Minimized && adapter.nemesisActive() {
+	if adapter.nemesisActive() {
 		events, err := loadNemesisEvents(dir)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "fuss:", err)

@@ -151,7 +151,7 @@ func TestCrashFSTeardownOnTopologyStartError(t *testing.T) {
 		t.Fatalf("started node was not reaped: %+v", node)
 	}
 	assertNoCrashMounts(t, dir)
-	for _, pattern := range []string{"node*", ".crashfs-*"} {
+	for _, pattern := range []string{"node[0-9]*", ".crashfs-*"} {
 		paths, err := filepath.Glob(filepath.Join(dir, pattern))
 		if err != nil || len(paths) != 0 {
 			t.Fatalf("leaked startup paths: %v, %v", paths, err)
@@ -655,7 +655,10 @@ func TestPowerCutTornWriteReported(t *testing.T) {
 		t.Fatalf("torn_seed missing from live details: %q", ev.Details)
 	}
 	cmd := exec.Command(bin, "-replay-bundle", runs[0].bundle, "-target", helper, "-json")
-	log, _ := cmd.CombinedOutput()
+	log, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("replay bundle returned %v\n%s", err, log)
+	}
 	after, err := os.ReadFile(filepath.Join(tmp, "observed-0"))
 	if err != nil {
 		t.Fatal(err)

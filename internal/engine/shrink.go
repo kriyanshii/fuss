@@ -41,6 +41,9 @@ type shrinkReport struct {
 // errShrinkStepCap stops ddmin once maxSteps candidate replays have run.
 var errShrinkStepCap = errors.New("shrink step cap")
 
+// errShrinkNoRepro reports that the original schedule failed to reproduce the saved verdict.
+var errShrinkNoRepro = errors.New("original schedule did not reproduce")
+
 type shrinkInput struct {
 	out          string
 	scenarioPath string
@@ -185,7 +188,10 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json
 			if ctx.Err() == nil {
 				fmt.Fprintf(os.Stderr, "fuss: shrink: %s\n", err)
 			}
-			return exitFail
+			if errors.Is(err, errShrinkNoRepro) {
+				return exitFail
+			}
+			return exitSetup
 		}
 		printShrinkReport(rep)
 		return exitPass
@@ -275,13 +281,13 @@ func shrinkEvents(faults []NemesisEvent, attempts, maxSteps int, verdict string,
 	if err != nil {
 		dropShrinkDir(best)
 		if errors.Is(err, errShrinkStepCap) {
-			return nil, shrinkObservation{}, trials, true, fmt.Errorf("original schedule did not reproduce %s within %d steps", verdict, maxSteps)
+			return nil, shrinkObservation{}, trials, true, fmt.Errorf("%w %s within %d steps", errShrinkNoRepro, verdict, maxSteps)
 		}
 		return nil, shrinkObservation{}, trials, false, err
 	}
 	if !ok {
 		dropShrinkDir(best)
-		return nil, shrinkObservation{}, trials, false, fmt.Errorf("original schedule did not reproduce %s in %d attempts", verdict, attempts)
+		return nil, shrinkObservation{}, trials, false, fmt.Errorf("%w %s in %d attempts", errShrinkNoRepro, verdict, attempts)
 	}
 	current := append([]NemesisEvent(nil), faults...)
 	gran := 2

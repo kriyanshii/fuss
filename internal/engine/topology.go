@@ -645,17 +645,6 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 
 	rt := &topologyRuntime{ports: append(fixedPorts, listenerPorts(heldListeners)...), procs: newProcTracker(), Nodes: make([]*topologyNode, n), ProxyMode: topo.ProxyMode, log: log, NamedPorts: namedPorts}
 	t.Data()["topology"] = rt
-	if log != nil {
-		rt.nodeLogs = make([]*os.File, n)
-		logDir := filepath.Dir(log.Name())
-		for i := 0; i < n; i++ {
-			f, openErr := os.OpenFile(filepath.Join(logDir, fmt.Sprintf("node_%d.log", i)), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-			if openErr != nil {
-				return nil, fmt.Errorf("topology node %d log: %w", i, openErr)
-			}
-			rt.nodeLogs[i] = f
-		}
-	}
 	var backingRoot string
 	var mountDirs []string
 	defer func() {
@@ -675,6 +664,17 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			startErr = errors.Join(startErr, stopErr)
 		}
 	}()
+	if log != nil {
+		rt.nodeLogs = make([]*os.File, n)
+		logDir := filepath.Dir(log.Name())
+		for i := 0; i < n; i++ {
+			f, openErr := os.OpenFile(filepath.Join(logDir, fmt.Sprintf("node_%d.log", i)), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+			if openErr != nil {
+				return nil, fmt.Errorf("topology node %d log: %w", i, openErr)
+			}
+			rt.nodeLogs[i] = f
+		}
+	}
 	dataDirs := make([]string, n)
 	for i := range dataDirs {
 		base := y.vars(t, "")

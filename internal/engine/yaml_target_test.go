@@ -3,6 +3,9 @@ package engine
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -734,6 +737,172 @@ func TestNatsKVNoDirectYAMLLoads(t *testing.T) {
 	if len(a.cfg.Properties.Sometimes) != 3 || a.cfg.Properties.Sometimes[2].FaultActionFired.Action != "isolate_node" {
 		t.Fatalf("sometimes %+v", a.cfg.Properties.Sometimes)
 	}
+}
+
+func TestRqliteV108ScenariosLoad(t *testing.T) {
+	part, err := LoadYAMLTarget("examples/rqlite/rqlite-partition.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if part.cfg.Name != "rqlite-partition" {
+		t.Fatalf("name %s", part.cfg.Name)
+	}
+	if part.cfg.Topology.CrashFS {
+		t.Fatal("partition scenario enables crashfs")
+	}
+	topo := part.cfg.Topology
+	if topo.Nodes != 3 || !topo.ClientViaProxy || !topo.Peers.ViaProxy || topo.Peers.PortName != "raft" || topo.ProxyMode != "per_node_owned" {
+		t.Fatalf("topology %+v", topo)
+	}
+	start := strings.Join(topo.Start, " ")
+	if !strings.Contains(start, "examples/rqlite/start-node.sh") || !strings.Contains(start, "${data_dir}") || strings.Contains(start, "${data_dir}/rqlite") || !strings.Contains(start, "${node_proxy_addr_0},${node_proxy_addr_1},${node_proxy_addr_2}") {
+		t.Fatalf("start %v", topo.Start)
+	}
+	ready := strings.Join(topo.Ready.Command, " ")
+	if !strings.Contains(ready, "examples/rqlite/ready.sh") || topo.Ready.Contains != "READY" {
+		t.Fatalf("ready %+v", topo.Ready)
+	}
+	w := part.cfg.Workload
+	if w.Driver != "exec_op" || w.Workers != 4 || w.Rate != 20 || w.Keyspace != 3 || w.timeout != 3*time.Second || w.Targets != "${client_addrs}" {
+		t.Fatalf("workload %+v timeout %s", w, w.timeout)
+	}
+	if !strings.Contains(strings.Join(w.Exec.Put, " "), "examples/rqlite/kv-op.sh put") || !strings.Contains(strings.Join(w.Exec.Get, " "), "examples/rqlite/kv-op.sh get") {
+		t.Fatalf("exec %+v", w.Exec)
+	}
+	p := part.cfg.Properties
+	if len(p.Always) != 2 || p.Always[0].Name != "porcupine" || p.Always[0].Porcupine.timeout != 10*time.Second || p.Always[1].Name != "set" {
+		t.Fatalf("always %+v", p.Always)
+	}
+	if len(p.Eventually) != 1 || p.Eventually[0].Eventually == nil || p.Eventually[0].Eventually.N != 5 {
+		t.Fatalf("eventually %+v", p.Eventually)
+	}
+	pn := part.cfg.Nemesis
+	if pn.warmup != 6*time.Second || pn.duration != 30*time.Second || pn.interval != 6*time.Second || pn.quiet != 6*time.Second || len(pn.Actions) != 2 {
+		t.Fatalf("partition nemesis %+v", pn)
+	}
+	if pn.Actions[0].Type != "isolate_node" || pn.Actions[0].Target != "random" || pn.Actions[0].Mode != "reset" || pn.Actions[0].Direction != "both" || pn.Actions[1].Type != "heal_all" {
+		t.Fatalf("partition actions %+v", pn.Actions)
+	}
+	if len(part.cfg.Properties.Sometimes) != 3 || part.cfg.Properties.Sometimes[2].Name != "fault_action_fired_isolate_node" {
+		t.Fatalf("partition sometimes %+v", part.cfg.Properties.Sometimes)
+	}
+}
+
+func TestRqliteKVOpClassifies(t *testing.T) {
+	var landed string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.URL.Path == "/db/execute" && strings.Contains(string(body), `"go"`) {
+			http.Redirect(w, r, "/landed", http.StatusMovedPermanently)
+			return
+		}
+		if r.URL.Path == "/landed" {
+			landed = r.Method + " " + string(body)
+			fmt.Fprint(w, `{"results":[{"rows_affected":1}]}`)
+			return
+		}
+		switch r.URL.RawQuery {
+		case "":
+		default:
+			if !strings.Contains(r.URL.RawQuery, "level=strong") {
+				http.Error(w, "level", http.StatusBadRequest)
+				return
+			}
+		}
+		switch {
+		case strings.Contains(string(body), `"ok"`):
+			fmt.Fprint(w, `{"results":[{"rows_affected":1}]}`)
+		case strings.Contains(string(body), `"present"`):
+			fmt.Fprint(w, `{"results":[{"values":[["hello"]]}]}`)
+		case strings.Contains(string(body), `"missing"`):
+			fmt.Fprint(w, `{"results":[{"values":[]}]}`)
+		case strings.Contains(string(body), `"absent"`):
+			fmt.Fprint(w, `{"results":[{}]}`)
+		case strings.Contains(string(body), `"sql"`):
+			fmt.Fprint(w, `{"results":[{"error":"no such table"}]}`)
+		case strings.Contains(string(body), `"top"`):
+			fmt.Fprint(w, `{"error":"leader unknown"}`)
+		case strings.Contains(string(body), `"status"`):
+			http.Error(w, "down", http.StatusInternalServerError)
+		case strings.Contains(string(body), "CREATE TABLE"):
+			fmt.Fprint(w, `{"results":[{"rows_affected":0}]}`)
+		default:
+			http.Error(w, "unmatched", http.StatusBadRequest)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	host := strings.TrimPrefix(srv.URL, "http://")
+
+	putOK := runRqliteKV(t, "put", host, "ok", "v1")
+	if putOK.err != nil || putOK.out != "" {
+		t.Fatalf("put ok: %v %q", putOK.err, putOK.out)
+	}
+	getOK := runRqliteKV(t, "get", host, "present", "")
+	if getOK.err != nil || getOK.out != "hello" {
+		t.Fatalf("get value: %v %q", getOK.err, getOK.out)
+	}
+	for _, key := range []string{"missing", "absent"} {
+		got := runRqliteKV(t, "get", host, key, "")
+		if got.err != nil || got.out != "" {
+			t.Fatalf("get %s: %v %q", key, got.err, got.out)
+		}
+	}
+	for _, tc := range []struct{ op, key string }{{"get", "sql"}, {"get", "top"}, {"get", "status"}} {
+		got := runRqliteKV(t, tc.op, host, tc.key, "v")
+		if got.err == nil || got.out != "" {
+			t.Fatalf("%s %s: err=%v out=%q", tc.op, tc.key, got.err, got.out)
+		}
+	}
+	redirected := runRqliteKV(t, "put", host, "go", "v1")
+	if redirected.err != nil || !strings.HasPrefix(landed, "POST ") || !strings.Contains(landed, `"go"`) || !strings.Contains(landed, `"v1"`) {
+		t.Fatalf("redirect: err=%v landed=%q", redirected.err, landed)
+	}
+
+	held := exec.Command("/bin/sh", "examples/rqlite/kv-op.sh", "put", host, "sql", "v")
+	held.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := held.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- held.Wait() }()
+	select {
+	case err := <-done:
+		t.Fatalf("put error exited: %v", err)
+	case <-time.After(300 * time.Millisecond):
+		_ = syscall.Kill(-held.Process.Pid, syscall.SIGKILL)
+		<-done
+	}
+
+	ready := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/readyz" {
+			fmt.Fprint(w, "node ok")
+			return
+		}
+		body, _ := io.ReadAll(r.Body)
+		if !strings.Contains(string(body), "CREATE TABLE") {
+			http.Error(w, "body", http.StatusBadRequest)
+			return
+		}
+		fmt.Fprint(w, `{"results":[{"rows_affected":0}]}`)
+	}))
+	t.Cleanup(ready.Close)
+	port := strings.TrimPrefix(strings.TrimPrefix(ready.URL, "http://127.0.0.1:"), "http://[::1]:")
+	out, err := exec.Command("/bin/sh", "examples/rqlite/ready.sh", "0", port).Output()
+	if err != nil || string(out) != "READY\n" {
+		t.Fatalf("ready: %v %q", err, out)
+	}
+}
+
+type rqliteKVResult struct {
+	out string
+	err error
+}
+
+func runRqliteKV(t *testing.T, op, host, key, value string) rqliteKVResult {
+	t.Helper()
+	cmd := exec.Command("/bin/sh", "examples/rqlite/kv-op.sh", op, host, key, value)
+	out, err := cmd.Output()
+	return rqliteKVResult{out: string(out), err: err}
 }
 
 func TestRqliteStressYAMLLoads(t *testing.T) {

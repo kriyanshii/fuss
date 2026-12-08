@@ -106,11 +106,11 @@ Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesys
 - **`scope`** selects blast radius: `single` (default, one node via `target`), `majority` (`floor(N/2)+1` running nodes simultaneously), or `all` (all running nodes simultaneously, simulating a rack/cluster power outage).
 - **Caveats (stated plainly):**
   - Unsynced directory entries roll back on a cut. Sync the parent directory after creating, replacing or removing a name. See the [crashfs model](internal/crashfs/README.md).
-  - Files open with `FOPEN_DIRECT_IO` and `CAP_DIRECT_IO_ALLOW_MMAP` disabled so the kernel cannot serve stale page-cache data after a cut. `MAP_SHARED` `mmap` engines (`bbolt`, LMDB) fail with `ENODEV` if placed directly on the mount; when the target has a separate WAL flag, put the WAL on `${data_dir}` and keep `mmap` files outside it (for example on `etcd`: `--wal-dir "${data_dir}/wal"` and `--data-dir "${dir}/etcd-data-${i}"`).
+  - Files open with `FOPEN_DIRECT_IO` and `CAP_DIRECT_IO_ALLOW_MMAP` disabled so the kernel cannot serve stale page-cache data after a cut. Storage engines that require `MAP_SHARED` `mmap` (`bbolt`, etcd's BoltDB, the rqlite Raft store) are incompatible with this mount and fail at startup with `ENODEV` (`no such device`). POSIX `write`/`fsync` WAL and block-file engines are supported. When a target has a separate WAL flag, put the WAL on `${data_dir}` and keep the `mmap`-backed directory outside it (etcd: `--wal-dir "${data_dir}/wal"` and `--data-dir "${dir}/etcd-data-${i}"`).
 
 ### Not supported yet
 
-Disk I/O errors (`EIO` injection), silent disk corruption, writeback reordering, and `MAP_SHARED` `mmap` files directly on `crashfs` are outside Fuss's fault model. Torn writes are opt-in on `power_cut` (`torn_writes: true`). Network faults are limited to the TCP traffic routed through its proxies.
+Disk I/O errors (`EIO` injection), silent disk corruption, and writeback reordering are outside Fuss's fault model. `MAP_SHARED` `mmap` files (`bbolt`, etcd's BoltDB, the rqlite Raft store) cannot live on a `crashfs` mount. Torn writes are opt-in on `power_cut` (`torn_writes: true`) for POSIX `write`/`fsync` WAL and block-file engines. Network faults are limited to the TCP traffic routed through its proxies.
 
 ## Which promise, which scenario
 

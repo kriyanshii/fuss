@@ -90,3 +90,20 @@ Save the run and replay it with the same bundle format as repkv:
 ```
 
 49 `PASS`, seed 9 `UNAVAILABLE`. Summary `acks` 18531. `porcupine` 50/50, `set` 50/50, `eventually_available` 49/50. `fault_during_inflight` 50/50, `isolate_node` 49/50, `pause_node` 43/50, `kill_node` 40/50.
+
+## v10.8.1 nemesis
+
+`rqlite-partition.yaml` pins **rqlited v10.8.1**. It does not change the v10.7.4 files above. `start-node.sh` listens on the real Raft and HTTP ports, advertises the peer proxy and the client proxy, and passes `${data_dir}` itself as the store directory. Every node uses `-bootstrap-expect 3` and `-join` of all three Raft proxy addresses, including its own. v10.8.1 counts those notifies toward the bootstrap, and the count includes the node itself. An `http://` join address is rejected. A node started with no `-join` bootstraps itself as a one-node cluster. A restart of a node that already has a store opens that store; `-bootstrap-expect` applies only to an empty store.
+
+`isolate_node` uses `mode: reset` and `target: random`. It cuts Raft peer links. Client HTTP stays on `${client_addrs}`, including the isolated node, so a `?level=strong` read can still reach an old leader. The fault window is 30s at a 6s interval after a 6s warmup, then a 6s quiet period. `heal_all` is the other weighted action, so a cut lasts until a later heal or the end of the window.
+
+There is no `crashfs` scenario for this binary. The Raft store is bbolt, which needs `MAP_SHARED` `mmap`. `crashfs` refuses that mapping with `ENODEV` before rqlited opens the store. POSIX `write`/`fsync` WAL and block-file engines can use the mount. See the durability section of the repository README.
+
+`kv-op.sh` POSTs parameterized JSON. A 301, 302, 307, or 308 is followed with the same POST body. Put is `ok` only on HTTP 200 with no `error` and no `results[0].error`. Any other put sleeps until the 3s workload timeout and is recorded as `info`. Get prints `results[0].values[0][0]`. HTTP 200 with no error and no row prints nothing. Any get error exits non-zero with an empty stdout.
+
+```sh
+./fuss -target-config=examples/rqlite/rqlite-partition.yaml \
+  -n=5 -seed=1 -save-failed-bundle /tmp/fuss-rqlite-partition -json
+```
+
+Five seeds from seed 1, `examples/rqlite/rqlited` v10.8.1 commit `bd9f40e0`, on this Mac: exit 0. Summary `pass` 5, `fail` 0, `acks` 2938. `porcupine`, `set`, `eventually_available`, `fault_during_inflight`, `info_ops_observed`, and `fault_action_fired_isolate_node` each hit 5. A non-PASS seed is replayed with `fuss -replay-bundle .` from that seed's directory.

@@ -20,6 +20,7 @@ To keep `fuss` fast, zero-flake, and dependable in CI, we intentionally do **not
 * **A clock-skew or time-warping harness (`#44`).** Go reads clocks via vDSO, so faking time on unmodified binaries requires VMs, `ptrace`, or root privileges, which violates our zero-flake CI constraint.
 * **A generic fault injector without oracles.** Every fault profile in `fuss` exists to test a verifiable correctness or liveness invariant.
 * **An invasive testing framework.** Teams should never have to rewrite their transport, clock, or storage layers to run `fuss`.
+* **`MAP_SHARED` `mmap` on `crashfs`.** The mount uses direct I/O and disables shared file mappings. Engines that require `MAP_SHARED` `mmap` (`bbolt`, etcd's BoltDB, the rqlite Raft store) fail at startup with `ENODEV` if that file is on the mount. POSIX `write`/`fsync` WAL and block-file engines are supported. A target with a separate WAL flag keeps the `mmap` files off the mount and the WAL on it.
 
 ---
 
@@ -39,7 +40,7 @@ To keep `fuss` fast, zero-flake, and dependable in CI, we intentionally do **not
 * **Planted-Bug CI Suite:** Intentionally broken targets in `fuss`'s own CI, starting with (1) stale read from an isolated old leader and (2) acknowledged write before `fsync` lost under `power_cut`, to continuously prove zero false negatives and zero false positives.
 * **Structured Failure Triage (`#42`):** Emit `triage.json` in every failure bundle (verdict, replay seed/command, offending operations, correlated fault timeline, and node log slices) alongside Porcupine HTML visualizations.
 * **Per-Node Log Attribution:** Prefix or split node stdout/stderr logs so failure bundles identify which node emitted each line instead of relying on a single unlabeled `target.log`.
-* **LazyFS-Style `power_cut` Semantics & Torn Writes (`#43`):** Buffer writes in userspace, flush to backing storage only on `fsync`/`fsyncdir`, drop all unsynced dirty pages on `power_cut`, and simulate torn writes and partial dirty-page flushes in `crashfs`.
+* **LazyFS-Style `power_cut` Semantics & Torn Writes (`#43`):** Buffer writes in userspace, flush to backing storage only on `fsync`/`fsyncdir`, drop all unsynced dirty pages on `power_cut`, and simulate torn writes and partial dirty-page flushes in `crashfs`. This covers POSIX `write`/`fsync` WAL and block-file engines. It does not cover `MAP_SHARED` `mmap` stores (`bbolt`, etcd's BoltDB, the rqlite Raft store), which cannot open on the mount.
 
 ### `v0.9`: 15-Minute CI Onboarding & High-Signal Faults
 *Goal: Let any Go team wire their own binary into GitHub Actions in under 15 minutes.*

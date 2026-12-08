@@ -15,6 +15,7 @@ import json
 import os
 import re
 import sys
+from urllib.parse import urlparse
 
 _NODE_LOG = re.compile(r"^node_([1-9][0-9]*|0)\.log$")
 
@@ -90,6 +91,10 @@ def main():
         return 1
     if not node_log_tails(bundle, triage, len(topo)):
         return 1
+    with open(os.path.join(bundle, "bundle.json")) as f:
+        bundle_doc = json.load(f)
+    if expected != "PASS" and not assert_cold_triage_joins(bundle_doc, triage, bundle_dir=bundle):
+        return 1
     print("planted verdict %s; triage.json present" % expected)
     return 0
 
@@ -132,6 +137,175 @@ def node_log_tails(bundle, triage, expected_nodes):
         print("log_tails %s want %s" % (", ".join(sources), ", ".join(on_disk)), file=sys.stderr)
         return False
     return True
+
+
+def assert_cold_triage_joins(
+    bundle,
+    triage,
+    require_proxy_addrs=None,
+    require_resolved_ops=None,
+    bundle_dir=None,
+):
+    """Join op_excerpt node_id to evidence.topology and log_tails.
+
+    log_tails identities are the LogTail field "node". A single-node target
+    must normalize to that node's client_proxy_addr or client_addr. An empty
+    or comma-separated target must not carry a node_id.
+
+    client_proxy_addr is required when scenario.yaml sets client_via_proxy.
+    resolved_ops must be greater than 0 when that scenario defines a workload,
+    or when op_excerpt is already non-empty. A command-check scenario such as
+    repkv-stale has neither, so an empty excerpt and omitted proxy addresses pass.
+    Explicit require_proxy_addrs and require_resolved_ops override the file.
+    """
+    client_via_proxy, has_workload = _scenario_proxy_and_workload(bundle_dir)
+    if require_proxy_addrs is None:
+        require_proxy_addrs = client_via_proxy
+    topo = (bundle.get("evidence") or {}).get("topology")
+    if not isinstance(topo, list) or len(topo) == 0:
+        print("bundle evidence.topology missing or empty", file=sys.stderr)
+        return False
+    by_id = {}
+    for i, node in enumerate(topo):
+        if not isinstance(node, dict):
+            print("topology[%d] is not an object" % i, file=sys.stderr)
+            return False
+        nid = node.get("id")
+        if not isinstance(nid, str) or nid == "":
+            print("topology[%d] id missing" % i, file=sys.stderr)
+            return False
+        if nid in by_id:
+            print("topology id %s is not unique" % nid, file=sys.stderr)
+            return False
+        by_id[nid] = node
+        if require_proxy_addrs and not _listen(node.get("client_proxy_addr")):
+            print("topology %s missing client_proxy_addr" % nid, file=sys.stderr)
+            return False
+    log_ids = set()
+    for entry in triage.get("log_tails") or []:
+        if isinstance(entry, dict):
+            node = entry.get("node")
+            if isinstance(node, str) and node != "":
+                log_ids.add(node)
+    if log_ids != set(by_id):
+        print("log_tails nodes %s want %s" % (sorted(log_ids), sorted(by_id)), file=sys.stderr)
+        return False
+    excerpt = triage.get("op_excerpt")
+    if not isinstance(excerpt, list):
+        print("op_excerpt is not a list", file=sys.stderr)
+        return False
+    resolved = 0
+    for i, entry in enumerate(excerpt):
+        if not isinstance(entry, dict):
+            print("op_excerpt[%d] is not an object" % i, file=sys.stderr)
+            return False
+        target = entry.get("target") if isinstance(entry.get("target"), str) else ""
+        node_id = entry.get("node_id") if isinstance(entry.get("node_id"), str) else ""
+        if target.strip() == "" or "," in target:
+            if node_id != "":
+                print("op_excerpt[%d] guessed node_id %r for %r" % (i, node_id, target), file=sys.stderr)
+                return False
+            continue
+        node = by_id.get(node_id)
+        if node_id == "" or node is None or node_id not in log_ids:
+            print(
+                "op_excerpt[%d] target %r node_id %r does not join topology and log_tails"
+                % (i, target, entry.get("node_id")),
+                file=sys.stderr,
+            )
+            return False
+        norm = _canonical_endpoint(target)
+        owned = set()
+        for key in ("client_proxy_addr", "client_addr"):
+            canon = _canonical_endpoint(node.get(key))
+            if canon:
+                owned.add(canon)
+        if norm is None or norm not in owned:
+            print(
+                "op_excerpt[%d] target %r node_id %s does not match client_proxy_addr or client_addr"
+                % (i, target, node_id),
+                file=sys.stderr,
+            )
+            return False
+        resolved += 1
+    need_resolved = has_workload or len(excerpt) > 0
+    if require_resolved_ops is not None:
+        need_resolved = require_resolved_ops
+    if need_resolved and resolved < 1:
+        print("op_excerpt resolved no single-node target", file=sys.stderr)
+        return False
+    print("cold triage joins resolved_ops=%d" % resolved)
+    return True
+
+
+def _scenario_proxy_and_workload(bundle_dir):
+    """Read client_via_proxy and a top-level workload key from scenario.yaml."""
+    if not bundle_dir:
+        return False, False
+    path = os.path.join(bundle_dir, "scenario.yaml")
+    try:
+        with open(path) as f:
+            text = f.read()
+    except OSError:
+        return False, False
+    client_via_proxy = False
+    has_workload = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("#"):
+            continue
+        stripped = line.strip()
+        match = re.match(r"client_via_proxy:\s*(\w+)", stripped)
+        if match and match.group(1) in ("true", "yes"):
+            client_via_proxy = True
+        if re.match(r"workload\s*:", line):
+            has_workload = True
+    return client_via_proxy, has_workload
+
+
+def _canonical_endpoint(value):
+    """Match engine.canonicalEndpoint: trim, URL host, lowercase, localhost."""
+    if not isinstance(value, str):
+        return None
+    raw = value.strip()
+    if raw == "" or "," in raw:
+        return None
+    hostport = raw
+    if "://" in raw:
+        parsed = urlparse(raw)
+        if parsed.netloc == "":
+            return None
+        hostport = parsed.netloc
+    host, port = _split_host_port(hostport)
+    if host is None:
+        return None
+    host = host.lower()
+    if host == "localhost":
+        host = "127.0.0.1"
+    if ":" in host:
+        return "[%s]:%s" % (host, port)
+    return "%s:%s" % (host, port)
+
+
+def _split_host_port(hostport):
+    if hostport.startswith("["):
+        end = hostport.find("]")
+        if end < 0 or end + 1 >= len(hostport) or hostport[end + 1] != ":":
+            return None, None
+        host = hostport[1:end]
+        port = hostport[end + 2 :]
+        if host == "" or port == "":
+            return None, None
+        return host, port
+    if hostport.count(":") != 1:
+        return None, None
+    host, port = hostport.split(":", 1)
+    if host == "" or port == "":
+        return None, None
+    return host, port
+
+
+def _listen(value):
+    return isinstance(value, str) and value != ""
 
 
 def power_cut_dropped(path):

@@ -415,7 +415,7 @@ func TestTriageNodeLogsAreSorted(t *testing.T) {
 			{ID: 0, Lines: []string{"from-0"}},
 		},
 	})
-	if len(doc.LogTails) != 2 || doc.LogTails[0].Source != "node_0.log" || doc.LogTails[0].Lines[0] != "from-0" || doc.LogTails[1].Source != "node_2.log" {
+	if len(doc.LogTails) != 2 || doc.LogTails[0].Source != "node_0.log" || doc.LogTails[0].Node != "node_0" || doc.LogTails[0].Lines[0] != "from-0" || doc.LogTails[1].Source != "node_2.log" || doc.LogTails[1].Node != "node_2" {
 		t.Fatalf("%+v", doc.LogTails)
 	}
 }

@@ -29,6 +29,7 @@ type coreSpec struct {
 	eventually       *yamlEventuallyCheck
 	htmlPath         string
 	nemesis          []NemesisEvent
+	nodes            []TopologyNode
 }
 
 // runCoreChecks applies porcupine, set, bank, and eventually_available.
@@ -54,7 +55,7 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 			}
 		}
 		if report.Kind == history.PorcupineIllegal {
-			summary = formatFailureSummary(spec.ops, report, spec.nemesis)
+			summary = formatFailureSummary(spec.ops, report, spec.nemesis, BuildAddrNodeIndex(spec.nodes))
 		}
 	}
 	setKind, setReason := "pass", ""
@@ -192,14 +193,15 @@ func formatBankRead(op history.OpRecord) string {
 // formatFailureSummary is the compact nonlinearizable slice: the failing
 // key, the operation that cannot extend the longest partial linearization,
 // the surrounding put and get ops, and nemesis events active in that window.
-func formatFailureSummary(ops []history.OpRecord, report history.PorcupineReport, events []NemesisEvent) string {
+func formatFailureSummary(ops []history.OpRecord, report history.PorcupineReport, events []NemesisEvent, index map[string]string) string {
 	w, ok := report.FailureWindow(ops)
 	if !ok || len(w.Ops) == 0 || w.Illegal < 0 || w.Illegal >= len(w.Ops) {
 		return ""
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "NONLINEARIZABLE key=%s\n", w.Key)
-	fmt.Fprintf(&b, "first illegal: %s\n", formatOpFields(w.Ops[w.Illegal]))
+	illegal := w.Ops[w.Illegal]
+	fmt.Fprintf(&b, "first illegal: %s\n", formatOpFields(illegal, ResolveTargetNodeID(illegal.Target, index)))
 	b.WriteString("ops:\n")
 	tw := tabwriter.NewWriter(&b, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "\tprocess\top\tkey\tvalue\ttarget\tcall_ns\treturn_ns\tstatus")
@@ -268,9 +270,13 @@ func formatNemesisSummary(b *strings.Builder, events []NemesisEvent) {
 	}
 }
 
-func formatOpFields(op history.OpRecord) string {
+func formatOpFields(op history.OpRecord, nodeID string) string {
+	target := op.Target
+	if nodeID != "" {
+		target += " (" + nodeID + ")"
+	}
 	return fmt.Sprintf("process=%d op=%s key=%s value=%s target=%s call_ns=%d return_ns=%d status=%s%s",
-		op.Process, op.Op, op.Key, op.Value, op.Target, op.CallNS, op.ReturnNS, op.Status, formatVersionFields(op))
+		op.Process, op.Op, op.Key, op.Value, target, op.CallNS, op.ReturnNS, op.Status, formatVersionFields(op))
 }
 
 func formatVersionFields(op history.OpRecord) string {
@@ -715,6 +721,7 @@ func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.O
 		eventually:       p.Eventually,
 		htmlPath:         bundleRun.saveDir,
 		nemesis:          trialNemesisEvents(t),
+		nodes:            trialTopologyNodes(t),
 	})
 	if len(html) > 0 {
 		t.Data()["porcupine_html"] = html

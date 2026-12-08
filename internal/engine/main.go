@@ -541,7 +541,7 @@ type adapterTrialResult struct {
 	status        string
 	problems      []error
 	acks          int
-	topology      []map[string]any
+	topology      []TopologyNode
 	isolate       map[string]any
 	pause         map[string]any
 	check         map[string]any

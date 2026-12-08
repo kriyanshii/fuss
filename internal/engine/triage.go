@@ -28,19 +28,26 @@ const triageReplayCommand = "fuss -replay-bundle ."
 
 // triageDoc is the on-disk triage.json document.
 type triageDoc struct {
-	Format               int                `json:"format"`
-	Verdict              string             `json:"verdict"`
-	Seed                 int64              `json:"seed"`
-	Target               string             `json:"target"`
-	ConfigPath           string             `json:"config_path"`
-	ReplayCommand        string             `json:"replay_command"`
-	FailedChecks         []triageCheck      `json:"failed_checks"`
-	UnobservedSometimes  []triageSometimes  `json:"unobserved_sometimes"`
-	FaultWindow          []NemesisEvent     `json:"fault_window"`
-	FaultWindowTruncated bool               `json:"fault_window_truncated"`
-	OpExcerpt            []history.OpRecord `json:"op_excerpt"`
-	OpExcerptTruncated   bool               `json:"op_excerpt_truncated"`
-	LogTails             []triageLogTail    `json:"log_tails"`
+	Format               int               `json:"format"`
+	Verdict              string            `json:"verdict"`
+	Seed                 int64             `json:"seed"`
+	Target               string            `json:"target"`
+	ConfigPath           string            `json:"config_path"`
+	ReplayCommand        string            `json:"replay_command"`
+	FailedChecks         []triageCheck     `json:"failed_checks"`
+	UnobservedSometimes  []triageSometimes `json:"unobserved_sometimes"`
+	FaultWindow          []NemesisEvent    `json:"fault_window"`
+	FaultWindowTruncated bool              `json:"fault_window_truncated"`
+	OpExcerpt            []opExcerpt       `json:"op_excerpt"`
+	OpExcerptTruncated   bool              `json:"op_excerpt_truncated"`
+	LogTails             []triageLogTail   `json:"log_tails"`
+}
+
+// opExcerpt is one history operation plus the node that owned its target.
+// node_id is omitted when the target does not resolve to exactly one node.
+type opExcerpt struct {
+	history.OpRecord
+	NodeID string `json:"node_id,omitempty"`
 }
 
 type triageCheck struct {
@@ -56,6 +63,7 @@ type triageSometimes struct {
 
 type triageLogTail struct {
 	Source    string   `json:"source"`
+	Node      string   `json:"node,omitempty"`
 	Truncated bool     `json:"truncated"`
 	Lines     []string `json:"lines"`
 }
@@ -80,6 +88,7 @@ func buildTriage(scenarioPath, targetName string, seed int64, facts replayFacts)
 	if facts.HasHistory && len(facts.History) > 0 {
 		ops = facts.History
 	}
+	excerpts := excerptOps(ops, facts.Topology)
 	events := []NemesisEvent{}
 	if facts.HasNemesis && len(facts.Nemesis) > 0 {
 		events = facts.Nemesis
@@ -94,7 +103,7 @@ func buildTriage(scenarioPath, targetName string, seed int64, facts replayFacts)
 		FailedChecks:        failed,
 		UnobservedSometimes: sometimes,
 		FaultWindow:         events,
-		OpExcerpt:           ops,
+		OpExcerpt:           excerpts,
 		LogTails:            triageLogTails(facts),
 	}
 }
@@ -117,6 +126,7 @@ func triageLogTails(facts replayFacts) []triageLogTail {
 			}
 			tails = append(tails, triageLogTail{
 				Source:    fmt.Sprintf("node_%d.log", n.ID),
+				Node:      nodeName(n.ID),
 				Truncated: trunc,
 				Lines:     lines,
 			})
@@ -208,7 +218,7 @@ func fitTriage(doc *triageDoc) error {
 			}
 			doc.OpExcerpt = doc.OpExcerpt[n:]
 			if doc.OpExcerpt == nil {
-				doc.OpExcerpt = []history.OpRecord{}
+				doc.OpExcerpt = []opExcerpt{}
 			}
 			doc.OpExcerptTruncated = true
 		case len(doc.FaultWindow) > 0:
@@ -227,6 +237,22 @@ func fitTriage(doc *triageDoc) error {
 			return fmt.Errorf("triage.json exceeds %d bytes", triageMaxBytes)
 		}
 	}
+}
+
+// excerptOps resolves each target against evidence.topology once.
+func excerptOps(ops []history.OpRecord, nodes []TopologyNode) []opExcerpt {
+	out := make([]opExcerpt, len(ops))
+	if len(ops) == 0 {
+		return out
+	}
+	index := BuildAddrNodeIndex(nodes)
+	for i, op := range ops {
+		out[i] = opExcerpt{
+			OpRecord: op,
+			NodeID:   ResolveTargetNodeID(op.Target, index),
+		}
+	}
+	return out
 }
 
 func shrinkLogTail(doc *triageDoc) bool {

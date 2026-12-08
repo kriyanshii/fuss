@@ -40,20 +40,49 @@ var exportEDNPath string
 // replayBundle is the portable record of one seeded run.
 // format 1. scenario.yaml sits next to bundle.json.
 type replayBundle struct {
-	Format         int          `json:"format"`
-	FussRevision   string       `json:"fuss_revision"`
-	Target         bundleTarget `json:"target"`
-	Seed           int64        `json:"seed"`
-	Scenario       string       `json:"scenario"`
-	ScenarioSHA256 string       `json:"scenario_sha256"`
-	Inputs         bundleInputs `json:"inputs"`
-	Ack            bundleAck    `json:"ack"`
-	Cut            bundleCut    `json:"cut"`
-	Read           bundleRead   `json:"read"`
-	Verdict        string       `json:"verdict"`
-	Minimized      bool         `json:"minimized,omitempty"`
-	NoKill         bool         `json:"no_kill,omitempty"`
-	CheckReason    string       `json:"check_reason,omitempty"`
+	Format         int            `json:"format"`
+	FussRevision   string         `json:"fuss_revision"`
+	Target         bundleTarget   `json:"target"`
+	Seed           int64          `json:"seed"`
+	Scenario       string         `json:"scenario"`
+	ScenarioSHA256 string         `json:"scenario_sha256"`
+	Inputs         bundleInputs   `json:"inputs"`
+	Ack            bundleAck      `json:"ack"`
+	Cut            bundleCut      `json:"cut"`
+	Read           bundleRead     `json:"read"`
+	Verdict        string         `json:"verdict"`
+	Minimized      bool           `json:"minimized,omitempty"`
+	NoKill         bool           `json:"no_kill,omitempty"`
+	CheckReason    string         `json:"check_reason,omitempty"`
+	Evidence       bundleEvidence `json:"evidence,omitempty"`
+}
+
+// bundleEvidence is the topology snapshot saved with a trial. Empty on
+// bundles written before proxy addresses were recorded.
+type bundleEvidence struct {
+	Topology []TopologyNode `json:"topology,omitempty"`
+}
+
+// TopologyNode is one node in evidence.topology. id is the same string used
+// in log tails, nemesis targets, and op_excerpt node_id. Proxy addresses are
+// omitted when that listener was not bound. Entries are appended for nodes
+// that join and are kept after a node leaves, so an earlier op can still
+// resolve.
+type TopologyNode struct {
+	I               int    `json:"i"`
+	ID              string `json:"id,omitempty"`
+	PID             int    `json:"pid"`
+	Port            int    `json:"port"`
+	DataDir         string `json:"data_dir"`
+	StartTime       string `json:"start_time"`
+	Ready           bool   `json:"ready"`
+	Stop            string `json:"stop"`
+	ExitStatus      *int   `json:"exit_status"`
+	BackingDir      string `json:"backing_dir,omitempty"`
+	ClientAddr      string `json:"client_addr,omitempty"`
+	PeerAddr        string `json:"peer_addr,omitempty"`
+	ClientProxyAddr string `json:"client_proxy_addr,omitempty"`
+	PeerProxyAddr   string `json:"peer_proxy_addr,omitempty"`
 }
 
 type bundleTarget struct {
@@ -121,6 +150,8 @@ type replayFacts struct {
 	// NodeLogs are node_<id>.log tails, sorted by id. When this is non-empty,
 	// triage uses these instead of the combined target.log tail.
 	NodeLogs []nodeLogTail
+	// Topology is evidence.topology, captured before proxy teardown.
+	Topology []TopologyNode
 }
 
 // nodeLogTail is one topology node's stdout and stderr.
@@ -297,6 +328,7 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 	}
 	if result != nil {
 		facts.Properties = append([]PropertyOutcome(nil), result.properties...)
+		facts.Topology = append([]TopologyNode(nil), result.topology...)
 		if result.dir != "" {
 			lines, trunc, err := readLogTail(filepath.Join(result.dir, "target.log"))
 			switch {
@@ -412,6 +444,7 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 		Minimized:   facts.Minimized,
 		NoKill:      facts.NoKill,
 		CheckReason: facts.CheckReason,
+		Evidence:    bundleEvidence{Topology: facts.Topology},
 	}
 	body, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {

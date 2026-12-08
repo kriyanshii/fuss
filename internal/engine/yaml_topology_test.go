@@ -123,17 +123,20 @@ func TestYAMLTopologyThreeAliveThenStopped(t *testing.T) {
 		t.Fatalf("evidence nodes=%d", len(ev))
 	}
 	for _, m := range ev {
-		if m["pid"] == nil || m["pid"] == 0 {
-			t.Fatalf("evidence missing pid: %v", m)
+		if m.PID == 0 {
+			t.Fatalf("evidence missing pid: %+v", m)
 		}
-		if m["start_time"] == "" {
-			t.Fatalf("evidence missing start_time: %v", m)
+		if m.StartTime == "" {
+			t.Fatalf("evidence missing start_time: %+v", m)
 		}
-		if m["exit_status"] == nil {
-			t.Fatalf("evidence missing exit_status: %v", m)
+		if m.ExitStatus == nil {
+			t.Fatalf("evidence missing exit_status: %+v", m)
 		}
-		if m["stop"] == "" {
-			t.Fatalf("evidence missing stop: %v", m)
+		if m.Stop == "" {
+			t.Fatalf("evidence missing stop: %+v", m)
+		}
+		if m.ID != nodeName(m.I) {
+			t.Fatalf("evidence id %q index %d", m.ID, m.I)
 		}
 	}
 }
@@ -1563,7 +1566,7 @@ func TestRestartedNodeReadyAfterQuietRecheck(t *testing.T) {
 		t.Fatal("quiet recheck failed for a restarted node")
 	}
 	ev := rt.evidence()
-	if len(ev) != 1 || ev[0]["ready"] != true || ev[0]["i"] != 0 {
+	if len(ev) != 1 || !ev[0].Ready || ev[0].I != 0 {
 		t.Fatalf("evidence %+v", ev)
 	}
 
@@ -1573,7 +1576,7 @@ func TestRestartedNodeReadyAfterQuietRecheck(t *testing.T) {
 		t.Fatal("mismatched ready file reported ready")
 	}
 	ev = rt.evidence()
-	if len(ev) != 1 || ev[0]["ready"] != false {
+	if len(ev) != 1 || ev[0].Ready {
 		t.Fatalf("failed probe evidence %+v", ev)
 	}
 }

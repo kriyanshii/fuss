@@ -1111,6 +1111,7 @@ func (y *YAMLAdapter) checkHistory(t *BaseTrial) CheckResult {
 		eventually:       y.cfg.Check.Eventually,
 		htmlPath:         bundleRun.saveDir,
 		nemesis:          trialNemesisEvents(t),
+		nodes:            trialTopologyNodes(t),
 	}
 	cr, html := runCoreChecks(spec)
 	if len(html) > 0 {

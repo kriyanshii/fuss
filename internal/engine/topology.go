@@ -110,11 +110,19 @@ type topologyRuntime struct {
 	// NamedPorts is port_<name> for each node. The quiet recheck expands
 	// ready commands with the same names the start command saw.
 	NamedPorts map[string][]int
-	Unknown    []unknownOwner
-	Isolate    *isolateState
-	Pause      *pauseState
-	Nemesis    *nemesisRun
-	log        io.Writer
+	// peerListen and clientListen are the ports the node itself binds.
+	// clientProxySnap and peerProxySnap are the proxy listeners, copied
+	// while those sockets are still open.
+	peerListen      []string
+	clientListen    []string
+	clientProxySnap []string
+	peerProxySnap   []string
+	proxyCaptured   bool
+	Unknown         []unknownOwner
+	Isolate         *isolateState
+	Pause           *pauseState
+	Nemesis         *nemesisRun
+	log             io.Writer
 	// nodeLogs are node_<id>.log, opened append-only for the life of the
 	// topology so a restart keeps the earlier output.
 	nodeLogs []*os.File
@@ -162,34 +170,129 @@ func (rt *topologyRuntime) reapProcs() {
 	rt.procs.reap()
 }
 
-func (rt *topologyRuntime) evidence() []map[string]any {
+// evidence is the topology snapshot. Nodes are never dropped from this list:
+// a later membership change may append a node, and a removed node's entry
+// stays so ops from before it left can still resolve.
+func (rt *topologyRuntime) evidence() []TopologyNode {
+	if rt == nil {
+		return nil
+	}
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
-	out := make([]map[string]any, 0, len(rt.Nodes))
+	clientProxies := rt.ClientProxies
+	peerProxies := rt.NodeProxies
+	if rt.proxyCaptured {
+		clientProxies = rt.clientProxySnap
+		peerProxies = rt.peerProxySnap
+	}
+	out := make([]TopologyNode, 0, len(rt.Nodes))
 	for _, n := range rt.Nodes {
 		if n == nil {
 			continue
 		}
-		m := map[string]any{
-			"i":          n.Index,
-			"pid":        n.PID,
-			"port":       n.Port,
-			"data_dir":   n.DataDir,
-			"start_time": n.StartTime.UTC().Format(time.RFC3339Nano),
-			"ready":      n.Ready,
-			"stop":       n.StopHow,
+		var exit *int
+		if n.ExitStatus != nil {
+			v := *n.ExitStatus
+			exit = &v
+		}
+		peer := listenAt(rt.peerListen, n.Index)
+		client := listenAt(rt.clientListen, n.Index)
+		clientProxy := listenAt(clientProxies, n.Index)
+		// No client proxy: the node's own listen is the lookup key.
+		if client == "" && clientProxy == "" {
+			client = peer
+		}
+		node := TopologyNode{
+			I:               n.Index,
+			ID:              nodeName(n.Index),
+			PID:             n.PID,
+			Port:            n.Port,
+			DataDir:         n.DataDir,
+			StartTime:       n.StartTime.UTC().Format(time.RFC3339Nano),
+			Ready:           n.Ready,
+			Stop:            n.StopHow,
+			ExitStatus:      exit,
+			ClientAddr:      client,
+			PeerAddr:        peer,
+			ClientProxyAddr: clientProxy,
+			PeerProxyAddr:   listenAt(peerProxies, n.Index),
 		}
 		if n.Index < len(rt.backingDirs) {
-			m["backing_dir"] = rt.backingDirs[n.Index]
+			node.BackingDir = rt.backingDirs[n.Index]
 		}
-		if n.ExitStatus != nil {
-			m["exit_status"] = *n.ExitStatus
-		} else {
-			m["exit_status"] = nil
-		}
-		out = append(out, m)
+		out = append(out, node)
 	}
 	return out
+}
+
+func trialTopologyNodes(t *BaseTrial) []TopologyNode {
+	if t == nil {
+		return nil
+	}
+	rt, _ := t.Data()["topology"].(*topologyRuntime)
+	if rt == nil {
+		return nil
+	}
+	return rt.evidence()
+}
+
+func listenAt(addrs []string, i int) string {
+	if i < 0 || i >= len(addrs) {
+		return ""
+	}
+	return addrs[i]
+}
+
+// captureProxyListeners copies proxy listen addresses while the sockets are
+// still bound. Close clears Link.Addr, so this runs before those listeners
+// are torn down.
+func (rt *topologyRuntime) captureProxyListeners() {
+	if rt == nil {
+		return
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.proxyCaptured {
+		return
+	}
+	rt.proxyCaptured = true
+	rt.clientProxySnap = append([]string(nil), rt.ClientProxies...)
+	for _, l := range rt.ClientLinks {
+		addr := liveLinkAddr(l)
+		if l == nil || l.To < 0 || addr == "" {
+			continue
+		}
+		for len(rt.clientProxySnap) <= l.To {
+			rt.clientProxySnap = append(rt.clientProxySnap, "")
+		}
+		rt.clientProxySnap[l.To] = addr
+	}
+	rt.peerProxySnap = append([]string(nil), rt.NodeProxies...)
+	for _, l := range rt.Links {
+		if l == nil || l.From != -1 || l.Kind == "client" || l.To < 0 {
+			continue
+		}
+		addr := liveLinkAddr(l)
+		if addr == "" {
+			continue
+		}
+		for len(rt.peerProxySnap) <= l.To {
+			rt.peerProxySnap = append(rt.peerProxySnap, "")
+		}
+		rt.peerProxySnap[l.To] = addr
+	}
+}
+
+func liveLinkAddr(l *topologyLink) string {
+	if l == nil {
+		return ""
+	}
+	if l.Link != nil {
+		if addr := l.Link.Addr(); addr != nil && addr.String() != "" {
+			return addr.String()
+		}
+	}
+	return l.Listen
 }
 
 func statsMap(s proxy.Stats) map[string]any {
@@ -794,6 +897,21 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 	}
 	rt.PeerAddrs = peerAddrs
 	rt.NodeProxies = nodeProxies
+	rt.peerListen = make([]string, n)
+	for j := 0; j < n; j++ {
+		p := peerUpstreamPort(topo.Peers.PortName, ports, namedPorts, j)
+		if p > 0 {
+			rt.peerListen[j] = net.JoinHostPort("127.0.0.1", strconv.Itoa(p))
+		}
+	}
+	if len(clientPorts) > 0 {
+		rt.clientListen = make([]string, len(clientPorts))
+		for i, p := range clientPorts {
+			if p > 0 {
+				rt.clientListen[i] = net.JoinHostPort("127.0.0.1", strconv.Itoa(p))
+			}
+		}
+	}
 	// Release probe listeners right before spawning nodes, now that every
 	// proxy listener has bound its own port.
 	releaseHeldPorts()
@@ -1074,6 +1192,7 @@ func (y *YAMLAdapter) stopTopology(rt *topologyRuntime) error {
 
 func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 	defer releaseReservedPorts(rt.ports)
+	rt.captureProxyListeners()
 	if rt.triggerCancel != nil {
 		rt.triggerCancel()
 		rt.triggerWG.Wait()

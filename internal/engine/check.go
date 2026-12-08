@@ -240,6 +240,9 @@ func formatNemesisSummary(b *strings.Builder, events []NemesisEvent) {
 				if ops := nemesisDetail(beforeErr, "dropped_dir_ops"); ops != "" {
 					fmt.Fprintf(b, " dropped_dir_ops=%s", ops)
 				}
+				if removed := nemesisDetail(beforeErr, "removed_inodes"); removed != "" {
+					fmt.Fprintf(b, " removed_inodes=%s", removed)
+				}
 				if files := nemesisDetail(beforeErr, "torn_files"); files != "" {
 					fmt.Fprintf(b, " torn_files=%s", files)
 				}

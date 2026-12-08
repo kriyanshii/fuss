@@ -165,9 +165,12 @@ func (m *FS) DropDirty() DropStats {
 func (m *FS) PowerCut(opts CutOptions) DropStats {
 	m.cache.mu.Lock()
 	defer m.cache.mu.Unlock()
-	stats := m.cache.powerCut(m.cache.visibleLinks, opts, m.journal.removedInodes(&m.cache))
+	// Snapshot removals before rollback clears the journal operations.
+	removed := m.journal.removedInodes(&m.cache)
+	stats := m.cache.powerCut(m.cache.visibleLinks, opts, m.journal.rollbackDeletedInodes(&m.cache))
 	dirOps, err := m.journal.rollback(&m.cache)
 	stats.DirOps = dirOps
+	stats.RemovedInodes = len(removed)
 	stats.Err = errors.Join(stats.Err, err)
 	return stats
 }

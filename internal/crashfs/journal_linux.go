@@ -247,11 +247,12 @@ func (j *dirJournal) commit(cache *pageCache, parent fileID) error {
 	return errors.Join(err, j.tidy())
 }
 
-// removedInodes returns file inodes whose remaining visible link count drops
-// to 0 after rollback executes its os.RemoveAll(j.path(op.to)) operations.
+// rollbackDeletedInodes returns file inodes whose remaining visible link count
+// drops to 0 after rollback executes its os.RemoveAll(j.path(op.to)) operations.
 // PowerCut skips torn-flushing these inodes so TornFiles and TornBytes never
-// report files that rollback immediately deletes.
-func (j *dirJournal) removedInodes(cache *pageCache) map[fileID]bool {
+// report files that rollback immediately deletes. This set is unsynced creates,
+// not unsynced removals; removal telemetry is removedInodes.
+func (j *dirJournal) rollbackDeletedInodes(cache *pageCache) map[fileID]bool {
 	removed := make(map[fileID]uint64)
 	nlinks := make(map[fileID]uint64)
 	visitedEntries := make(map[entry]bool)
@@ -374,6 +375,48 @@ func (j *dirJournal) removedInodes(cache *pageCache) map[fileID]bool {
 	for id, count := range removed {
 		if cache.visibleLinkCount(id, nlinks[id]) <= count {
 			add(id)
+		}
+	}
+	return out
+}
+
+// removedInodes returns inodes whose unsynced removal is still in the journal.
+// A removal is an unlink, an rmdir, or the destination of an overwriting rename
+// (the stashed backup). A file counts only when its visible link count is
+// already 0, so a hard link that still names the inode is not a removed inode.
+// Caller must hold cache.mu; the journal has no separate lock.
+//
+// Parent fsync commits the matching operations and drops them from j.ops, so
+// they are absent here. PowerCut reports len of this set and then rollback
+// clears those operations. A later cut with no new removals returns nil.
+func (j *dirJournal) removedInodes(cache *pageCache) map[fileID]struct{} {
+	var out map[fileID]struct{}
+	add := func(id fileID) {
+		if id == (fileID{}) {
+			return
+		}
+		if out == nil {
+			out = make(map[fileID]struct{})
+		}
+		out[id] = struct{}{}
+	}
+	for _, op := range j.ops {
+		if op.reversed || op.backup == "" {
+			continue
+		}
+		if op.savedDir != (fileID{}) {
+			add(op.savedDir)
+			continue
+		}
+		if op.hidden == (fileID{}) {
+			continue
+		}
+		var st unix.Stat_t
+		if err := unix.Lstat(op.backup, &st); err != nil {
+			continue
+		}
+		if cache.visibleLinkCount(op.hidden, uint64(st.Nlink)) == 0 {
+			add(op.hidden)
 		}
 	}
 	return out

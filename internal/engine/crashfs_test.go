@@ -143,8 +143,12 @@ func TestPowerCutTornReportingAndReplay(t *testing.T) {
 		t.Fatalf("error text torn_seed leaked into replay action: %+v", gotErrTorn)
 	}
 	plain := formatPowerCutDetail(crashfs.DropStats{Files: 1, Bytes: 8, DirOps: 0}, "restarted", crashfs.CutOptions{}, nil)
-	if plain != "dropped_files=1 dropped_bytes=8 dropped_dir_ops=0 restarted" {
+	if plain != "dropped_files=1 dropped_bytes=8 dropped_dir_ops=0 removed_inodes=0 restarted" {
 		t.Fatalf("default detail = %q", plain)
+	}
+	withRemoval := formatPowerCutDetail(crashfs.DropStats{DirOps: 1, RemovedInodes: 1}, "restarted", crashfs.CutOptions{}, nil)
+	if withRemoval != "dropped_files=0 dropped_bytes=0 dropped_dir_ops=1 removed_inodes=1 restarted" {
+		t.Fatalf("removal detail = %q", withRemoval)
 	}
 }
 

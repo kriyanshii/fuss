@@ -19,13 +19,16 @@ var ErrPowerCutUnsupported = errors.New("crashfs power cuts unsupported")
 // buffered in their dirty ranges. Size-only changes count as files.
 // TornFiles and TornBytes count unsynced files whose dirty sector prefix was
 // persisted. Files and Bytes still count the discarded remainder.
+// RemovedInodes counts distinct inodes whose unsynced unlink, rmdir, or
+// overwriting rename this cut rolled back.
 type DropStats struct {
-	Files     int
-	Bytes     int64
-	DirOps    int
-	TornFiles int
-	TornBytes int64
-	Err       error
+	Files         int
+	Bytes         int64
+	DirOps        int
+	TornFiles     int
+	TornBytes     int64
+	RemovedInodes int
+	Err           error
 }
 
 // CutOptions selects power-cut behavior. The zero value drops every unsynced

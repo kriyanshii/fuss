@@ -52,10 +52,12 @@ func TestCrashFSDirectoryRollback(t *testing.T) {
 		must(file.Sync())
 		closeFile(t, file)
 	}
-	cut := func(want int) {
+	cut := func(dirOps, removed int) {
 		t.Helper()
-		if stats := mount.DropDirty(); stats != (DropStats{DirOps: want}) {
-			t.Fatalf("drop = %+v, want %d metadata operations", stats, want)
+		stats := mount.DropDirty()
+		if stats.Err != nil || stats.DirOps != dirOps || stats.RemovedInodes != removed ||
+			stats.Files != 0 || stats.Bytes != 0 || stats.TornFiles != 0 || stats.TornBytes != 0 {
+			t.Fatalf("drop = %+v, want DirOps=%d RemovedInodes=%d", stats, dirOps, removed)
 		}
 		mount.cache.mu.Lock()
 		hiddenCount := len(mount.cache.hidden)
@@ -76,28 +78,28 @@ func TestCrashFSDirectoryRollback(t *testing.T) {
 	}
 	target, tmp := filepath.Join(mounted, "target"), filepath.Join(mounted, "tmp")
 	write(target, "old")
-	cut(1)
+	cut(1, 0)
 	absent(target)
 	write(target, "old")
 	syncDir(t, mounted)
-	cut(0)
+	cut(0, 0)
 	checkFile(t, target, "old")
 	write(tmp, "new")
 	must(os.Rename(tmp, target))
-	cut(2)
+	cut(2, 1)
 	checkFile(t, target, "old")
 	absent(tmp)
 	write(tmp, "new")
 	must(os.Rename(tmp, target))
 	syncDir(t, mounted)
-	cut(0)
+	cut(0, 0)
 	checkFile(t, target, "new")
 	must(os.Remove(target))
-	cut(1)
+	cut(1, 1)
 	checkFile(t, target, "new")
 	must(os.Remove(target))
 	syncDir(t, mounted)
-	cut(0)
+	cut(0, 0)
 	absent(target)
 	dir := filepath.Join(mounted, "sub")
 	must(os.Mkdir(dir, 0700))
@@ -108,14 +110,14 @@ func TestCrashFSDirectoryRollback(t *testing.T) {
 	must(os.Remove(target))
 	must(os.Remove(nested))
 	must(os.Remove(dir))
-	cut(7)
+	cut(7, 2)
 	absent(dir)
 	absent(target)
 	absent(tmp)
 	must(os.Symlink("missing", target))
 	syncDir(t, mounted)
 	must(os.Remove(target))
-	cut(1)
+	cut(1, 1)
 	link, err := os.Readlink(target)
 	must(err)
 	if link != "missing" {
@@ -127,7 +129,7 @@ func TestCrashFSDirectoryRollback(t *testing.T) {
 	syncDir(t, dir)
 	must(os.Rename(nested, tmp))
 	syncDir(t, mounted)
-	cut(1)
+	cut(1, 0)
 	checkFile(t, nested, "source")
 	checkFile(t, tmp, "source")
 	original, err := os.Stat(nested)
@@ -141,7 +143,7 @@ func TestCrashFSDirectoryRollback(t *testing.T) {
 	syncDir(t, mounted)
 	must(os.Rename(nested, tmp))
 	syncDir(t, dir)
-	cut(1)
+	cut(1, 0)
 	absent(nested)
 	absent(tmp)
 	write(nested, "discarded subtree")
@@ -158,17 +160,17 @@ func TestCrashFSDirectoryRollback(t *testing.T) {
 	if names, _ := filepath.Glob(filepath.Join(root, ".crashfs-undo-*")); len(names) != 0 {
 		t.Fatalf("remaining backups after committing removed subtree: %v", names)
 	}
-	cut(0)
+	cut(0, 0)
 	absent(dir)
 	old, err := os.Open(mounted)
 	must(err)
-	cut(0)
+	cut(0, 0)
 	write(tmp, "after cut")
 	if old.Sync() == nil {
 		t.Fatal("pre-cut directory descriptor committed a new name")
 	}
 	closeFile(t, old)
-	cut(1)
+	cut(1, 0)
 	absent(tmp)
 }
 
@@ -356,8 +358,8 @@ func TestCrashFSUnlinkCreateSameNameRollback(t *testing.T) {
 	}
 	writeSyncedFile(t, target, "replacement")
 
-	if stats := mount.DropDirty(); stats != (DropStats{DirOps: 2}) {
-		t.Fatalf("drop = %+v; want DirOps=2", stats)
+	if stats := mount.DropDirty(); stats != (DropStats{DirOps: 2, RemovedInodes: 1}) {
+		t.Fatalf("drop = %+v; want DirOps=2 RemovedInodes=1", stats)
 	}
 	checkFile(t, target, "original")
 	if names, _ := filepath.Glob(filepath.Join(root, ".crashfs-undo-*")); len(names) != 0 {
@@ -523,5 +525,352 @@ func TestDirectoryJournalEmpty(t *testing.T) {
 	}
 	if err := journal.clear(&cache); err != nil {
 		t.Fatal(err)
+	}
+	if got := journal.removedInodes(&cache); len(got) != 0 {
+		t.Fatalf("empty journal removedInodes = %d", len(got))
+	}
+}
+
+func testFileID(t *testing.T, path string) fileID {
+	t.Helper()
+	var st unix.Stat_t
+	if err := unix.Lstat(path, &st); err != nil {
+		t.Fatal(err)
+	}
+	return fileID{uint64(st.Dev), st.Ino}
+}
+
+func TestRemovedInodesJournalStateMachine(t *testing.T) {
+	dir := t.TempDir()
+	parent := fileID{9, 9}
+	other := fileID{9, 10}
+	filePath := filepath.Join(dir, "f")
+	backup := filepath.Join(dir, "backup")
+	extra := filepath.Join(dir, "extra")
+	if err := os.WriteFile(filePath, []byte("durable"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filePath, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filePath); err != nil {
+		t.Fatal(err)
+	}
+	id := testFileID(t, backup)
+	cache := &pageCache{hidden: map[fileID]uint64{id: 1}}
+	journal := dirJournal{ops: []dirOp{{
+		from:   entry{parent: parent, name: "f"},
+		backup: backup,
+		hidden: id,
+	}}}
+
+	got := journal.removedInodes(cache)
+	if _, ok := got[id]; len(got) != 1 || !ok {
+		t.Fatalf("unsynced unlink removedInodes = %v; want %v", got, id)
+	}
+
+	// A second name still visible: the inode is not removed.
+	if err := os.Link(backup, extra); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(journal.removedInodes(cache)); n != 0 {
+		t.Fatalf("hard link still visible: removedInodes = %d; want 0", n)
+	}
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(journal.removedInodes(cache)); n != 1 {
+		t.Fatalf("last link removed: removedInodes = %d; want 1", n)
+	}
+
+	// Two journal ops for one inode count once.
+	journal.ops = append(journal.ops, dirOp{
+		from:   entry{parent: parent, name: "alias"},
+		backup: backup,
+		hidden: id,
+	})
+	if n := len(journal.removedInodes(cache)); n != 1 {
+		t.Fatalf("duplicate unlink ops removedInodes = %d; want 1", n)
+	}
+
+	// Parent fsync commits the removals and clears them.
+	if err := journal.commit(cache, parent); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(journal.removedInodes(cache)); n != 0 {
+		t.Fatalf("after parent fsync removedInodes = %d; want 0", n)
+	}
+	if _, err := os.Lstat(backup); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("backup after commit = %v; want ENOENT", err)
+	}
+
+	// rmdir and an overwriting rename are tracked, then a cut clears them.
+	dirPath := filepath.Join(dir, "empty")
+	dirBackup := filepath.Join(dir, "dir-backup")
+	if err := os.Mkdir(dirPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dirID := testFileID(t, dirPath)
+	if err := os.Rename(dirPath, dirBackup); err != nil {
+		t.Fatal(err)
+	}
+	replaced := filepath.Join(dir, "replaced")
+	replacedBackup := filepath.Join(dir, "replaced-backup")
+	if err := os.WriteFile(replaced, []byte("old"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(replaced, replacedBackup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(replaced); err != nil {
+		t.Fatal(err)
+	}
+	replacedID := testFileID(t, replacedBackup)
+	cache.hidden[replacedID] = 1
+	fresh := fileID{3, 3}
+	journal.ops = []dirOp{
+		{from: entry{parent: parent, name: "empty"}, backup: dirBackup, savedDir: dirID},
+		{from: entry{parent: parent, name: "new"}, to: entry{parent: parent, name: "replaced"}, backup: replacedBackup, hidden: replacedID},
+		{to: entry{parent: parent, name: "fresh"}, created: fresh},
+	}
+	got = journal.removedInodes(cache)
+	if len(got) != 2 {
+		t.Fatalf("rmdir+overwrite removedInodes = %v; want dir %v and file %v", got, dirID, replacedID)
+	}
+	if _, ok := got[dirID]; !ok {
+		t.Fatalf("rmdir inode %v missing from %v", dirID, got)
+	}
+	if _, ok := got[replacedID]; !ok {
+		t.Fatalf("overwrite inode %v missing from %v", replacedID, got)
+	}
+	if _, ok := got[fresh]; ok {
+		t.Fatalf("unsynced create %v leaked into removedInodes", fresh)
+	}
+
+	// Power-cut reset drops the operations. A second cut reports 0.
+	journal.ops = nil
+	if n := len(journal.removedInodes(cache)); n != 0 {
+		t.Fatalf("after power_cut reset removedInodes = %d; want 0", n)
+	}
+	if n := len(journal.removedInodes(cache)); n != 0 {
+		t.Fatalf("second power_cut removedInodes = %d; want 0", n)
+	}
+
+	// A removal in another parent survives fsync of this parent.
+	keepBackup := filepath.Join(dir, "keep-backup")
+	if err := os.WriteFile(filepath.Join(dir, "keep"), []byte("k"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(dir, "keep"), keepBackup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "keep")); err != nil {
+		t.Fatal(err)
+	}
+	keepID := testFileID(t, keepBackup)
+	cache.hidden[keepID] = 1
+	journal.ops = []dirOp{{
+		from:   entry{parent: other, name: "keep"},
+		backup: keepBackup,
+		hidden: keepID,
+	}}
+	if err := journal.commit(cache, parent); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(journal.removedInodes(cache)); n != 1 {
+		t.Fatalf("other parent after unrelated fsync removedInodes = %d; want 1", n)
+	}
+}
+
+func TestRemovedInodesConcurrentMutations(t *testing.T) {
+	dir := t.TempDir()
+	backup := filepath.Join(dir, "backup")
+	if err := os.WriteFile(backup, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id := testFileID(t, backup)
+	var mu sync.Mutex
+	cache := &pageCache{hidden: map[fileID]uint64{id: 1}}
+	journal := dirJournal{}
+	op := dirOp{from: entry{parent: fileID{1, 1}, name: "f"}, backup: backup, hidden: id}
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 50 {
+				mu.Lock()
+				journal.ops = append(journal.ops, op)
+				_ = journal.removedInodes(cache)
+				journal.ops = nil
+				if n := len(journal.removedInodes(cache)); n != 0 {
+					mu.Unlock()
+					t.Errorf("power_cut reset left removedInodes=%d", n)
+					return
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestRemovedInodesFUSEPowerCut(t *testing.T) {
+	mount, _, mounted := mountTestDirSync(t)
+	logCut := func(label string, stats DropStats) {
+		t.Helper()
+		t.Logf("PowerCut telemetry %s: removedInodes=%d dropped_files=%d dropped_bytes=%d dropped_dir_ops=%d err=%v",
+			label, stats.RemovedInodes, stats.Files, stats.Bytes, stats.DirOps, stats.Err)
+	}
+
+	t.Run("unsynced unlink", func(t *testing.T) {
+		path := filepath.Join(mounted, "durable")
+		writeSyncedFile(t, path, "kept")
+		syncDir(t, mounted)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		stats := mount.PowerCut(CutOptions{})
+		logCut("unsynced-unlink", stats)
+		if stats.Err != nil || stats.RemovedInodes != 1 {
+			t.Fatalf("unsynced unlink cut = %+v; want removedInodes=1", stats)
+		}
+		checkFile(t, path, "kept")
+		again := mount.PowerCut(CutOptions{})
+		logCut("unsynced-unlink-second", again)
+		if again.Err != nil || again.RemovedInodes != 0 {
+			t.Fatalf("second cut = %+v; want removedInodes=0", again)
+		}
+		checkFile(t, path, "kept")
+	})
+
+	t.Run("synced unlink", func(t *testing.T) {
+		path := filepath.Join(mounted, "durable")
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		syncDir(t, mounted)
+		stats := mount.PowerCut(CutOptions{})
+		logCut("synced-unlink", stats)
+		if stats.Err != nil || stats.RemovedInodes != 0 {
+			t.Fatalf("synced unlink cut = %+v; want removedInodes=0", stats)
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("synced unlink survived cut: %v", err)
+		}
+		again := mount.PowerCut(CutOptions{})
+		logCut("synced-unlink-second", again)
+		if again.Err != nil || again.RemovedInodes != 0 {
+			t.Fatalf("second cut = %+v; want removedInodes=0", again)
+		}
+	})
+
+	t.Run("unsynced rmdir and overwrite", func(t *testing.T) {
+		dir := filepath.Join(mounted, "empty")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		syncDir(t, mounted)
+		oldPath := filepath.Join(mounted, "old")
+		newPath := filepath.Join(mounted, "new")
+		writeSyncedFile(t, oldPath, "old")
+		writeSyncedFile(t, newPath, "new")
+		syncDir(t, mounted)
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(newPath, oldPath); err != nil {
+			t.Fatal(err)
+		}
+		stats := mount.PowerCut(CutOptions{})
+		logCut("rmdir-overwrite", stats)
+		if stats.Err != nil || stats.RemovedInodes != 2 {
+			t.Fatalf("rmdir+overwrite cut = %+v; want removedInodes=2", stats)
+		}
+		if _, err := os.Lstat(dir); err != nil {
+			t.Fatalf("rmdir was not restored: %v", err)
+		}
+		checkFile(t, oldPath, "old")
+		checkFile(t, newPath, "new")
+		again := mount.PowerCut(CutOptions{})
+		if again.RemovedInodes != 0 {
+			t.Fatalf("second cut = %+v; want removedInodes=0", again)
+		}
+	})
+
+	t.Run("recreate then sync", func(t *testing.T) {
+		path := filepath.Join(mounted, "recreated")
+		writeSyncedFile(t, path, "original")
+		syncDir(t, mounted)
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		writeSyncedFile(t, path, "replacement")
+		stats := mount.PowerCut(CutOptions{})
+		logCut("recreate-unsynced", stats)
+		if stats.Err != nil || stats.RemovedInodes != 1 {
+			t.Fatalf("unlink+recreate cut = %+v; want removedInodes=1", stats)
+		}
+		checkFile(t, path, "original")
+
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		writeSyncedFile(t, path, "replacement")
+		syncDir(t, mounted)
+		stats = mount.PowerCut(CutOptions{})
+		logCut("recreate-synced", stats)
+		if stats.Err != nil || stats.RemovedInodes != 0 {
+			t.Fatalf("synced recreate cut = %+v; want removedInodes=0", stats)
+		}
+		checkFile(t, path, "replacement")
+	})
+}
+
+func TestRemovedInodesConcurrentPowerCut(t *testing.T) {
+	mount, _, mounted := mountTestDirSync(t)
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for id := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			dir := filepath.Join(mounted, fmt.Sprintf("c%d", id))
+			for step := 0; !stop.Load() && step < 20; step++ {
+				_ = os.Mkdir(dir, 0o700)
+				path := filepath.Join(dir, "f")
+				if f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600); err == nil {
+					_, _ = f.WriteString("payload")
+					_ = f.Sync()
+					_ = f.Close()
+				}
+				repl := filepath.Join(dir, "g")
+				_ = os.Rename(path, repl)
+				_ = os.Remove(repl)
+				if step%4 == 0 {
+					_ = os.Remove(dir)
+				}
+				if step%2 == 0 {
+					if d, err := os.Open(dir); err == nil {
+						_ = d.Sync()
+						_ = d.Close()
+					}
+				}
+			}
+		}(id)
+	}
+	for range 6 {
+		_ = mount.PowerCut(CutOptions{})
+	}
+	stop.Store(true)
+	wg.Wait()
+	first := mount.PowerCut(CutOptions{})
+	if first.Err != nil {
+		t.Fatalf("cut after workers = %+v", first)
+	}
+	second := mount.PowerCut(CutOptions{})
+	if second.Err != nil || second.RemovedInodes != 0 {
+		t.Fatalf("second cut = %+v; want removedInodes=0", second)
 	}
 }

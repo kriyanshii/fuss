@@ -281,8 +281,10 @@ Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill r
 
 ## Five minutes
 
+Install needs Go 1.27.2 or newer.
+
 ```bash
-go install github.com/kriyanshii/fuss@v0.7.0
+go install github.com/kriyanshii/fuss@v0.9.1
 ```
 
 Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
@@ -326,10 +328,10 @@ Do not write into the target's data dir. Fuss does not. The demo server is
 
 ## In CI
 
-Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v0.7.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
+Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v0.9.1` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
 
 ```yaml
-    - uses: kriyanshii/fuss@v0.7.0
+    - uses: kriyanshii/fuss@v0.9.1
       with:
         config: path/to/your.yaml
         target: ./your-binary

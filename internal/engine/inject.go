@@ -7,6 +7,9 @@ import (
 	"math/rand"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -23,8 +26,65 @@ func kill(cmd *exec.Cmd) error {
 	return err
 }
 
+var (
+	cachedExeDirOnce sync.Once
+	cachedExeDir     string
+)
+
+// fussExeDir is the directory of the fuss executable. A moved-bundle replay
+// runs with the bundle as the working directory, so repo-relative helpers
+// such as examples/rqlite/start-node.sh are not on that cwd.
+func fussExeDir() string {
+	cachedExeDirOnce.Do(func() {
+		exe, err := os.Executable()
+		if err != nil {
+			return
+		}
+		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = resolved
+		}
+		cachedExeDir = filepath.Dir(exe)
+	})
+	return cachedExeDir
+}
+
+// anchorRelativeTo returns arg unchanged when it is absolute, contains
+// whitespace, or already names a file. A missing relative path that exists
+// under root is returned as that absolute file.
+func anchorRelativeTo(arg, root string) string {
+	if arg == "" || root == "" || filepath.IsAbs(arg) || strings.ContainsAny(arg, " \t\n\r") || !strings.Contains(arg, "/") {
+		return arg
+	}
+	if st, err := os.Stat(arg); err == nil && !st.IsDir() {
+		return arg
+	}
+	cand := filepath.Join(root, arg)
+	st, err := os.Stat(cand)
+	if err != nil || st.IsDir() {
+		return arg
+	}
+	return cand
+}
+
+func anchorRepoRelative(arg string) string {
+	return anchorRelativeTo(arg, fussExeDir())
+}
+
+func anchorArgv(args []string) []string {
+	if len(args) == 0 {
+		return args
+	}
+	out := append([]string(nil), args...)
+	for i := range out {
+		out[i] = anchorRepoRelative(out[i])
+	}
+	return out
+}
+
 // trialCommand cancels a shell and any children in its process group.
 func trialCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	name = anchorRepoRelative(name)
+	args = anchorArgv(args)
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return kill(cmd) }

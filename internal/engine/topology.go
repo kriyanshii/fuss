@@ -940,7 +940,7 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			setNodePortVars(vars, ports[i], namedPorts, i)
 			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
 			y.addClientVars(vars, clientPorts, clientProxies, i)
-			args := y.expandSlice(topo.Start, vars)
+			args := anchorArgv(y.expandSlice(topo.Start, vars))
 			if len(args) == 0 {
 				errs[i] = fmt.Errorf("topology.start expanded empty for node %d", i)
 				return
@@ -1554,6 +1554,7 @@ func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []str
 		}
 		rt.mu.Unlock()
 	}
+	args = anchorArgv(args)
 	if len(args) == 0 {
 		clearRestarting()
 		return fmt.Errorf("node %d: no start args", idx)

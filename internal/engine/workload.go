@@ -938,6 +938,7 @@ func applyExecOp(ctx context.Context, args []string, op string) (status, value s
 	if len(args) == 0 || args[0] == "" {
 		return history.StatusFail, "", false
 	}
+	args = anchorArgv(args)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	// The shell is not the whole command. A cancelled op has to signal the
 	// process group so a child such as nats does not outlive /bin/sh.

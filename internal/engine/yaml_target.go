@@ -37,7 +37,7 @@ func (y *YAMLAdapter) ResolveBinary(targetFlag string) (string, string, error) {
 		return abs, "-target", nil
 	}
 	for _, extra := range y.cfg.Binary.Extra {
-		p, err := filepath.Abs(extra)
+		p, err := filepath.Abs(anchorRepoRelative(extra))
 		if err != nil {
 			continue
 		}

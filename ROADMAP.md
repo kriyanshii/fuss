@@ -42,12 +42,26 @@ To keep `fuss` fast, zero-flake, and dependable in CI, we intentionally do **not
 * **Per-Node Log Attribution:** Prefix or split node stdout/stderr logs so failure bundles identify which node emitted each line instead of relying on a single unlabeled `target.log`.
 * **LazyFS-Style `power_cut` Semantics & Torn Writes (`#43`):** Buffer writes in userspace, flush to backing storage only on `fsync`/`fsyncdir`, drop all unsynced dirty pages on `power_cut`, and simulate torn writes and partial dirty-page flushes in `crashfs`. This covers POSIX `write`/`fsync` WAL and block-file engines. It does not cover `MAP_SHARED` `mmap` stores (`bbolt`, etcd's BoltDB, the rqlite Raft store), which cannot open on the mount.
 
-### `v0.9`: 15-Minute CI Onboarding & High-Signal Faults
-*Goal: Let any Go team wire their own binary into GitHub Actions in under 15 minutes.*
+### `v0.9`: Membership Changes & Cold Triage
+*Goal: Attribute proxy traffic to nodes, report crashfs removals, and drive a target's own membership API from the nemesis.*
 
-* **Versioned `fuss.yaml` (`version: 1`) + Promise-to-YAML Skill:** Freeze a clean, declarative schema for cluster topology, fault blocks, workloads, and oracles, paired with an agent skill that turns a repo's stated guarantees into a runnable `fuss.yaml`.
-* **Config-Driven Membership Changes (`run_command`):** First-class nemesis support for invoking a target's own documented node add/remove commands during active traffic and partitions.
-* **CI-Native Packaging:** Out-of-the-box `pr-fast` (~45s) and `nightly-soak` (5-15m) presets, `junit.xml` test reports, GitHub Job Summaries, strict exit codes, and a reusable GitHub Action.
+Completed in `v0.9.0`:
+
+* **Proxy-to-node attribution:** `evidence.topology` records `client_proxy_addr` and `peer_proxy_addr`. `op_excerpt[].node_id` names the node for an operation target so a cold bundle can be triaged without rereading every log line.
+* **`crashfs` `removedInodes` telemetry:** `power_cut` details include `removed_inodes`, the unsynced directory removals still in the journal.
+* **Multi-attempt `fuss shrink`:** `fuss shrink -attempts` defaults to `3`. `-attempts=1` is the fast deterministic check. Exit `0` writes the shrunk bundle, `1` means the baseline verdict was not reproduced, and `2` is a setup error. Top-level `-shrink-bundle` and `-auto-shrink` use `-shrink-attempts` (default `3`).
+* **`run_command` nemesis:** `cmd` runs during the fault window. `heal_cmd` plus `duration` restores the same target. `on_error` is `record` or `fail_trial`. Replay and shrink keep each inject/heal pair together.
+* **rqlite membership-change validation:** `examples/rqlite/rqlite-membership.yaml` against `rqlited` v10.8.1. Five seeds from seed 1: exit 0 in 225.60s, 5 `PASS`, summary `acks` 3721. `porcupine`, `set`, and `eventually_available` each hit 5. `POST /demote` and `POST /promote` both recorded `exit_code` 0.
+
+Deferred:
+
+* `run_command` membership scenarios for `etcd` and `nats-server`.
+* Dynamic mid-trial process spawning (`add_node` / `replace_node`), if that is scoped later.
+
+Still open, and not part of this `v0.9.0` cut:
+
+* **Versioned `fuss.yaml` (`version: 1`) + Promise-to-YAML Skill.**
+* **CI-native packaging:** `pr-fast` and `nightly-soak` presets, `junit.xml`, GitHub Job Summaries, and a reusable GitHub Action.
 
 ### `v1.0+`: Stable Contract & Deep Exploration
 *Goal: Freeze the v1 contract, grow real-world CI adoption, and expand `fuss` into a universal correctness suite.*

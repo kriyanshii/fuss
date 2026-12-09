@@ -1,0 +1,128 @@
+# rqlite v10.8.1: demote one voter, then promote it back.
+# Same cluster and workload as rqlite-partition.yaml.
+# Checks: porcupine, set, eventually_available, and fault_action_fired run_command.
+# start-node.sh passes -node-id node_${i}, which is FUSS_TARGET_ID.
+# Followers 301 to -http-adv-addr (the client proxy). curl -L --post301
+# --post302 keeps the POST body. A bare 301 is not a successful demote.
+# Requires rqlited v10.8.1 on PATH. Not run in CI.
+name: rqlite-membership
+binary:
+  default: rqlited
+  extra: ["./examples/rqlite/rqlited"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  proxy_mode: per_node_owned
+  peers:
+    port_name: raft
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/rqlite/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "${node_proxy_addr_0},${node_proxy_addr_1},${node_proxy_addr_2}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/rqlite/ready.sh
+      - "${i}"
+      - "${client_port}"
+    contains: READY
+    timeout: 30s
+  stop_grace: 2s
+nemesis:
+  warmup: 6s
+  duration: 30s
+  interval: 6s
+  quiet_period: 6s
+  actions:
+    - type: run_command
+      name: rqlite_demote_promote
+      target: random
+      duration: 4s
+      timeout: 5s
+      on_error: record
+      cmd:
+        - /bin/sh
+        - -c
+        - |
+          id=$FUSS_TARGET_ID
+          addrs=$FUSS_OTHER_CLIENT_ADDRS
+          if [ -z "$addrs" ] || [ -z "$id" ]; then
+            echo "demote: missing FUSS_TARGET_ID or FUSS_OTHER_CLIENT_ADDRS" >&2
+            exit 1
+          fi
+          old=$IFS
+          IFS=,
+          last=""
+          for peer in $addrs; do
+            [ -n "$peer" ] || continue
+            err=$(curl -fsS -L --post301 --post302 --max-time 2 -o /dev/null -XPOST "http://${peer}/demote" -H 'Content-Type: application/json' -d '{"id":"'"$id"'"}' 2>&1) && { IFS=$old; exit 0; }
+            last="$peer: $err"
+          done
+          IFS=$old
+          echo "demote $id failed on all peers: $last" >&2
+          exit 1
+      heal_cmd:
+        - /bin/sh
+        - -c
+        - |
+          id=$FUSS_TARGET_ID
+          addrs=$FUSS_OTHER_CLIENT_ADDRS
+          if [ -z "$addrs" ] || [ -z "$id" ]; then
+            echo "promote: missing FUSS_TARGET_ID or FUSS_OTHER_CLIENT_ADDRS" >&2
+            exit 1
+          fi
+          old=$IFS
+          IFS=,
+          last=""
+          for peer in $addrs; do
+            [ -n "$peer" ] || continue
+            err=$(curl -fsS -L --post301 --post302 --max-time 2 -o /dev/null -XPOST "http://${peer}/promote" -H 'Content-Type: application/json' -d '{"id":"'"$id"'"}' 2>&1) && { IFS=$old; exit 0; }
+            last="$peer: $err"
+          done
+          IFS=$old
+          echo "promote $id failed on all peers: $last" >&2
+          exit 1
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 3s
+  targets: "${client_addrs}"
+  exec:
+    put:
+      - /bin/sh
+      - examples/rqlite/kv-op.sh
+      - put
+      - "${target}"
+      - "${key}"
+      - "${value}"
+    get:
+      - /bin/sh
+      - examples/rqlite/kv-op.sh
+      - get
+      - "${target}"
+      - "${key}"
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+  sometimes:
+    - fault_action_fired:
+        action: run_command
+      min_hits: 1

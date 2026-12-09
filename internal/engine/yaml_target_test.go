@@ -786,6 +786,49 @@ func TestRqliteV108ScenariosLoad(t *testing.T) {
 	if len(part.cfg.Properties.Sometimes) != 3 || part.cfg.Properties.Sometimes[2].Name != "fault_action_fired_isolate_node" {
 		t.Fatalf("partition sometimes %+v", part.cfg.Properties.Sometimes)
 	}
+
+	mem, err := LoadYAMLTarget("examples/rqlite/rqlite-membership.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mem.cfg.Name != "rqlite-membership" {
+		t.Fatalf("name %s", mem.cfg.Name)
+	}
+	if mem.cfg.Topology.Nodes != 3 || !mem.cfg.Topology.ClientViaProxy || !mem.cfg.Topology.Peers.ViaProxy || mem.cfg.Topology.ProxyMode != "per_node_owned" {
+		t.Fatalf("membership topology %+v", mem.cfg.Topology)
+	}
+	if strings.Join(mem.cfg.Topology.Start, "\n") != strings.Join(part.cfg.Topology.Start, "\n") {
+		t.Fatalf("membership start drifted:\n%s", strings.Join(mem.cfg.Topology.Start, "\n"))
+	}
+	mw := mem.cfg.Workload
+	if mw.Driver != part.cfg.Workload.Driver || mw.Workers != part.cfg.Workload.Workers || mw.Rate != part.cfg.Workload.Rate || mw.Keyspace != part.cfg.Workload.Keyspace || mw.timeout != part.cfg.Workload.timeout || mw.Targets != part.cfg.Workload.Targets {
+		t.Fatalf("membership workload %+v", mw)
+	}
+	if len(mem.cfg.Properties.Always) != 2 || mem.cfg.Properties.Always[0].Name != "porcupine" || mem.cfg.Properties.Always[1].Name != "set" {
+		t.Fatalf("membership always %+v", mem.cfg.Properties.Always)
+	}
+	if len(mem.cfg.Properties.Eventually) != 1 || mem.cfg.Properties.Eventually[0].Eventually == nil || mem.cfg.Properties.Eventually[0].Eventually.N != 5 {
+		t.Fatalf("membership eventually %+v", mem.cfg.Properties.Eventually)
+	}
+	if len(mem.cfg.Properties.Sometimes) != 1 || mem.cfg.Properties.Sometimes[0].FaultActionFired == nil || mem.cfg.Properties.Sometimes[0].FaultActionFired.Action != "run_command" {
+		t.Fatalf("membership sometimes %+v", mem.cfg.Properties.Sometimes)
+	}
+	mn := mem.cfg.Nemesis
+	if len(mn.Actions) != 1 {
+		t.Fatalf("membership actions %d", len(mn.Actions))
+	}
+	act := mn.Actions[0]
+	if act.Type != "run_command" || act.Name != "rqlite_demote_promote" || act.Target != "random" || act.OnError != "record" || act.Duration != "4s" || act.Timeout != "5s" || act.holdFor != 4*time.Second || act.cmdTimeout != 5*time.Second {
+		t.Fatalf("membership action %+v hold %s timeout %s", act, act.holdFor, act.cmdTimeout)
+	}
+	cmd := strings.Join(act.Cmd, "\n")
+	heal := strings.Join(act.HealCmd, "\n")
+	if !strings.Contains(cmd, "/demote") || !strings.Contains(cmd, "FUSS_OTHER_CLIENT_ADDRS") || !strings.Contains(cmd, "FUSS_TARGET_ID") {
+		t.Fatalf("demote cmd %q", cmd)
+	}
+	if !strings.Contains(heal, "/promote") || !strings.Contains(heal, "FUSS_OTHER_CLIENT_ADDRS") || !strings.Contains(heal, "FUSS_TARGET_ID") {
+		t.Fatalf("promote heal %q", heal)
+	}
 }
 
 func TestRqliteKVOpClassifies(t *testing.T) {

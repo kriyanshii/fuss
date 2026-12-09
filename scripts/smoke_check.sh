@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -uo pipefail
 
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)"
+
 FUSS_BIN="${FUSS_BIN:-./fuss}"
 TMP_DIR="$(mktemp -d /tmp/fuss-adv-XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -9,6 +12,24 @@ if [[ ! -x "$FUSS_BIN" ]]; then
   echo "Building fuss binary..."
   go build -o "$TMP_DIR/fuss" .
   FUSS_BIN="$TMP_DIR/fuss"
+fi
+
+# Check 2 cds into the moved bundle. A relative fuss path would then exit 127.
+if [[ "$FUSS_BIN" != /* ]]; then
+  if [[ "$FUSS_BIN" == */* ]]; then
+    FUSS_BIN="$(CDPATH= cd -- "$(dirname "$FUSS_BIN")" && pwd)/$(basename "$FUSS_BIN")"
+  else
+    resolved="$(command -v "$FUSS_BIN" || true)"
+    if [[ -z "$resolved" ]]; then
+      echo "fuss binary not found: $FUSS_BIN" >&2
+      exit 2
+    fi
+    if [[ "$resolved" != /* ]]; then
+      FUSS_BIN="$(CDPATH= cd -- "$(dirname "$resolved")" && pwd)/$(basename "$resolved")"
+    else
+      FUSS_BIN="$resolved"
+    fi
+  fi
 fi
 
 PASS=0
@@ -49,7 +70,7 @@ else
   mv "$SRC_DIR" "$MOVED_BUNDLE"
   rm -rf "$ORIG_BUNDLE"
 
-  (cd "$MOVED_BUNDLE" && "$FUSS_BIN" -replay-bundle .) >/dev/null 2>&1
+  (cd "$MOVED_BUNDLE" && PATH="$REPO_ROOT/examples/repkv:$PATH" "$FUSS_BIN" -replay-bundle .) >/dev/null 2>&1
   REPLAY_RC=$?
   if [[ "$REPLAY_RC" -eq 0 ]]; then
     pass "Moved bundle replayed cleanly via 'fuss -replay-bundle .' (exit 0)"

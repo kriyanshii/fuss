@@ -13,10 +13,10 @@ Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart
 ### v0.9.0
 
 - **`run_command` nemesis:** Runs a target's own command during the fault window and, when `heal_cmd` is set, the paired restore after `duration`. `on_error` is `record` (default) or `fail_trial`. Shrink and replay keep an inject and its heal as one unit.
-- **`fuss shrink -attempts` (default `3`):** Sequential replays of each candidate schedule. `-attempts=1` is the fast deterministic check. Exit `0` when the shrunk bundle is written, `1` when the baseline verdict is not reproduced, `2` when `-attempts` is less than 1 or the bundle cannot be loaded. The top-level flag for `-shrink-bundle` and `-auto-shrink` is `-shrink-attempts` (default `3`).
+- **`fuss shrink -attempts` (default `3`):** Sequential replays of each candidate schedule. `-attempts=1` is the fast deterministic check. Exit `0` when the shrunk bundle is written, `1` when the baseline verdict is not reproduced, `2` when `-attempts` is less than 1, the bundle cannot be loaded, or shrink is cancelled with `SIGINT`/`SIGTERM` (unlike live multi-seed runs, which exit `128 + sig`). The top-level flag for `-shrink-bundle` and `-auto-shrink` is `-shrink-attempts` (default `3`).
 - **Cold-triage addresses:** `evidence.topology` records `client_proxy_addr` and `peer_proxy_addr`. `op_excerpt[].node_id` names the node for an operation target.
-- **`power_cut` removal telemetry:** each cut's detail includes `removed_inodes`, the unsynced directory removals still in the crashfs journal.
-- **rqlite membership:** [`examples/rqlite/rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) demotes a voter with `POST /demote` and restores it with `POST /promote`. Five seeds from seed 1, `examples/rqlite/rqlited` v10.8.1, on this Mac: exit 0 in 225.60s. Seeds 1–5 `PASS`. Summary `acks` 3721 (`660`, `778`, `843`, `785`, `655`). `porcupine`, `set`, and `eventually_available` each hit 5.
+- **`power_cut` removal telemetry:** each cut's detail includes `removed_inodes`, counting unsynced directory removals, unlinks, and overwrite renames still in the crashfs journal.
+- **rqlite membership:** [`examples/rqlite/rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) demotes a voter with `POST /demote` and restores it with `POST /promote`. `fault_action_fired` for `run_command` requires a successful inject (`exit_code` 0, not timed out). Five seeds from seed 1, `examples/rqlite/rqlited` v10.8.1, local v0.9.1 re-run: exit 0 in 221.82s. Seeds 1–5 `PASS`. Summary `acks` 3936 (`788`, `727`, `847`, `788`, `786`). `porcupine`, `set`, `eventually_available`, and `fault_action_fired_run_command` each hit 5.
 
 ### v0.7.0
 
@@ -50,7 +50,7 @@ It does not replace a full-stack deterministic hypervisor like [Antithesis](http
 | [otoolep/hraftd](https://github.com/otoolep/hraftd) | `hraftd.yaml` (`-n 5`) | blackhole, `partition_halves`, `kill_node` | 3× `NONLINEARIZABLE`, 2× `UNKNOWN` (`nodes_not_ready`) | Uncoordinated local GET stale reads, and a follower `-join` restart that is not ready when node 0 is down |
 | [rqlite v10.7.4](https://github.com/rqlite/rqlite) | `rqlite-http.yaml` | `kill_node` (`fault_during_inflight` hit) | `PASS` | The seed recovered and the HTTP history stayed linearizable |
 | [rqlite v10.7.4](https://github.com/rqlite/rqlite) | `rqlite-stress.yaml` (`-n 50`) | blackhole `isolate_node`, degraded isolate, `partition_halves`, `pause_node`, `kill_node` | 49 `PASS`; seed 9 `UNAVAILABLE` | `acks` 18531. `porcupine` 50/50, `set` 50/50, `eventually_available` 49/50. `fault_during_inflight` 50/50, `isolate_node` 49/50, `pause_node` 43/50, `kill_node` 40/50 |
-| [rqlite v10.8.1](https://github.com/rqlite/rqlite) | [`rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) (`-n 5`) | `run_command` `POST /demote` then `POST /promote` | 5/5 `PASS` | `acks` 3721 in 225.60s. Seeds 1–5: `660`, `778`, `843`, `785`, `655`. `porcupine` 5/5, `set` 5/5, `eventually_available` 5/5 |
+| [rqlite v10.8.1](https://github.com/rqlite/rqlite) | [`rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) (`-n 5`) | `run_command` `POST /demote` then `POST /promote` | 5/5 `PASS` | `acks` 3936 in 221.82s. Seeds 1–5: `788`, `727`, `847`, `788`, `786`. `porcupine` 5/5, `set` 5/5, `eventually_available` 5/5, `fault_action_fired_run_command` 5/5 |
 | [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv.yaml` (`-n 5`) | `isolate_node` blackhole, `partition_halves` reset, `kill_node` | seeds 1, 2, 4 `PASS`; seeds 3, 5 `NONLINEARIZABLE` | Default `AllowDirect`. `porcupine` hits 3, `passed` false. Repro for [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557) |
 | [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv-no-direct.yaml` (`-n 5`) | same | seeds 1, 3, 4, 5 `PASS`; seed 2 `UNAVAILABLE` | `allow_direct: false`. `porcupine` hits 5, `passed` true. `eventually_available` hits 4, `passed` false |
 | [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv-no-direct-isolate.yaml` (`-n 10`) | `isolate_node` blackhole only | 5 `PASS`, 3 `UNAVAILABLE`, 2 `NONLINEARIZABLE` | `acks` 3025. `porcupine` hits 8, `passed` false. `set` 10/10. Same `#6557` isolate |
@@ -127,7 +127,7 @@ nemesis:
 
 The rqlite scenario loops `FUSS_OTHER_CLIENT_ADDRS` and follows a follower `301` with `curl -L --post301 --post302`, so the POST body reaches the leader. A bare `301` is not a successful demote.
 
-[`rqlite-partition.yaml`](examples/rqlite/rqlite-partition.yaml) isolates a node. [`rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) uses the same cluster and workload and demotes one voter, then promotes it. Five seeds from seed 1 against `examples/rqlite/rqlited` v10.8.1: exit 0, 225.60s, 5 `PASS`, summary `acks` 3721.
+[`rqlite-partition.yaml`](examples/rqlite/rqlite-partition.yaml) isolates a node. [`rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) uses the same cluster and workload and demotes one voter, then promotes it. Five seeds from seed 1 against `examples/rqlite/rqlited` v10.8.1 (local v0.9.1 re-run): exit 0, 221.82s, 5 `PASS`, summary `acks` 3936.
 
 ### Durability faults (Linux, rootless FUSE)
 

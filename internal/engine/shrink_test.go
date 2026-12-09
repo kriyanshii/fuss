@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -56,7 +57,7 @@ func TestShrinkBundleKeepsTheOneFailingEvent(t *testing.T) {
 		seed:         4,
 		verdict:      "NONLINEARIZABLE",
 		faults:       faults,
-	}, 3, func(events []NemesisEvent) (string, shrinkObservation, error) {
+	}, 3, func(events []NemesisEvent, _ shrinkCall) (string, shrinkObservation, error) {
 		trial := t.TempDir()
 		if err := os.WriteFile(filepath.Join(trial, "target.log"), []byte("target\n"), 0o644); err != nil {
 			return "", shrinkObservation{}, err
@@ -278,7 +279,7 @@ func TestShrinkBundleZeroFaults(t *testing.T) {
 		seed:         1,
 		verdict:      "NONLINEARIZABLE",
 		faults:       faults,
-	}, 2, func(events []NemesisEvent) (string, shrinkObservation, error) {
+	}, 2, func(events []NemesisEvent, _ shrinkCall) (string, shrinkObservation, error) {
 		trial, err := os.MkdirTemp(root, "trial-")
 		if err != nil {
 			return "", shrinkObservation{}, err
@@ -376,7 +377,7 @@ func TestShrinkKeepsScopePauseAndPartition(t *testing.T) {
 		seed:         9,
 		verdict:      "LOST WRITE",
 		faults:       faults,
-	}, 1, func(events []NemesisEvent) (string, shrinkObservation, error) {
+	}, 1, func(events []NemesisEvent, _ shrinkCall) (string, shrinkObservation, error) {
 		verdict := "PASS"
 		var sawPause, sawKill bool
 		for _, ev := range events {
@@ -442,7 +443,7 @@ func TestShrinkMaxStepsKeepsBestSoFar(t *testing.T) {
 		verdict:      "FAIL",
 		faults:       faults,
 		maxSteps:     1,
-	}, 1, func(events []NemesisEvent) (string, shrinkObservation, error) {
+	}, 1, func(events []NemesisEvent, _ shrinkCall) (string, shrinkObservation, error) {
 		nem := append([]NemesisEvent(nil), events...)
 		return "FAIL", shrinkObservation{
 			facts: replayFacts{Verdict: "FAIL", HasNemesis: true, Nemesis: nem},
@@ -526,7 +527,7 @@ check:
 		before[ent.Name()] = readTestFile(t, filepath.Join(dir, ent.Name()))
 	}
 	out := filepath.Join(root, "minimized")
-	code, stdout, stderr := callCLI(t, "shrink", dir, "-out", out)
+	code, stdout, stderr := callCLI(t, "shrink", dir, "-out", out, "-attempts=1")
 	if code != exitPass {
 		t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
@@ -591,7 +592,7 @@ check:
 
 	// Flags before <bundle-dir> work identically.
 	outBefore := filepath.Join(root, "minimized-before")
-	code, stdout, stderr = callCLI(t, "shrink", "-out", outBefore, dir)
+	code, stdout, stderr = callCLI(t, "shrink", "-attempts=1", "-out", outBefore, dir)
 	if code != exitPass {
 		t.Fatalf("flags-before exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
@@ -735,7 +736,7 @@ check:
 	}
 	t.Chdir(root)
 	out := filepath.Join(root, "dash-out")
-	code, stdout, stderr := callCLI(t, "shrink", "-out", out, "--", "-dash-bundle")
+	code, stdout, stderr := callCLI(t, "shrink", "-attempts=1", "-out", out, "--", "-dash-bundle")
 	if code != exitPass {
 		t.Fatalf("double-dash exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
@@ -806,7 +807,7 @@ check:
 	// Step 1 confirms all 12 events; step 2 drops the first half (PASS);
 	// step 3 drops the second half (NONLINEARIZABLE, 6 events); step 4 hits the cap.
 	out := filepath.Join(root, "capped")
-	code, stdout, stderr := callCLI(t, "shrink", dir, "-out", out, "-max-steps", "3")
+	code, stdout, stderr := callCLI(t, "shrink", dir, "-out", out, "-attempts=1", "-max-steps", "3")
 	if code != exitPass {
 		t.Fatalf("max-steps exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
@@ -874,7 +875,7 @@ check:
 		t.Fatal(err)
 	}
 	out := filepath.Join(root, "shrunk-reason")
-	code, stdout, stderr := callCLI(t, "shrink", dir, "-out", out)
+	code, stdout, stderr := callCLI(t, "shrink", dir, "-out", out, "-attempts=1")
 	if code != exitPass {
 		t.Fatalf("shrink reason exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
@@ -971,7 +972,7 @@ nemesis:
 		t.Fatal(err)
 	}
 	outDir := filepath.Join(root, "out")
-	cmd := exec.CommandContext(ctx, bin, "shrink", dir, "-out", outDir)
+	cmd := exec.CommandContext(ctx, bin, "shrink", "-attempts=1", dir, "-out", outDir)
 	cmd.Stdout = logf
 	cmd.Stderr = logf
 	if err := cmd.Start(); err != nil {
@@ -998,8 +999,8 @@ nemesis:
 		t.Fatal(err)
 	}
 	var exit *exec.ExitError
-	if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != 128+int(syscall.SIGINT) {
-		t.Fatalf("wait = %v; want exit %d", err, 128+int(syscall.SIGINT))
+	if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != exitSetup {
+		t.Fatalf("wait = %v; want exit %d", err, exitSetup)
 	}
 	if err := syscall.Kill(-leader, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("process group %d survived SIGINT: %v", leader, err)
@@ -1074,4 +1075,364 @@ workload:
 			t.Fatalf("op %d diverged:\n  orig:   %+v (idx=%d)\n  shrunk: %+v (idx=%d)", i, a, origTargets[a.Target], b, shrunkTargets[b.Target])
 		}
 	}
+}
+
+type shrinkScriptResult struct {
+	verdict string
+	err     error
+}
+
+type shrinkScript struct {
+	t            *testing.T
+	seed         int64
+	results      []shrinkScriptResult
+	calls        []shrinkCall
+	dirs         []string
+	checkCleaned bool
+	cancel       context.CancelFunc
+}
+
+func (s *shrinkScript) run(events []NemesisEvent, call shrinkCall) (string, shrinkObservation, error) {
+	s.t.Helper()
+	if call.Seed != s.seed {
+		s.t.Errorf("attempt seed = %d, want %d", call.Seed, s.seed)
+	}
+	st, err := os.Stat(call.Dir)
+	if err != nil || !st.IsDir() {
+		s.t.Errorf("attempt dir %s: %v", call.Dir, err)
+	}
+	if s.checkCleaned {
+		for _, prev := range s.dirs {
+			if _, err := os.Stat(prev); !os.IsNotExist(err) {
+				s.t.Errorf("attempt dir %s was not removed before the next attempt", prev)
+			}
+		}
+	}
+	s.dirs = append(s.dirs, call.Dir)
+	s.calls = append(s.calls, call)
+	i := len(s.calls) - 1
+	if i >= len(s.results) {
+		s.t.Fatalf("runner call %d has no scripted result", i+1)
+	}
+	if s.cancel != nil && i == 0 {
+		s.cancel()
+	}
+	res := s.results[i]
+	if res.err != nil {
+		return "", shrinkObservation{}, res.err
+	}
+	nem := append([]NemesisEvent(nil), events...)
+	return res.verdict, shrinkObservation{
+		facts: replayFacts{Verdict: res.verdict, HasNemesis: true, Nemesis: nem},
+	}, nil
+}
+
+func shrinkAttemptFixture(t *testing.T, seed int64, verdict string, faults []NemesisEvent) shrinkInput {
+	t.Helper()
+	root := t.TempDir()
+	scenario := filepath.Join(root, "scenario.yaml")
+	if err := os.WriteFile(scenario, []byte("name: shrink-attempts\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return shrinkInput{
+		out:          filepath.Join(root, "shrunk"),
+		scenarioPath: scenario,
+		binaryPath:   "/bin/sh",
+		targetName:   "shrink-attempts",
+		seed:         seed,
+		verdict:      verdict,
+		faults:       faults,
+	}
+}
+
+func shrinkResultCode(err error) int {
+	if err == nil {
+		return exitPass
+	}
+	if errors.Is(err, errShrinkNoRepro) {
+		return exitFail
+	}
+	return exitSetup
+}
+
+func verdicts(list ...string) []shrinkScriptResult {
+	out := make([]shrinkScriptResult, len(list))
+	for i, v := range list {
+		out[i] = shrinkScriptResult{verdict: v}
+	}
+	return out
+}
+
+func TestShrinkAttemptsMatrix(t *testing.T) {
+	fault := []NemesisEvent{{Action: "isolate_node", Targets: []string{"node_0"}}}
+	const seed int64 = 42
+
+	t.Run("default flag is 3", func(t *testing.T) {
+		fs, _, attempts, _ := newShrinkCommandFlags()
+		if err := fs.Parse([]string{}); err != nil {
+			t.Fatal(err)
+		}
+		if *attempts != 3 {
+			t.Fatalf("default -attempts = %d, want 3", *attempts)
+		}
+	})
+
+	t.Run("default repro keeps original schedule", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("PASS", "PASS", "NONLINEARIZABLE", "PASS", "PASS", "PASS")}
+		oldJSON := jsonOut
+		jsonOut = false
+		t.Cleanup(func() { jsonOut = oldJSON })
+		var rep shrinkReport
+		var err error
+		_, stdout, stderr := captureOutput(t, func() int {
+			rep, err = executeShrink(in, 3, script.run)
+			if err == nil {
+				printShrinkReport(rep)
+			}
+			return shrinkResultCode(err)
+		})
+		if shrinkResultCode(err) != exitPass || len(script.calls) != 6 {
+			t.Fatalf("exit %d calls %d err %v\nstdout:\n%s\nstderr:\n%s", shrinkResultCode(err), len(script.calls), err, stdout, stderr)
+		}
+		if rep.after != 1 || len(rep.kept) != 1 || rep.kept[0].Action != "isolate_node" || rep.attemptsLimit != 3 || rep.trials != 6 {
+			t.Fatalf("report %+v", rep)
+		}
+		if _, statErr := os.Stat(in.out); statErr != nil {
+			t.Fatalf("output bundle: %v", statErr)
+		}
+		if !strings.Contains(stderr, "reproduced on attempt 3/3") || !strings.Contains(stdout, "attempts_limit=3 trials_run=6") {
+			t.Fatalf("stdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+		for _, call := range script.calls {
+			if call.Seed != seed {
+				t.Fatalf("seed changed to %d", call.Seed)
+			}
+		}
+	})
+
+	t.Run("baseline short-circuit", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", nil)
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "PASS")}
+		_, err := executeShrink(in, 3, script.run)
+		if shrinkResultCode(err) != exitPass || len(script.calls) != 1 {
+			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
+		}
+	})
+
+	t.Run("baseline non-reproduction", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("PASS", "PASS", "PASS")}
+		_, err := executeShrink(in, 3, script.run)
+		if shrinkResultCode(err) != exitFail || len(script.calls) != 3 || !errors.Is(err, errShrinkNoRepro) {
+			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
+		}
+		if _, statErr := os.Stat(in.out); !os.IsNotExist(statErr) {
+			t.Fatalf("output bundle exists: %v", statErr)
+		}
+	})
+
+	t.Run("attempts 1 stops before a later failure", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("PASS", "NONLINEARIZABLE")}
+		_, err := executeShrink(in, 1, script.run)
+		if shrinkResultCode(err) != exitFail || len(script.calls) != 1 {
+			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
+		}
+		if _, statErr := os.Stat(in.out); !os.IsNotExist(statErr) {
+			t.Fatalf("output bundle exists: %v", statErr)
+		}
+	})
+
+	t.Run("candidate flake rescue", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "PASS", "NONLINEARIZABLE")}
+		rep, err := executeShrink(in, 3, script.run)
+		if shrinkResultCode(err) != exitPass || len(script.calls) != 3 || rep.after != 0 {
+			t.Fatalf("exit %d calls %d after %d err %v", shrinkResultCode(err), len(script.calls), rep.after, err)
+		}
+		if len(script.calls[1].Dir) == 0 || script.calls[2].Dir == script.calls[1].Dir {
+			t.Fatalf("candidate attempts did not get distinct dirs: %+v", script.calls)
+		}
+	})
+
+	t.Run("candidate rejection", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "PASS", "PASS", "PASS")}
+		rep, err := executeShrink(in, 3, script.run)
+		if shrinkResultCode(err) != exitPass || len(script.calls) != 4 || rep.after != 1 || len(rep.kept) != 1 {
+			t.Fatalf("exit %d calls %d report %+v err %v", shrinkResultCode(err), len(script.calls), rep, err)
+		}
+	})
+
+	t.Run("non-matching verdict", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("UNKNOWN", "UNKNOWN", "UNKNOWN")}
+		_, err := executeShrink(in, 3, script.run)
+		if shrinkResultCode(err) != exitFail || len(script.calls) != 3 {
+			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
+		}
+	})
+
+	t.Run("mid-retry harness error", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+		script := &shrinkScript{t: t, seed: seed, results: []shrinkScriptResult{
+			{verdict: "PASS"},
+			{err: errors.New("missing binary")},
+			{verdict: "NONLINEARIZABLE"},
+		}}
+		_, err := executeShrink(in, 3, script.run)
+		if shrinkResultCode(err) != exitSetup || len(script.calls) != 2 || !strings.Contains(err.Error(), "missing binary") {
+			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
+		}
+	})
+
+	t.Run("invalid attempts", func(t *testing.T) {
+		for _, attempts := range []int{0, -2} {
+			in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+			calls := 0
+			_, err := executeShrink(in, attempts, func(_ []NemesisEvent, _ shrinkCall) (string, shrinkObservation, error) {
+				calls++
+				return "NONLINEARIZABLE", shrinkObservation{}, nil
+			})
+			if shrinkResultCode(err) != exitSetup || calls != 0 || !strings.Contains(err.Error(), "at least 1") {
+				t.Fatalf("attempts %d: exit %d calls %d err %v", attempts, shrinkResultCode(err), calls, err)
+			}
+		}
+	})
+
+	t.Run("context canceled during attempt 1", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		in.ctx = ctx
+		script := &shrinkScript{t: t, seed: seed, cancel: cancel, results: verdicts("PASS", "NONLINEARIZABLE", "NONLINEARIZABLE")}
+		_, err := executeShrink(in, 3, script.run)
+		if shrinkResultCode(err) != exitSetup || len(script.calls) != 1 || !errors.Is(err, context.Canceled) {
+			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
+		}
+	})
+
+	t.Run("seed and directory isolation", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", nil)
+		script := &shrinkScript{t: t, seed: seed, checkCleaned: true, results: verdicts("PASS", "PASS", "NONLINEARIZABLE")}
+		_, err := executeShrink(in, 3, script.run)
+		if err != nil || len(script.calls) != 3 {
+			t.Fatalf("calls %d err %v", len(script.calls), err)
+		}
+		seen := map[string]bool{}
+		for _, call := range script.calls {
+			if call.Seed != seed {
+				t.Fatalf("seed = %d", call.Seed)
+			}
+			if seen[call.Dir] {
+				t.Fatalf("reused dir %s", call.Dir)
+			}
+			seen[call.Dir] = true
+			if _, statErr := os.Stat(call.Dir); !os.IsNotExist(statErr) {
+				t.Fatalf("attempt dir %s leaked: %v", call.Dir, statErr)
+			}
+		}
+		if in.seed != seed {
+			t.Fatalf("bundle seed mutated to %d", in.seed)
+		}
+	})
+}
+
+func TestShrinkAttemptsCLIExitCodes(t *testing.T) {
+	bin := buildFuss(t)
+	run := func(t *testing.T, args ...string) (int, string, string) {
+		t.Helper()
+		cmd := exec.Command(bin, args...)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if err == nil {
+			return 0, stdout.String(), stderr.String()
+		}
+		var ee *exec.ExitError
+		if !errors.As(err, &ee) {
+			t.Fatal(err)
+		}
+		return ee.ExitCode(), stdout.String(), stderr.String()
+	}
+
+	t.Run("attempts 0 and -2", func(t *testing.T) {
+		for _, flag := range []string{"-attempts=0", "-attempts=-2"} {
+			dir := filepath.Join(t.TempDir(), "bundle")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "bundle.json"), []byte("{"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			code, stdout, stderr := run(t, "shrink", flag, dir)
+			if code != exitSetup || !strings.Contains(stderr, "-attempts must be at least 1") {
+				t.Fatalf("%s exit %d\nstdout:\n%s\nstderr:\n%s", flag, code, stdout, stderr)
+			}
+			if strings.Contains(stderr, "unexpected") || strings.Contains(stderr, "replay bundle") {
+				t.Fatalf("%s opened the bundle:\n%s", flag, stderr)
+			}
+			if _, err := os.Stat(dir + "-shrunk"); !os.IsNotExist(err) {
+				t.Fatalf("%s wrote %s: %v", flag, dir+"-shrunk", err)
+			}
+		}
+	})
+
+	writeFast := func(t *testing.T, verdict string) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "bundle")
+		scenario := writeYAML(t, bundleScenario)
+		if err := writeReplayBundle(dir, scenario, "/bin/sh", "bundle-fixture", 17, replayFacts{
+			Verdict:        verdict,
+			HasNemesis:     true,
+			Nemesis:        []NemesisEvent{},
+			FailureSummary: verdict + "\n",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	t.Run("baseline non-reproduction", func(t *testing.T) {
+		dir := writeFast(t, "NONLINEARIZABLE")
+		code, stdout, stderr := run(t, "shrink", dir, "-out", dir+"-shrunk")
+		if code != exitFail {
+			t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		if _, err := os.Stat(dir + "-shrunk"); !os.IsNotExist(err) {
+			t.Fatalf("non-reproduction wrote a bundle: %v", err)
+		}
+	})
+
+	t.Run("default attempts success", func(t *testing.T) {
+		dir := writeFast(t, "FAIL")
+		out := dir + "-shrunk"
+		code, stdout, stderr := run(t, "shrink", dir, "-out", out)
+		if code != exitPass {
+			t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "attempts_limit=3 trials_run=1") || !strings.Contains(stderr, "reproduced on attempt 1/3") {
+			t.Fatalf("stdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+		meta, err := openReplayBundle(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.Seed != 17 || meta.Verdict != "FAIL" {
+			t.Fatalf("bundle seed %d verdict %s", meta.Seed, meta.Verdict)
+		}
+	})
+
+	t.Run("attempts 1 success", func(t *testing.T) {
+		dir := writeFast(t, "FAIL")
+		code, stdout, stderr := run(t, "shrink", dir, "-out", dir+"-shrunk", "-attempts=1")
+		if code != exitPass {
+			t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stdout, "attempts_limit=1 trials_run=1") || !strings.Contains(stderr, "reproduced on attempt 1/1") {
+			t.Fatalf("stdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+	})
 }

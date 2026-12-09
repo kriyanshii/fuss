@@ -140,21 +140,32 @@ func Main(args []string) int {
 	return runHarnessControls(*seed, names)
 }
 
-// shrinkCommand runs `fuss shrink <bundle-dir>`. One replay decides each
-// candidate because the nemesis schedule is the recorded event list.
+// shrinkCommand runs `fuss shrink <bundle-dir>`. Each schedule is replayed
+// sequentially up to -attempts times, reusing the bundle seed.
 func shrinkCommand(args []string) int {
-	fs := flag.NewFlagSet("fuss shrink", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	out := fs.String("out", "", "directory for the shrunk bundle (default: <bundle-dir>-shrunk)")
-	maxSteps := fs.Int("max-steps", 0, "maximum candidate replays; 0 means no cap")
+	fs, out, attempts, maxSteps := newShrinkCommandFlags()
 	if err := fs.Parse(reorderShrinkArgs(args)); err != nil {
 		return exitSetup
 	}
-	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "fuss: usage: fuss shrink <bundle-dir> [-out dir] [-max-steps N]")
+	if *attempts < 1 {
+		fmt.Fprintln(os.Stderr, "fuss: -attempts must be at least 1")
 		return exitSetup
 	}
-	return shrinkSavedBundle(fs.Arg(0), *out, "", 1, *maxSteps, false)
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "fuss: usage: fuss shrink <bundle-dir> [-out dir] [-attempts N] [-max-steps N]")
+		return exitSetup
+	}
+	return shrinkSavedBundle(fs.Arg(0), *out, "", *attempts, *maxSteps, false)
+}
+
+// newShrinkCommandFlags builds the fuss shrink flag set. -attempts defaults to 3.
+func newShrinkCommandFlags() (fs *flag.FlagSet, out *string, attempts *int, maxSteps *int) {
+	fs = flag.NewFlagSet("fuss shrink", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	out = fs.String("out", "", "directory for the shrunk bundle (default: <bundle-dir>-shrunk)")
+	attempts = fs.Int("attempts", 3, "sequential replays of each schedule before it is rejected")
+	maxSteps = fs.Int("max-steps", 0, "maximum candidate replays; 0 means no cap")
+	return fs, out, attempts, maxSteps
 }
 
 // reorderShrinkArgs lets flags follow the bundle directory. The standard
@@ -170,7 +181,7 @@ func reorderShrinkArgs(args []string) []string {
 		if len(a) > 1 && strings.HasPrefix(a, "-") {
 			flags = append(flags, a)
 			name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
-			if (name == "out" || name == "max-steps") && !hasValue {
+			if (name == "out" || name == "max-steps" || name == "attempts") && !hasValue {
 				i++
 				if i < len(args) {
 					flags = append(flags, args[i])

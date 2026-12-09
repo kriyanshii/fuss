@@ -271,7 +271,7 @@ func TestDurabilityChecksRequireWritesAndPreserveSafetySummary(t *testing.T) {
 			_, err := executeShrink(shrinkInput{
 				out: minimized, scenarioPath: scenario, binaryPath: "/bin/sh",
 				targetName: "durability", seed: 1, verdict: cr.Verdict,
-			}, 1, func([]NemesisEvent) (string, shrinkObservation, error) {
+			}, 1, func(_ []NemesisEvent, _ shrinkCall) (string, shrinkObservation, error) {
 				return cr.Verdict, shrinkObservation{facts: facts}, nil
 			})
 			if err != nil {
@@ -419,7 +419,7 @@ func TestShrinkSkipsRemoveAllWhenUnmountFailed(t *testing.T) {
 			{Action: "power_cut", Targets: []string{"node_0"}},
 			{Action: "power_cut", Targets: []string{"node_1"}},
 		},
-	}, 1, func(events []NemesisEvent) (string, shrinkObservation, error) {
+	}, 1, func(events []NemesisEvent, _ shrinkCall) (string, shrinkObservation, error) {
 		calls++
 		dir := t.TempDir()
 		if err := os.WriteFile(filepath.Join(dir, "target.log"), []byte("log\n"), 0o600); err != nil {

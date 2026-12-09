@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 )
 
 // shrinkableFaults is the event list ddmin may delete. The trailing recovery
@@ -30,13 +31,26 @@ type shrinkObservation struct {
 }
 
 type shrinkReport struct {
-	before int
-	after  int
-	trials int
-	capped bool
-	kept   []NemesisEvent
-	out    string
+	before        int
+	after         int
+	trials        int
+	attemptsLimit int
+	capped        bool
+	kept          []NemesisEvent
+	out           string
 }
+
+// shrinkCall is one sequential replay of a candidate schedule.
+// Seed is the bundle seed for every attempt. Dir is a fresh temporary
+// directory for this attempt only.
+type shrinkCall struct {
+	Seed    int64
+	Dir     string
+	Attempt int
+	Limit   int
+}
+
+type shrinkRunner func([]NemesisEvent, shrinkCall) (string, shrinkObservation, error)
 
 // errShrinkStepCap stops ddmin once maxSteps candidate replays have run.
 var errShrinkStepCap = errors.New("shrink step cap")
@@ -56,6 +70,7 @@ type shrinkInput struct {
 	// maxSteps caps candidate replays. 0 means no cap. A hit keeps the
 	// smallest reproducing subset found so far.
 	maxSteps int
+	ctx      context.Context
 }
 
 func loadNemesisEvents(dir string) ([]NemesisEvent, error) {
@@ -176,9 +191,10 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json
 	if in.targetName == "" {
 		in.targetName = adapter.Name()
 	}
-	return withTrialSignals(func(ctx context.Context) int {
-		rep, err := executeShrink(in, attempts, func(events []NemesisEvent) (string, shrinkObservation, error) {
-			verdict, obs, err := adapter.runShrinkTrial(ctx, b.Seed, bin, !b.NoKill, events)
+	return withShrinkSignals(func(ctx context.Context) int {
+		in.ctx = ctx
+		rep, err := executeShrink(in, attempts, func(events []NemesisEvent, call shrinkCall) (string, shrinkObservation, error) {
+			verdict, obs, err := adapter.runShrinkTrial(ctx, call.Seed, bin, !b.NoKill, events)
 			if b.CheckReason != "" && obs.facts.CheckReason != b.CheckReason {
 				verdict = ""
 			}
@@ -209,9 +225,10 @@ func autoShrinkTrial(ctx context.Context, y *YAMLAdapter, bin string, seed int64
 		verdict:      result.verdict,
 		faults:       shrinkableFaults(result.nemesis),
 		noKill:       !doKill,
+		ctx:          ctx,
 	}
-	rep, err := executeShrink(in, attempts, func(events []NemesisEvent) (string, shrinkObservation, error) {
-		verdict, obs, err := y.runShrinkTrial(ctx, seed, bin, doKill, events)
+	rep, err := executeShrink(in, attempts, func(events []NemesisEvent, call shrinkCall) (string, shrinkObservation, error) {
+		verdict, obs, err := y.runShrinkTrial(ctx, call.Seed, bin, doKill, events)
 		if obs.facts.CheckReason != result.reason {
 			verdict = ""
 		}
@@ -246,8 +263,15 @@ func (y *YAMLAdapter) runShrinkTrial(ctx context.Context, seed int64, bin string
 	}, nil
 }
 
-func executeShrink(in shrinkInput, attempts int, run func([]NemesisEvent) (string, shrinkObservation, error)) (shrinkReport, error) {
-	kept, obs, trials, capped, err := shrinkEvents(in.faults, attempts, in.maxSteps, in.verdict, run)
+func executeShrink(in shrinkInput, attempts int, run shrinkRunner) (shrinkReport, error) {
+	if attempts < 1 {
+		return shrinkReport{}, fmt.Errorf("-attempts must be at least 1")
+	}
+	ctx := in.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	kept, obs, trials, capped, err := shrinkEvents(in.faults, in.seed, attempts, in.maxSteps, in.verdict, ctx, run)
 	defer dropShrinkDir(obs)
 	if err != nil {
 		return shrinkReport{}, err
@@ -265,19 +289,27 @@ func executeShrink(in shrinkInput, attempts int, run func([]NemesisEvent) (strin
 			return shrinkReport{}, err
 		}
 	}
-	return shrinkReport{before: len(in.faults), after: len(kept), trials: trials, capped: capped, kept: kept, out: in.out}, nil
+	return shrinkReport{
+		before:        len(in.faults),
+		after:         len(kept),
+		trials:        trials,
+		attemptsLimit: attempts,
+		capped:        capped,
+		kept:          kept,
+		out:           in.out,
+	}, nil
 }
 
-func shrinkEvents(faults []NemesisEvent, attempts, maxSteps int, verdict string, run func([]NemesisEvent) (string, shrinkObservation, error)) ([]NemesisEvent, shrinkObservation, int, bool, error) {
+func shrinkEvents(faults []NemesisEvent, seed int64, attempts, maxSteps int, verdict string, ctx context.Context, run shrinkRunner) ([]NemesisEvent, shrinkObservation, int, bool, error) {
 	var steps int
-	limited := func(events []NemesisEvent) (string, shrinkObservation, error) {
+	limited := func(events []NemesisEvent, call shrinkCall) (string, shrinkObservation, error) {
 		if maxSteps > 0 && steps >= maxSteps {
 			return "", shrinkObservation{}, errShrinkStepCap
 		}
 		steps++
-		return run(events)
+		return run(events, call)
 	}
-	ok, best, trials, err := shrinkTry(faults, attempts, verdict, limited)
+	ok, best, trials, err := shrinkTry(faults, seed, attempts, verdict, ctx, limited)
 	if err != nil {
 		dropShrinkDir(best)
 		if errors.Is(err, errShrinkStepCap) {
@@ -299,7 +331,7 @@ func shrinkEvents(faults []NemesisEvent, attempts, maxSteps int, verdict string,
 		chunks := splitUnits(current, parts)
 		accepted := false
 		for i := range chunks {
-			ok, got, n, err := shrinkTry(flattenUnits(concatUnits(chunks, i)), attempts, verdict, limited)
+			ok, got, n, err := shrinkTry(flattenUnits(concatUnits(chunks, i)), seed, attempts, verdict, ctx, limited)
 			trials += n
 			if errors.Is(err, errShrinkStepCap) {
 				dropShrinkDir(got)
@@ -332,7 +364,7 @@ func shrinkEvents(faults []NemesisEvent, attempts, maxSteps int, verdict string,
 		gran *= 2
 	}
 	if len(current) == 1 {
-		ok, got, n, err := shrinkTry(nil, attempts, verdict, limited)
+		ok, got, n, err := shrinkTry(nil, seed, attempts, verdict, ctx, limited)
 		trials += n
 		if errors.Is(err, errShrinkStepCap) {
 			dropShrinkDir(got)
@@ -354,36 +386,81 @@ func shrinkEvents(faults []NemesisEvent, attempts, maxSteps int, verdict string,
 	return flattenUnits(current), best, trials, false, nil
 }
 
-func shrinkTry(events []NemesisEvent, attempts int, verdict string, run func([]NemesisEvent) (string, shrinkObservation, error)) (bool, shrinkObservation, int, error) {
+// shrinkTry replays one schedule sequentially. The seed never changes.
+// Each attempt gets a new temporary directory, removed when that attempt
+// is not the reproduction that is kept.
+//
+// Stopping rules, in order:
+//   - matching verdict: return immediately
+//   - PASS or any other verdict: try the next attempt
+//   - runner error: abort, do not start another attempt
+//   - canceled context: abort before the next attempt
+func shrinkTry(events []NemesisEvent, seed int64, attempts int, verdict string, ctx context.Context, run shrinkRunner) (bool, shrinkObservation, int, error) {
 	var last shrinkObservation
 	ran := 0
-	var runErr error
-	for i := 0; i < attempts; i++ {
-		got, obs, err := run(append([]NemesisEvent(nil), events...))
+	for attempt := 1; attempt <= attempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return false, last, ran, err
+		}
+		// The previous miss is finished. Remove it before the next replay.
+		dropShrinkDir(last)
+		last = shrinkObservation{}
+		dir, err := os.MkdirTemp("", "fuss-shrink-attempt-")
+		if err != nil {
+			return false, shrinkObservation{}, ran, err
+		}
+		got, obs, err := run(append([]NemesisEvent(nil), events...), shrinkCall{
+			Seed:    seed,
+			Dir:     dir,
+			Attempt: attempt,
+			Limit:   attempts,
+		})
+		obs = adoptAttemptDir(dir, obs)
 		if errors.Is(err, errShrinkStepCap) {
 			dropShrinkDir(obs)
-			return false, last, ran, err
+			return false, shrinkObservation{}, ran, err
 		}
 		ran++
 		if err != nil {
 			dropShrinkDir(obs)
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return false, last, ran, err
-			}
-			runErr = err
-			continue
+			return false, shrinkObservation{}, ran, err
 		}
 		if got == verdict {
-			dropShrinkDir(last)
+			fmt.Fprintf(os.Stderr, "fuss: reproduced on attempt %d/%d\n", attempt, attempts)
 			return true, obs, ran, nil
 		}
-		dropShrinkDir(last)
+		if err := ctx.Err(); err != nil {
+			dropShrinkDir(obs)
+			return false, shrinkObservation{}, ran, err
+		}
 		last = obs
 	}
-	if runErr != nil && last.facts.Verdict == "" && last.dir == "" {
-		return false, last, ran, runErr
-	}
 	return false, last, ran, nil
+}
+
+// adoptAttemptDir keeps dir when the runner did not choose its own trial
+// directory, and removes dir when the runner did.
+func adoptAttemptDir(dir string, obs shrinkObservation) shrinkObservation {
+	if dir == "" {
+		return obs
+	}
+	if obs.dir == "" {
+		obs.dir = dir
+		return obs
+	}
+	if obs.dir != dir {
+		os.RemoveAll(dir)
+	}
+	return obs
+}
+
+// withShrinkSignals cancels the shrink on SIGINT or SIGTERM and exits 2.
+func withShrinkSignals(run func(context.Context) int) int {
+	code := withTrialSignals(run)
+	if code == 128+int(syscall.SIGINT) || code == 128+int(syscall.SIGTERM) {
+		return exitSetup
+	}
+	return code
 }
 
 func dropShrinkDir(obs shrinkObservation) {
@@ -394,7 +471,6 @@ func dropShrinkDir(obs shrinkObservation) {
 
 // atomicFaultUnits groups a run_command inject with its paired heal so
 // ddmin drops or keeps both. Every other event stays its own unit, in order.
-// An inject whose heal was never recorded stays one unit and is not an error.
 func atomicFaultUnits(events []NemesisEvent) [][]NemesisEvent {
 	var units [][]NemesisEvent
 	wait := map[string][]int{}
@@ -507,6 +583,7 @@ func concatExcept(chunks [][]NemesisEvent, skip int) []NemesisEvent {
 
 func printShrinkReport(rep shrinkReport) {
 	say("shrunk %d faults -> %d faults in %d trials\n", rep.before, rep.after, rep.trials)
+	say("attempts_limit=%d trials_run=%d\n", rep.attemptsLimit, rep.trials)
 	lines := make([]string, len(rep.kept))
 	for i, ev := range rep.kept {
 		lines[i] = formatShrinkEvent(ev)
@@ -517,13 +594,15 @@ func printShrinkReport(rep shrinkReport) {
 		say("stopped at -max-steps with the smallest reproducing schedule found so far\n")
 	}
 	emit(map[string]any{
-		"type":   "shrink",
-		"before": rep.before,
-		"after":  rep.after,
-		"trials": rep.trials,
-		"capped": rep.capped,
-		"out":    rep.out,
-		"events": lines,
+		"type":           "shrink",
+		"before":         rep.before,
+		"after":          rep.after,
+		"trials":         rep.trials,
+		"attempts_limit": rep.attemptsLimit,
+		"trials_run":     rep.trials,
+		"capped":         rep.capped,
+		"out":            rep.out,
+		"events":         lines,
 	})
 }
 

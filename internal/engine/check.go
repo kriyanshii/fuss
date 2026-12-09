@@ -407,9 +407,13 @@ func pauseNodePartialCount(details string) (int, bool) {
 // DropDirty (recording dropped_files), even when dropped_files == 0 or another
 // target in the same power_cut errored, so summary.txt still records the cut.
 // It also includes multi-node pause_node events that paused at least one node.
+// run_command counts only a successful inject (or legacy empty phase).
 func nemesisActionExecuted(ev NemesisEvent) bool {
 	if ev.Action == "" {
 		return false
+	}
+	if ev.Action == "run_command" {
+		return runCommandInjectSucceeded(ev)
 	}
 	d := ev.Details
 	if ev.Action == "power_cut" {
@@ -438,7 +442,7 @@ func nemesisActionExecuted(ev NemesisEvent) bool {
 }
 
 // nemesisActionFired is false when the action was skipped, failed, or was a
-// no-op for SOMETIMES coverage.
+// no-op for SOMETIMES coverage. run_command fires only on a successful inject.
 func nemesisActionFired(ev NemesisEvent) bool {
 	if !nemesisActionExecuted(ev) {
 		return false
@@ -450,6 +454,16 @@ func nemesisActionFired(ev NemesisEvent) bool {
 		return files > 0 || ops > 0 || torn > 0
 	}
 	return true
+}
+
+// runCommandInjectSucceeded is true when a run_command inject (or a legacy
+// event with no phase) exited 0 without timing out. Heal phases and failed
+// or timed-out injects are vacuous for SOMETIMES fault_action_fired.
+func runCommandInjectSucceeded(ev NemesisEvent) bool {
+	if ev.Phase != "" && ev.Phase != "inject" {
+		return false
+	}
+	return ev.ExitCode != nil && *ev.ExitCode == 0 && !ev.TimedOut
 }
 
 func infoOpsObserved(ops []history.OpRecord) bool {

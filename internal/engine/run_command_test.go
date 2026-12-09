@@ -259,6 +259,9 @@ func TestRunCommandOnError(t *testing.T) {
 		if ev.ExitCode == nil || *ev.ExitCode != 7 || ev.TimedOut {
 			t.Fatalf("%+v", ev)
 		}
+		if nemesisActionExecuted(ev) || nemesisActionFired(ev) || faultActionFired(result.nemesis, "run_command") {
+			t.Fatalf("failed inject must not satisfy fault_action_fired: %+v", ev)
+		}
 		if !hasAction(result.nemesis, "heal_all") {
 			t.Fatalf("schedule stopped early: %+v", result.nemesis)
 		}
@@ -871,4 +874,83 @@ func waitPIDFile(path string) (int, error) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	return 0, fmt.Errorf("no pid in %s", path)
+}
+
+func TestRunCommandActionFiredVacuous(t *testing.T) {
+	zero := 0
+	seven := 7
+
+	t.Run("failing inject", func(t *testing.T) {
+		ev := NemesisEvent{
+			Action:   "run_command",
+			Phase:    "inject",
+			ExitCode: &seven,
+			Targets:  []string{"node_0"},
+		}
+		if nemesisActionExecuted(ev) || nemesisActionFired(ev) || faultActionFired([]NemesisEvent{ev}, "run_command") {
+			t.Fatalf("exit 7 inject must be vacuous: %+v", ev)
+		}
+	})
+
+	t.Run("timeout", func(t *testing.T) {
+		ev := NemesisEvent{
+			Action:   "run_command",
+			Phase:    "inject",
+			ExitCode: &zero,
+			TimedOut: true,
+			Targets:  []string{"node_0"},
+		}
+		if nemesisActionExecuted(ev) || nemesisActionFired(ev) || faultActionFired([]NemesisEvent{ev}, "run_command") {
+			t.Fatalf("timed_out inject must be vacuous: %+v", ev)
+		}
+	})
+
+	t.Run("failed inject with ok heal", func(t *testing.T) {
+		inject := NemesisEvent{
+			Action:   "run_command",
+			Name:     "pair",
+			Phase:    "inject",
+			ExitCode: &seven,
+			Pair:     "pair",
+			Targets:  []string{"node_0"},
+		}
+		heal := NemesisEvent{
+			Action:   "run_command",
+			Name:     "pair",
+			Phase:    "heal",
+			ExitCode: &zero,
+			Pair:     "pair",
+			Targets:  []string{"node_0"},
+		}
+		events := []NemesisEvent{inject, heal}
+		if nemesisActionExecuted(inject) || nemesisActionFired(inject) {
+			t.Fatalf("failed inject must not fire: %+v", inject)
+		}
+		if nemesisActionExecuted(heal) || nemesisActionFired(heal) {
+			t.Fatalf("heal must not count as fired: %+v", heal)
+		}
+		if faultActionFired(events, "run_command") {
+			t.Fatalf("ok heal must not unlock fault_action_fired after failed inject: %+v", events)
+		}
+	})
+
+	t.Run("successful inject", func(t *testing.T) {
+		ev := NemesisEvent{
+			Action:   "run_command",
+			Phase:    "inject",
+			ExitCode: &zero,
+			Targets:  []string{"node_0"},
+		}
+		if !nemesisActionExecuted(ev) || !nemesisActionFired(ev) || !faultActionFired([]NemesisEvent{ev}, "run_command") {
+			t.Fatalf("exit 0 inject must fire: %+v", ev)
+		}
+		legacy := NemesisEvent{
+			Action:   "run_command",
+			ExitCode: &zero,
+			Targets:  []string{"node_0"},
+		}
+		if !nemesisActionExecuted(legacy) || !nemesisActionFired(legacy) {
+			t.Fatalf("empty phase exit 0 must fire: %+v", legacy)
+		}
+	})
 }

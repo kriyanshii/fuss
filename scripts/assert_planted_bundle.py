@@ -263,7 +263,11 @@ def _scenario_proxy_and_workload(bundle_dir):
 
 
 def _canonical_endpoint(value):
-    """Match engine.canonicalEndpoint: trim, URL host, lowercase, localhost."""
+    """Match engine.canonicalEndpoint: trim, URL host, lowercase, localhost.
+
+    Like Go's url.URL.Host, userinfo (user:pass@) is stripped from the
+    authority so http://user:pass@127.0.0.1:54407/ and IPv6 forms join.
+    """
     if not isinstance(value, str):
         return None
     raw = value.strip()
@@ -274,7 +278,10 @@ def _canonical_endpoint(value):
         parsed = urlparse(raw)
         if parsed.netloc == "":
             return None
+        # urlparse.netloc keeps userinfo; Go's u.Host does not.
         hostport = parsed.netloc
+        if "@" in hostport:
+            hostport = hostport.rsplit("@", 1)[-1]
     host, port = _split_host_port(hostport)
     if host is None:
         return None

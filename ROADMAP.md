@@ -48,10 +48,10 @@ To keep `fuss` fast, zero-flake, and dependable in CI, we intentionally do **not
 Completed in `v0.9.0`:
 
 * **Proxy-to-node attribution:** `evidence.topology` records `client_proxy_addr` and `peer_proxy_addr`. `op_excerpt[].node_id` names the node for an operation target so a cold bundle can be triaged without rereading every log line.
-* **`crashfs` `removedInodes` telemetry:** `power_cut` details include `removed_inodes`, the unsynced directory removals still in the journal.
-* **Multi-attempt `fuss shrink`:** `fuss shrink -attempts` defaults to `3`. `-attempts=1` is the fast deterministic check. Exit `0` writes the shrunk bundle, `1` means the baseline verdict was not reproduced, and `2` is a setup error. Top-level `-shrink-bundle` and `-auto-shrink` use `-shrink-attempts` (default `3`).
-* **`run_command` nemesis:** `cmd` runs during the fault window. `heal_cmd` plus `duration` restores the same target. `on_error` is `record` or `fail_trial`. Replay and shrink keep each inject/heal pair together.
-* **rqlite membership-change validation:** `examples/rqlite/rqlite-membership.yaml` against `rqlited` v10.8.1. Five seeds from seed 1: exit 0 in 225.60s, 5 `PASS`, summary `acks` 3721. `porcupine`, `set`, and `eventually_available` each hit 5. `POST /demote` and `POST /promote` both recorded `exit_code` 0.
+* **`crashfs` `removedInodes` telemetry:** `power_cut` details include `removed_inodes`, counting unsynced directory removals, unlinks, and overwrite renames still in the journal.
+* **Multi-attempt `fuss shrink`:** `fuss shrink -attempts` defaults to `3`. `-attempts=1` is the fast deterministic check. Exit `0` writes the shrunk bundle, `1` means the baseline verdict was not reproduced, and `2` is a setup error (bad `-attempts`, unloadable bundle) or shrink cancellation via `SIGINT`/`SIGTERM`. Top-level `-shrink-bundle` and `-auto-shrink` use `-shrink-attempts` (default `3`).
+* **`run_command` nemesis:** `cmd` runs during the fault window. `heal_cmd` plus `duration` restores the same target. `on_error` is `record` or `fail_trial`. `fault_action_fired` counts only a successful inject (`exit_code` 0, not timed out). Replay and shrink keep each inject/heal pair together.
+* **rqlite membership-change validation:** `examples/rqlite/rqlite-membership.yaml` against `rqlited` v10.8.1. Local v0.9.1 re-run after B1 (`run_command` vacuous fire) fix: exit 0 in 221.82s, 5 `PASS`, summary `acks` 3936. `porcupine`, `set`, `eventually_available`, and `fault_action_fired_run_command` each hit 5.
 
 Deferred:
 

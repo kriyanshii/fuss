@@ -1,7 +1,10 @@
 package engine
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -73,6 +76,10 @@ func (f *yamlFaultIsolate) UnmarshalYAML(value *yaml.Node) error {
 			NodeFile  string `yaml:"node_file"`
 			Direction string `yaml:"direction"`
 		}
+		// Node.Decode does not inherit KnownFields from the parent decoder.
+		if err := rejectUnknownKeys(value, "engine.yamlFaultIsolate", "node", "node_file", "direction"); err != nil {
+			return err
+		}
 		if err := value.Decode(&raw); err != nil {
 			return err
 		}
@@ -127,6 +134,10 @@ func (f *yamlFaultPause) UnmarshalYAML(value *yaml.Node) error {
 		var raw struct {
 			Node   string `yaml:"node"`
 			Resume string `yaml:"resume"`
+		}
+		// Node.Decode does not inherit KnownFields from the parent decoder.
+		if err := rejectUnknownKeys(value, "engine.yamlFaultPause", "node", "resume"); err != nil {
+			return err
 		}
 		if err := value.Decode(&raw); err != nil {
 			return err
@@ -441,14 +452,35 @@ type yamlProperty struct {
 type yamlFlag struct{ on bool }
 
 func (f *yamlFlag) UnmarshalYAML(n *yaml.Node) error {
-	f.on = true
-	if n.Kind == yaml.ScalarNode {
+	if n == nil {
+		f.on = true
+		return nil
+	}
+	if n.Kind == yaml.AliasNode {
+		if n.Alias == nil {
+			return fmt.Errorf("flag: empty alias")
+		}
+		return f.UnmarshalYAML(n.Alias)
+	}
+	switch n.Kind {
+	case yaml.ScalarNode, 0:
+		f.on = true
 		switch strings.ToLower(strings.TrimSpace(n.Value)) {
 		case "false", "no", "0":
 			f.on = false
 		}
+		return nil
+	case yaml.MappingNode:
+		// {} is the documented form. Any key, including a misplaced min_hits,
+		// is an unknown field. Node.Decode would not apply KnownFields here.
+		if err := rejectUnknownKeys(n, "engine.yamlFlag"); err != nil {
+			return err
+		}
+		f.on = true
+		return nil
+	default:
+		return fmt.Errorf("line %d: flag must be true, false, or {}", n.Line)
 	}
-	return nil
 }
 
 func (f *yamlFlag) enabled() bool { return f != nil && f.on }
@@ -533,7 +565,7 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 		return nil, fmt.Errorf("target-config %s: %w", path, err)
 	}
 	var cfg yamlTarget
-	if err := yaml.Unmarshal(b, &cfg); err != nil {
+	if err := unmarshalStrictYAML(b, &cfg); err != nil {
 		return nil, fmt.Errorf("target-config %s: %w", path, err)
 	}
 	if cfg.Name == "" {
@@ -619,6 +651,44 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 		return nil, err
 	}
 	return &YAMLAdapter{path: path, cfg: cfg}, nil
+}
+
+// unmarshalStrictYAML rejects unknown mapping keys. An empty or comment-only
+// document is a config error, not a raw io.EOF.
+func unmarshalStrictYAML(data []byte, dst any) error {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return fmt.Errorf("empty YAML document")
+		}
+		return err
+	}
+	return nil
+}
+
+// rejectUnknownKeys reports mapping keys yaml.Node.Decode would ignore.
+// Node.Decode starts a new decoder and does not inherit KnownFields(true).
+func rejectUnknownKeys(n *yaml.Node, typ string, allowed ...string) error {
+	if n == nil || n.Kind != yaml.MappingNode {
+		return nil
+	}
+	ok := make(map[string]struct{}, len(allowed))
+	for _, name := range allowed {
+		ok[name] = struct{}{}
+	}
+	var errs []string
+	for i := 0; i < len(n.Content); i += 2 {
+		key := n.Content[i]
+		if _, found := ok[key.Value]; found {
+			continue
+		}
+		errs = append(errs, fmt.Sprintf("line %d: field %s not found in type %s", key.Line, key.Value, typ))
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return &yaml.TypeError{Errors: errs}
 }
 
 func validateNemesis(path string, cfg *yamlTarget) error {

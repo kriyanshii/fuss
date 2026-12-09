@@ -57,7 +57,7 @@ func TestBankConfig(t *testing.T) {
 		{"zero balance", strings.Replace(bankBuggyScenario, "initial_balance: 250", "initial_balance: 0", 1), ""},
 		{"missing balance", strings.Replace(bankBuggyScenario, "      initial_balance: 250\n", "", 1), "initial_balance is required"},
 		{"one account", strings.Replace(bankBuggyScenario, "accounts: 2", "accounts: 1", 1), "must be at least 2"},
-		{"missing transfer", strings.Replace(bankBuggyScenario, "    transfer_cmd:", "    unused:", 1), "requires workload.exec.transfer_cmd"},
+		{"missing transfer", strings.Replace(bankBuggyScenario, "    transfer_cmd:\n      - /bin/sh\n      - -c\n      - 'test -n \"$1\" && test \"$2\" != \"$3\" && test \"$4\" -ge 1 && test \"$4\" -le 5'\n      - transfer\n      - \"${target}\"\n      - \"${from}\"\n      - \"${to}\"\n      - \"${amount}\"\n", "", 1), "requires workload.exec.transfer_cmd"},
 		{"missing checker", strings.SplitN(bankBuggyScenario, "properties:", 2)[0], "requires a bank check"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

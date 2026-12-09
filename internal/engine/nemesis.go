@@ -26,6 +26,13 @@ type nemesisRun struct {
 	QuietStartNS  int64
 	QuietEndNS    int64
 	CheckStarted  time.Time
+	// AbortReason stops the trial as UNKNOWN. suppressHeal blocks a paired
+	// heal_cmd after fail_trial, a missing executable, or cancellation.
+	AbortReason  string
+	suppressHeal bool
+	pending      []*runCommandSlot
+	donePairs    map[string]bool
+	runSeq       int
 }
 
 func (rt *topologyRuntime) nemesisEvents() (events []NemesisEvent, ran bool) {
@@ -99,7 +106,9 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 		}
 		defer stop()
 	}
-	quietStart, quietEnd := scheduleNemesis(t.Context(), spec.warmup, spec.duration, spec.interval, spec.quiet, fires, func(i int) {
+	schedCtx, schedCancel := beginNemesisSchedule(t)
+	defer schedCancel()
+	quietStart, quietEnd := scheduleNemesis(schedCtx, spec.warmup, spec.duration, spec.interval, spec.quiet, fires, func(i int) {
 		if i < 0 || i >= len(picks) {
 			return
 		}
@@ -114,6 +123,10 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 	})
 	if err := t.Context().Err(); err != nil {
 		return err
+	}
+	if rt.Nemesis != nil && rt.Nemesis.AbortReason != "" {
+		y.markNemesisAborted(rt)
+		return nil
 	}
 	startNS := quietStart.Sub(origin).Nanoseconds()
 	endNS := quietEnd.Sub(origin).Nanoseconds()
@@ -254,7 +267,9 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 	}
 	spec := y.cfg.Nemesis
 	windowEnd := spec.warmup + spec.duration
-	quietStart, quietEnd := scheduleFixedNemesis(t.Context(), origin, windowEnd, spec.quiet, shrinkableFaults(events), func(ev NemesisEvent) {
+	schedCtx, schedCancel := beginNemesisSchedule(t)
+	defer schedCancel()
+	quietStart, quietEnd := scheduleFixedNemesis(schedCtx, origin, windowEnd, spec.quiet, shrinkableFaults(events), func(ev NemesisEvent) {
 		y.replayNemesisEvent(t, rt, ev, rng, origin)
 	}, func() {
 		y.nemesisRecover(t, rt, origin)
@@ -266,6 +281,10 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 	})
 	if err := t.Context().Err(); err != nil {
 		return err
+	}
+	if rt.Nemesis != nil && rt.Nemesis.AbortReason != "" {
+		y.markNemesisAborted(rt)
+		return nil
 	}
 	startNS := quietStart.Sub(origin).Nanoseconds()
 	endNS := quietEnd.Sub(origin).Nanoseconds()
@@ -291,6 +310,10 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 // partition_halves uses the minority list in details. Other actions use
 // the recorded targets so a random draw is not repeated.
 func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev NemesisEvent, rng *rand.Rand, origin time.Time) {
+	if ev.Action == "run_command" {
+		y.replayRunCommand(t, rt, ev, origin)
+		return
+	}
 	action := y.actionForReplay(ev)
 	if ev.Action == "partition_halves" {
 		if minor, ok := minorityFromDetails(ev.Details); ok {
@@ -563,6 +586,9 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 			ev.Targets[i] = nodeName(idx)
 		}
 		ev.Details = actionDetails(action, y.pauseNodesFor(rt, indices, action.pauseFor))
+	case "run_command":
+		y.fireRunCommand(t, rt, action, rng, origin)
+		return
 	default:
 		ev.Details = actionDetails(action, "error=unknown action")
 	}
@@ -1110,6 +1136,7 @@ func (y *YAMLAdapter) nemesisRecover(t *BaseTrial, rt *topologyRuntime, origin t
 		case <-done:
 		}
 	}
+	y.healPendingRunCommands(t, rt, origin)
 	detail := "recovery"
 	if notes != "" {
 		detail += " " + notes

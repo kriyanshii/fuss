@@ -811,6 +811,14 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 			})
 		}
 		if y.nemesisActive() {
+			if rt.Nemesis != nil && rt.Nemesis.AbortReason != "" {
+				return y.finishCheck(t, CheckResult{
+					Verdict:  "UNKNOWN",
+					Reason:   rt.Nemesis.AbortReason,
+					Evidence: 1,
+					Problems: []error{fmt.Errorf("%s", rt.Nemesis.AbortReason)},
+				})
+			}
 			if rt.Nemesis != nil && rt.Nemesis.CheckStarted.IsZero() {
 				rt.Nemesis.CheckStarted = time.Now()
 			}

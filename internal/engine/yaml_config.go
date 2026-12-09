@@ -188,28 +188,36 @@ func (n yamlNemesis) active() bool { return len(n.Actions) > 0 }
 // yamlNemesisAction is one weighted step. target is leader, random, or a node index.
 // cut_link uses from and to (each leader, random, or a node index) instead of target.
 type yamlNemesisAction struct {
-	Type          string  `yaml:"type"`
-	Target        string  `yaml:"target"`
-	Scope         string  `yaml:"scope"`
-	From          string  `yaml:"from"`
-	To            string  `yaml:"to"`
-	NodeFile      string  `yaml:"node_file"`
-	Mode          string  `yaml:"mode"`
-	Direction     string  `yaml:"direction"`
-	Flow          string  `yaml:"flow"`
-	Latency       string  `yaml:"latency"`
-	Jitter        string  `yaml:"jitter"`
-	DropRate      float64 `yaml:"drop_rate"`
-	Weight        int     `yaml:"weight"`
-	RestartDelay  string  `yaml:"restart_delay"`
-	PauseDuration string  `yaml:"pause_duration"`
-	TornWrites    bool    `yaml:"torn_writes"`
-	SectorSize    int     `yaml:"sector_size"`
+	Type          string   `yaml:"type"`
+	Target        string   `yaml:"target"`
+	Scope         string   `yaml:"scope"`
+	From          string   `yaml:"from"`
+	To            string   `yaml:"to"`
+	NodeFile      string   `yaml:"node_file"`
+	Mode          string   `yaml:"mode"`
+	Direction     string   `yaml:"direction"`
+	Flow          string   `yaml:"flow"`
+	Latency       string   `yaml:"latency"`
+	Jitter        string   `yaml:"jitter"`
+	DropRate      float64  `yaml:"drop_rate"`
+	Weight        int      `yaml:"weight"`
+	RestartDelay  string   `yaml:"restart_delay"`
+	PauseDuration string   `yaml:"pause_duration"`
+	TornWrites    bool     `yaml:"torn_writes"`
+	SectorSize    int      `yaml:"sector_size"`
+	Name          string   `yaml:"name"`
+	Cmd           []string `yaml:"cmd"`
+	HealCmd       []string `yaml:"heal_cmd"`
+	Duration      string   `yaml:"duration"`
+	Timeout       string   `yaml:"timeout"`
+	OnError       string   `yaml:"on_error"`
 
 	latency      time.Duration
 	jitter       time.Duration
 	restartDelay time.Duration
 	pauseFor     time.Duration
+	holdFor      time.Duration
+	cmdTimeout   time.Duration
 	tornSeed     int64
 	tornSeedSet  bool
 }
@@ -224,6 +232,24 @@ type NemesisEvent struct {
 	Direction   string   `json:"direction,omitempty"`
 	Flow        string   `json:"flow,omitempty"`
 	Details     string   `json:"details,omitempty"`
+	// run_command schedule and observation. Empty on bundles written
+	// before this action existed. omitempty keeps those JSON files valid.
+	Name         string   `json:"name,omitempty"`
+	Phase        string   `json:"phase,omitempty"`
+	TargetNodeID string   `json:"target_node_id,omitempty"`
+	TargetIndex  *int     `json:"target_index,omitempty"`
+	Cmd          []string `json:"cmd,omitempty"`
+	HealCmd      []string `json:"heal_cmd,omitempty"`
+	AtMS         int64    `json:"at_ms,omitempty"`
+	DurationMS   int64    `json:"duration_ms,omitempty"`
+	TimeoutMS    int64    `json:"timeout_ms,omitempty"`
+	OnError      string   `json:"on_error,omitempty"`
+	ExitCode     *int     `json:"exit_code,omitempty"`
+	TimedOut     bool     `json:"timed_out,omitempty"`
+	StdoutTail   string   `json:"stdout_tail,omitempty"`
+	StderrTail   string   `json:"stderr_tail,omitempty"`
+	// Pair ties an inject event to its heal event so shrink drops both.
+	Pair string `json:"pair,omitempty"`
 }
 
 type yamlTopoPorts struct {
@@ -750,7 +776,7 @@ func validSectorSize(n int) bool {
 
 func knownNemesisAction(action string) bool {
 	switch action {
-	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "heal_all":
+	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "heal_all", "run_command":
 		return true
 	default:
 		return false
@@ -965,8 +991,79 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 		if err := validateCutLink(path, cfg, a); err != nil {
 			return err
 		}
+	case "run_command":
+		if err := validateRunCommand(path, cfg, a); err != nil {
+			return err
+		}
 	}
 	return nil
+}
+
+func validateRunCommand(path string, cfg *yamlTarget, a *yamlNemesisAction) error {
+	if strings.TrimSpace(a.Name) == "" {
+		a.Name = "run_command"
+	}
+	if strings.TrimSpace(a.Target) == "" {
+		a.Target = "random"
+	}
+	switch strings.TrimSpace(a.OnError) {
+	case "":
+		a.OnError = "record"
+	case "record", "fail_trial":
+	default:
+		return fmt.Errorf("target-config %s: run_command on_error %q not supported (record or fail_trial)", path, a.OnError)
+	}
+	if len(a.Cmd) == 0 || strings.TrimSpace(a.Cmd[0]) == "" {
+		return fmt.Errorf("target-config %s: run_command cmd is required", path)
+	}
+	if a.HealCmd != nil {
+		if len(a.HealCmd) == 0 || strings.TrimSpace(a.HealCmd[0]) == "" {
+			return fmt.Errorf("target-config %s: run_command heal_cmd is empty", path)
+		}
+	}
+	hasHeal := len(a.HealCmd) > 0
+	if strings.TrimSpace(a.Duration) != "" && !hasHeal {
+		return fmt.Errorf("target-config %s: run_command duration requires heal_cmd", path)
+	}
+	if hasHeal {
+		if strings.TrimSpace(a.Duration) == "" {
+			return fmt.Errorf("target-config %s: run_command heal_cmd requires duration > 0", path)
+		}
+		d, err := time.ParseDuration(a.Duration)
+		if err != nil {
+			return fmt.Errorf("target-config %s: run_command duration %q: %w", path, a.Duration, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("target-config %s: run_command heal_cmd requires duration > 0", path)
+		}
+		a.holdFor = d
+	}
+	if strings.TrimSpace(a.Timeout) == "" {
+		a.Timeout = "10s"
+		a.cmdTimeout = 10 * time.Second
+	} else {
+		d, err := time.ParseDuration(a.Timeout)
+		if err != nil {
+			return fmt.Errorf("target-config %s: run_command timeout %q: %w", path, a.Timeout, err)
+		}
+		if d <= 0 {
+			return fmt.Errorf("target-config %s: run_command timeout must be > 0", path)
+		}
+		a.cmdTimeout = d
+	}
+	switch strings.TrimSpace(a.Target) {
+	case "random", "none":
+		return nil
+	default:
+		idx, err := parseNodeRef(a.Target)
+		if err != nil {
+			return fmt.Errorf("target-config %s: run_command target %q is not supported", path, a.Target)
+		}
+		if idx < 0 || idx >= cfg.Topology.Nodes {
+			return fmt.Errorf("target-config %s: run_command target %q is outside topology.nodes", path, a.Target)
+		}
+		return nil
+	}
 }
 
 // validateCutLink checks from, to, and that two explicit endpoints differ.

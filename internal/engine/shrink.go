@@ -289,21 +289,21 @@ func shrinkEvents(faults []NemesisEvent, attempts, maxSteps int, verdict string,
 		dropShrinkDir(best)
 		return nil, shrinkObservation{}, trials, false, fmt.Errorf("%w %s in %d attempts", errShrinkNoRepro, verdict, attempts)
 	}
-	current := append([]NemesisEvent(nil), faults...)
+	current := atomicFaultUnits(faults)
 	gran := 2
 	for len(current) >= 2 {
 		parts := gran
 		if parts > len(current) {
 			parts = len(current)
 		}
-		chunks := splitFaults(current, parts)
+		chunks := splitUnits(current, parts)
 		accepted := false
 		for i := range chunks {
-			ok, got, n, err := shrinkTry(concatExcept(chunks, i), attempts, verdict, limited)
+			ok, got, n, err := shrinkTry(flattenUnits(concatUnits(chunks, i)), attempts, verdict, limited)
 			trials += n
 			if errors.Is(err, errShrinkStepCap) {
 				dropShrinkDir(got)
-				return current, best, trials, true, nil
+				return flattenUnits(current), best, trials, true, nil
 			}
 			if err != nil {
 				dropShrinkDir(best)
@@ -315,7 +315,7 @@ func shrinkEvents(faults []NemesisEvent, attempts, maxSteps int, verdict string,
 				continue
 			}
 			dropShrinkDir(best)
-			current = concatExcept(chunks, i)
+			current = concatUnits(chunks, i)
 			best = got
 			if gran > 2 {
 				gran--
@@ -336,7 +336,7 @@ func shrinkEvents(faults []NemesisEvent, attempts, maxSteps int, verdict string,
 		trials += n
 		if errors.Is(err, errShrinkStepCap) {
 			dropShrinkDir(got)
-			return current, best, trials, true, nil
+			return flattenUnits(current), best, trials, true, nil
 		}
 		if err != nil {
 			dropShrinkDir(best)
@@ -351,7 +351,7 @@ func shrinkEvents(faults []NemesisEvent, attempts, maxSteps int, verdict string,
 			dropShrinkDir(got)
 		}
 	}
-	return current, best, trials, false, nil
+	return flattenUnits(current), best, trials, false, nil
 }
 
 func shrinkTry(events []NemesisEvent, attempts int, verdict string, run func([]NemesisEvent) (string, shrinkObservation, error)) (bool, shrinkObservation, int, error) {
@@ -390,6 +390,82 @@ func dropShrinkDir(obs shrinkObservation) {
 	if obs.dir != "" && !obs.unmountFailed {
 		os.RemoveAll(obs.dir)
 	}
+}
+
+// atomicFaultUnits groups a run_command inject with its paired heal so
+// ddmin drops or keeps both. Every other event stays its own unit, in order.
+// An inject whose heal was never recorded stays one unit and is not an error.
+func atomicFaultUnits(events []NemesisEvent) [][]NemesisEvent {
+	var units [][]NemesisEvent
+	wait := map[string][]int{}
+	for _, ev := range events {
+		if ev.Action != "run_command" {
+			units = append(units, []NemesisEvent{ev})
+			continue
+		}
+		key := ev.Pair
+		if key == "" {
+			key = ev.Name + "\x00" + ev.TargetNodeID
+		}
+		if ev.Phase == "heal" {
+			if q := wait[key]; len(q) > 0 {
+				idx := q[0]
+				units[idx] = append(units[idx], ev)
+				wait[key] = q[1:]
+				continue
+			}
+		}
+		units = append(units, []NemesisEvent{ev})
+		if ev.Phase == "inject" && len(ev.HealCmd) > 0 {
+			wait[key] = append(wait[key], len(units)-1)
+		}
+	}
+	return units
+}
+
+func flattenUnits(units [][]NemesisEvent) []NemesisEvent {
+	var out []NemesisEvent
+	for _, unit := range units {
+		out = append(out, unit...)
+	}
+	return out
+}
+
+func splitUnits(units [][]NemesisEvent, parts int) [][][]NemesisEvent {
+	if parts < 1 {
+		parts = 1
+	}
+	if parts > len(units) {
+		parts = len(units)
+	}
+	n := len(units)
+	base := n / parts
+	extra := n % parts
+	out := make([][][]NemesisEvent, 0, parts)
+	i := 0
+	for p := 0; p < parts; p++ {
+		sz := base
+		if p < extra {
+			sz++
+		}
+		if sz == 0 {
+			continue
+		}
+		out = append(out, units[i:i+sz])
+		i += sz
+	}
+	return out
+}
+
+func concatUnits(chunks [][][]NemesisEvent, skip int) [][]NemesisEvent {
+	var out [][]NemesisEvent
+	for i, chunk := range chunks {
+		if i == skip {
+			continue
+		}
+		out = append(out, chunk...)
+	}
+	return out
 }
 
 func splitFaults(events []NemesisEvent, parts int) [][]NemesisEvent {

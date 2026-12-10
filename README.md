@@ -13,7 +13,7 @@ Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart
 ### v0.9.0
 
 - **`run_command` nemesis:** Runs a target's own command during the fault window and, when `heal_cmd` is set, the paired restore after `duration`. `on_error` is `record` (default) or `fail_trial`. Shrink and replay keep an inject and its heal as one unit.
-- **`fuss shrink -attempts` (default `3`):** Sequential replays of each candidate schedule. `-attempts=1` is the fast deterministic check. Exit `0` when the shrunk bundle is written, `1` when the baseline verdict is not reproduced, `2` when `-attempts` is less than 1, the bundle cannot be loaded, or shrink is cancelled with `SIGINT`/`SIGTERM` (unlike live multi-seed runs, which exit `128 + sig`). The top-level flag for `-shrink-bundle` and `-auto-shrink` is `-shrink-attempts` (default `3`).
+- **`fuss shrink -attempts` (default `3`):** Sequential replays of each candidate schedule. `-attempts=1` is the fast deterministic check. Exit `0` when the shrunk bundle is written, `1` when the baseline verdict is not reproduced, `2` for invalid flags and setup/I/O errors (for example `-attempts` less than 1, or the bundle cannot be loaded). `SIGINT`/`SIGTERM` cancel shrink with cleanup and exit `130`/`143`, matching live multi-seed runs. The top-level flag for `-shrink-bundle` and `-auto-shrink` is `-shrink-attempts` (default `3`).
 - **Cold-triage addresses:** `evidence.topology` records `client_proxy_addr` and `peer_proxy_addr`. `op_excerpt[].node_id` names the node for an operation target.
 - **`power_cut` removal telemetry:** each cut's detail includes `removed_inodes`, counting unsynced directory removals, unlinks, and overwrite renames still in the crashfs journal.
 - **rqlite membership:** [`examples/rqlite/rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) demotes a voter with `POST /demote` and restores it with `POST /promote`. `fault_action_fired` for `run_command` requires a successful inject (`exit_code` 0, not timed out). Five seeds from seed 1, `examples/rqlite/rqlited` v10.8.1, local v0.9.1 re-run: exit 0 in 221.82s. Seeds 1–5 `PASS`. Summary `acks` 3936 (`788`, `727`, `847`, `788`, `786`). `porcupine`, `set`, `eventually_available`, and `fault_action_fired_run_command` each hit 5.
@@ -183,6 +183,7 @@ open ./runs/hraftd/seed-1/porcupine.html
 # fuss shrink -attempts defaults to 3. -attempts=1 is one replay per candidate.
 # Exit 0 writes the shrunk bundle, 1 means the baseline verdict did not reproduce,
 # 2 is a setup error (-attempts less than 1, or the bundle cannot be loaded).
+# SIGINT/SIGTERM exit 130/143 after cleanup (same as live multi-seed runs).
 # -shrink-attempts is the top-level flag for -shrink-bundle and -auto-shrink.
 ./fuss shrink ./runs/hraftd/seed-1
 ./fuss shrink ./runs/hraftd/seed-1 -attempts=1 -out ./runs/hraftd/seed-1-min

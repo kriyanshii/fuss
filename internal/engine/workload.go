@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"sort"
 	"strconv"
@@ -620,6 +621,62 @@ func (y *YAMLAdapter) execArgs(op string, vars map[string]string) []string {
 		out[i] = expandWorkload(a, vars)
 	}
 	return out
+}
+
+// workloadExecArgv0 lists configured exec_op command argv[0] values with their
+// YAML field names for preflight checks.
+func (y *YAMLAdapter) workloadExecArgv0() [][2]string {
+	if y.cfg.Workload.Driver != "exec_op" {
+		return nil
+	}
+	e := y.cfg.Workload.Exec
+	var out [][2]string
+	add := func(field string, argv []string) {
+		if len(argv) == 0 {
+			return
+		}
+		a := strings.TrimSpace(argv[0])
+		if a == "" {
+			return
+		}
+		out = append(out, [2]string{field, a})
+	}
+	add("workload.exec.command", e.Command)
+	add("workload.exec.put", e.Put)
+	add("workload.exec.get", e.Get)
+	add("workload.exec.cas", e.Cas)
+	add("workload.exec.transfer_cmd", e.TransferCmd)
+	add("workload.exec.read_all_cmd", e.ReadAllCmd)
+	return out
+}
+
+// preflightWorkloadExecs fails before cluster start when an exec_op argv[0]
+// cannot be resolved the same way applyExecOp will (cwd, PATH, or next to fuss).
+// argv[0] values containing "{{" are skipped (runtime templates).
+func (y *YAMLAdapter) preflightWorkloadExecs() error {
+	for _, item := range y.workloadExecArgv0() {
+		if err := preflightWorkloadExecutable(item[0], item[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// preflightWorkloadExecutable validates one workload argv[0] with the same
+// anchorRelativeTo fallback used at execution time, then exec.LookPath.
+func preflightWorkloadExecutable(field, argv0 string) error {
+	if argv0 == "" || strings.Contains(argv0, "{{") {
+		return nil
+	}
+	resolved := anchorRepoRelative(argv0)
+	if _, err := exec.LookPath(resolved); err != nil {
+		cwd, cwdErr := os.Getwd()
+		if cwdErr != nil {
+			cwd = "<unknown>"
+		}
+		return fmt.Errorf("%s: executable %q not available (cwd %s): %w; copy the script into the bundle directory or place it on PATH", field, argv0, cwd, err)
+	}
+	return nil
 }
 
 // httpCall is one http_kv request. ValueFrom and VersionFrom are dotted JSON

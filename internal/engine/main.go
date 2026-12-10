@@ -300,6 +300,10 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 			fmt.Fprintln(os.Stderr, "fuss:", err)
 			return exitSetup
 		}
+		if err := y.preflightWorkloadExecs(); err != nil {
+			fmt.Fprintln(os.Stderr, "fuss:", err)
+			return exitSetup
+		}
 	}
 
 	// Run specific control if requested

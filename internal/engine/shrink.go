@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"syscall"
 )
 
 // shrinkableFaults is the event list ddmin may delete. The trailing recovery
@@ -167,6 +166,10 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json
 		}
 	}
 	if err := adapter.checkCrashFSSupport(); err != nil {
+		fmt.Fprintln(os.Stderr, "fuss:", err)
+		return exitSetup
+	}
+	if err := adapter.preflightWorkloadExecs(); err != nil {
 		fmt.Fprintln(os.Stderr, "fuss:", err)
 		return exitSetup
 	}
@@ -454,13 +457,10 @@ func adoptAttemptDir(dir string, obs shrinkObservation) shrinkObservation {
 	return obs
 }
 
-// withShrinkSignals cancels the shrink on SIGINT or SIGTERM and exits 2.
+// withShrinkSignals cancels the shrink on SIGINT or SIGTERM and returns
+// 128+sig (130 / 143), matching live multi-seed runs. Setup failures stay exit 2.
 func withShrinkSignals(run func(context.Context) int) int {
-	code := withTrialSignals(run)
-	if code == 128+int(syscall.SIGINT) || code == 128+int(syscall.SIGTERM) {
-		return exitSetup
-	}
-	return code
+	return withTrialSignals(run)
 }
 
 func dropShrinkDir(obs shrinkObservation) {

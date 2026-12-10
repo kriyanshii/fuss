@@ -101,6 +101,9 @@ func (y *YAMLAdapter) Start(at AdapterTrial, log *os.File) (*exec.Cmd, error) {
 	if !ok {
 		return nil, fmt.Errorf("expected *BaseTrial, got %T", at)
 	}
+	if err := y.preflightWorkloadExecs(); err != nil {
+		return nil, err
+	}
 	if y.cfg.Topology.Nodes > 0 {
 		return y.startTopology(t, log)
 	}

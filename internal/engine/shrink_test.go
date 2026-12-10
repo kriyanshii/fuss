@@ -928,7 +928,16 @@ func TestActionForReplayKillNodeRestartDelay(t *testing.T) {
 }
 
 func TestFussShrinkCancelStopsProcesses(t *testing.T) {
-	const scenario = `
+	for _, tc := range []struct {
+		name   string
+		sig    syscall.Signal
+		want   int
+	}{
+		{"SIGINT", syscall.SIGINT, 128 + int(syscall.SIGINT)},
+		{"SIGTERM", syscall.SIGTERM, 128 + int(syscall.SIGTERM)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const scenario = `
 name: shrink-cancel
 binary:
   default: sh
@@ -952,73 +961,75 @@ nemesis:
   actions:
     - { type: pause_node, target: "0", pause_duration: 30s }
 `
-	bin := buildFuss(t)
-	root := t.TempDir()
-	t.Setenv("TMPDIR", root)
-	dir := filepath.Join(root, "bundle")
-	if err := writeReplayBundle(dir, writeYAML(t, scenario), "/bin/sh", "shrink-cancel", 1, replayFacts{
-		Verdict:        "UNAVAILABLE",
-		HasNemesis:     true,
-		Nemesis:        []NemesisEvent{{TimestampNS: int64(time.Second), Action: "pause_node", Targets: []string{"node_0"}, Details: "scope=single pause_duration=30s"}},
-		FailureSummary: "UNAVAILABLE\n",
-	}); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	logPath := filepath.Join(root, "shrink.log")
-	logf, err := os.Create(logPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	outDir := filepath.Join(root, "out")
-	cmd := exec.CommandContext(ctx, bin, "shrink", "-attempts=1", dir, "-out", outDir)
-	cmd.Stdout = logf
-	cmd.Stderr = logf
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait(); _ = logf.Close() }()
-
-	var leader, child int
-	for ctx.Err() == nil {
-		markers, _ := filepath.Glob(filepath.Join(root, "fuss-shrink-cancel-*", "running"))
-		if len(markers) == 1 {
-			if _, err := fmt.Sscanf(string(readTestFile(t, markers[0])), "%d %d", &leader, &child); err == nil && leader > 0 && child > 0 {
-				break
+			bin := buildFuss(t)
+			root := t.TempDir()
+			t.Setenv("TMPDIR", root)
+			dir := filepath.Join(root, "bundle")
+			if err := writeReplayBundle(dir, writeYAML(t, scenario), "/bin/sh", "shrink-cancel", 1, replayFacts{
+				Verdict:        "UNAVAILABLE",
+				HasNemesis:     true,
+				Nemesis:        []NemesisEvent{{TimestampNS: int64(time.Second), Action: "pause_node", Targets: []string{"node_0"}, Details: "scope=single pause_duration=30s"}},
+				FailureSummary: "UNAVAILABLE\n",
+			}); err != nil {
+				t.Fatal(err)
 			}
-		}
-		waitTrial(ctx, 10*time.Millisecond)
-	}
-	if leader == 0 || child == 0 {
-		_ = logf.Sync()
-		t.Fatalf("shrink-cancel node never started\n%s", readTestFile(t, logPath))
-	}
-	t.Cleanup(func() { _ = syscall.Kill(-leader, syscall.SIGKILL) })
-	if err := cmd.Process.Signal(syscall.SIGINT); err != nil {
-		t.Fatal(err)
-	}
-	var exit *exec.ExitError
-	if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != exitSetup {
-		t.Fatalf("wait = %v; want exit %d", err, exitSetup)
-	}
-	if err := syscall.Kill(-leader, 0); !errors.Is(err, syscall.ESRCH) {
-		t.Fatalf("process group %d survived SIGINT: %v", leader, err)
-	}
-	if err := syscall.Kill(child, 0); !errors.Is(err, syscall.ESRCH) {
-		t.Fatalf("child %d survived SIGINT: %v", child, err)
-	}
-	entries, err := os.ReadDir(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, ent := range entries {
-		if strings.HasPrefix(ent.Name(), "fuss-") {
-			t.Fatalf("leaked trial dir %s", ent.Name())
-		}
-	}
-	if _, err := os.Stat(outDir); !os.IsNotExist(err) {
-		t.Fatalf("output dir %s should not exist after SIGINT: %v", outDir, err)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			logPath := filepath.Join(root, "shrink.log")
+			logf, err := os.Create(logPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			outDir := filepath.Join(root, "out")
+			cmd := exec.CommandContext(ctx, bin, "shrink", "-attempts=1", dir, "-out", outDir)
+			cmd.Stdout = logf
+			cmd.Stderr = logf
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait(); _ = logf.Close() }()
+
+			var leader, child int
+			for ctx.Err() == nil {
+				markers, _ := filepath.Glob(filepath.Join(root, "fuss-shrink-cancel-*", "running"))
+				if len(markers) == 1 {
+					if _, err := fmt.Sscanf(string(readTestFile(t, markers[0])), "%d %d", &leader, &child); err == nil && leader > 0 && child > 0 {
+						break
+					}
+				}
+				waitTrial(ctx, 10*time.Millisecond)
+			}
+			if leader == 0 || child == 0 {
+				_ = logf.Sync()
+				t.Fatalf("shrink-cancel node never started\n%s", readTestFile(t, logPath))
+			}
+			t.Cleanup(func() { _ = syscall.Kill(-leader, syscall.SIGKILL) })
+			if err := cmd.Process.Signal(tc.sig); err != nil {
+				t.Fatal(err)
+			}
+			var exit *exec.ExitError
+			if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != tc.want {
+				t.Fatalf("wait = %v; want exit %d", err, tc.want)
+			}
+			if err := syscall.Kill(-leader, 0); !errors.Is(err, syscall.ESRCH) {
+				t.Fatalf("process group %d survived %s: %v", leader, tc.name, err)
+			}
+			if err := syscall.Kill(child, 0); !errors.Is(err, syscall.ESRCH) {
+				t.Fatalf("child %d survived %s: %v", child, tc.name, err)
+			}
+			entries, err := os.ReadDir(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ent := range entries {
+				if strings.HasPrefix(ent.Name(), "fuss-") {
+					t.Fatalf("leaked trial dir %s", ent.Name())
+				}
+			}
+			if _, err := os.Stat(outDir); !os.IsNotExist(err) {
+				t.Fatalf("output dir %s should not exist after %s: %v", outDir, tc.name, err)
+			}
+		})
 	}
 }
 

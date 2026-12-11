@@ -2,7 +2,7 @@
 
 - **Target:** `t4` `v1.7.0` (`cc5d37955110ef175780bf4177c84d48291260fb`)
 - **Scenarios:** `examples/t4/t4-s3-wal-recovery.yaml`, `examples/t4/t4-leader-wipe-mode-b.yaml`
-- **Status:** Source-confirmed bug; **parked outside the **`fuss v1.0.0`** Trophy Case (**`REPLAY DIVERGED`**)**; not filed upstream.
+- **Status:** Source-confirmed bug; parked outside the `fuss v1.0.0` Trophy Case (`REPLAY DIVERGED`). Filed as [t4db/t4#484](https://github.com/t4db/t4/issues/484).
 
 ## Summary
 

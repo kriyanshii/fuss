@@ -10,6 +10,8 @@ How a checker can report a pass that the history does not support: [Three ways c
 
 Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md).
 
+The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](STABILITY.md).
+
 ### v0.9.0
 
 - **`run_command` nemesis:** Runs a target's own command during the fault window and, when `heal_cmd` is set, the paired restore after `duration`. `on_error` is `record` (default) or `fail_trial`. Shrink and replay keep an inject and its heal as one unit.
@@ -68,13 +70,24 @@ These results cover the listed scenarios, seeds, and faults. The etcd serializab
 
 The hraftd counts come from a five-seed sweep. In the `rqlite-http.yaml` trial, `kill_node` fired and `isolate_node` was not drawn. The NATS five-seed runs used the quiet recheck with `${port_monitor}`. The Oxia warn run covered seeds 1–10. The info runs covered seed 4 alone, then seeds 1–10 and 11–30. OpenBao seed 11 returned `UNAVAILABLE` and its linearizability check remained undecided. SeaweedFS saved a Porcupine trace for seed 2's `UNKNOWN` verdict.
 
+## Trophy Case
+
+IceFireDB met the 10/10 `-replay-bundle` bar. Netsy is the other filed bug kept beside it. A finding that does not replay 10 of 10 stays out of this table.
+
+| Target | Scenario | What it showed |
+| --- | --- | --- |
+| [netsy](https://github.com/netsy-dev/netsy) revision `91a4e41`, [netsy#12](https://github.com/netsy-dev/netsy/issues/12) | [`netsy-partition-kill.yaml`](examples/netsy/netsy-partition-kill.yaml) | `isolate_node` blackhole and `kill_node` with a 25s restart delay. `WaitForFirstElection` overwrote the Elector's `PeerAdvertiseAddr` with its HTTPS election address, so follower peer gRPC heartbeats failed with HTTP 404. |
+| [IceFireDB 1.0.0-rc.1](https://github.com/IceFireDB/IceFireDB), [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) | [`icefiredb-p1-single.yaml`](examples/icefiredb/icefiredb-p1-single.yaml) | Single-node `power_cut`, default sync, Linux `/dev/fuse`. 5/5 seeds `NONLINEARIZABLE`, 10/10 bundle replays matched. Missing parent-directory fsync wipes the Raft store back to `index=0 servers=[]`. |
+
+## Other upstream reports
+
+[t4 v1.7.0](https://github.com/t4db/t4) leader disk loss is not in the Trophy Case. Replay diverged. The write-up is [notes/t4-leader-wipe-findings.md](notes/t4-leader-wipe-findings.md), filed as [t4#484](https://github.com/t4db/t4/issues/484).
+
 ## Found in the wild
 
 - **[dagucloud/dagu#3295](https://github.com/dagucloud/dagu/pull/3295)**: Crash testing with `fuss` surfaced admission rollback and leftover run-lock handling issues under failure. Addressed in PR #3295 with a rollback guard on acknowledged admissions, skipping the run lock when an admission is already acknowledged, and updated retry messaging for leftover locks.
 - **[nats-server#7564](https://github.com/nats-io/nats-server/issues/7564)** (reproduction): `power_cut` (`scope: all`, Linux FUSE as `nobody`) reproduced NATS's known default 2-minute `sync_interval` behavior (3/3 `NONLINEARIZABLE` on `nats-server` v2.15.3), contrasting with `etcd` v3.7.4 (`--wal-dir`, 3/3 `PASS`, 0 B dropped).
 - **[oxia-db/oxia#1909](https://github.com/oxia-db/oxia/issues/1909)** (reproduction): Internal gRPC `blackhole` partitions (`cut_link`, `isolate_node`, `kill_node`, `pause_node` in [oxia.yaml](examples/oxia/oxia.yaml)) produced `NONLINEARIZABLE` on `oxia` v0.18.0 (seed 4 at `warn`, seed 20 at `info`), where an unfenced old leader served a stale `get` (`v3-88`) 35 ms after a newer `put` (`v3-91`) returned `ok` on the new term leader (related to [oxia#1458](https://github.com/oxia-db/oxia/issues/1458); see [deposed-leader stale reads](docs/deposed-leader-stale-reads.md)).
-- **[netsy-dev/netsy#12](https://github.com/netsy-dev/netsy/issues/12)**: Failover testing with [netsy-partition-kill.yaml](examples/netsy/netsy-partition-kill.yaml) (`isolate_node` blackhole and `kill_node` with 25s restart delay on revision `91a4e41`) surfaced a first-election bug where `WaitForFirstElection` overwrote the Elector's `PeerAdvertiseAddr` with its HTTPS election address, causing follower peer gRPC heartbeats to fail with HTTP 404 (reproduced directly on local 3-node clusters without proxies).
-- **[IceFireDB/IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082)**: Single-node `power_cut` with [icefiredb-p1-single.yaml](examples/icefiredb/icefiredb-p1-single.yaml) (default sync, Linux `/dev/fuse`) was 5/5 seeds `NONLINEARIZABLE`, and 10/10 bundle replays matched. Missing parent-directory fsync in default sync mode wipes the Raft store back to `index=0 servers=[]` on power loss.
 
 ## Faults Fuss can inject
 

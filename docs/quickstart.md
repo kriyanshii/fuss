@@ -16,8 +16,8 @@ From an empty directory:
 
 ```bash
 mkdir -p bin
-GOBIN="$PWD/bin" go install github.com/kriyanshii/fuss@v0.9.1
-GOBIN="$PWD/bin" go install github.com/kriyanshii/fuss/examples/repkv@v0.9.1
+GOBIN="$PWD/bin" go install github.com/kriyanshii/fuss@v0.9.2
+GOBIN="$PWD/bin" go install github.com/kriyanshii/fuss/examples/repkv@v0.9.2
 export PATH="$PWD/bin:$PATH"
 ```
 
@@ -273,7 +273,7 @@ Workers alternate transfers and snapshot reads. After the quiet period, Fuss rea
 
 ## GitHub Actions
 
-`kriyanshii/fuss@v0.9.1` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repositories (Rust, C++, Python) do not need a Go toolchain. When pinned to a branch or commit SHA (or if a release asset is unavailable), the action falls back to `go build`.
+`kriyanshii/fuss@v0.9.2` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repositories (Rust, C++, Python) do not need a Go toolchain. When pinned to a branch or commit SHA (or if a release asset is unavailable), the action falls back to `go build`.
 
 `action.yml` inputs are `config` (required), `seed` (default `"1"`), `n` (default `"10"`), `target` (optional; passed as `-target`), `expected-verdict` (default `PASS`), `save-failed-bundle` (optional directory passed as `-save-failed-bundle`), and `version` (optional `v*` release tag override). The action runs `-target-config`, `-seed`, `-n`, and `-json`, and appends the `fuss` install directory to `$GITHUB_PATH`. A non-zero `fuss` exit fails the step when `expected-verdict` is `PASS`, including `UNMET_SOMETIMES` when every trial verdict is still `PASS`. Exit 2 and 3 always fail the step. Any trial `verdict` other than `expected-verdict` fails it too. A non-PASS `expected-verdict` such as `LOST WRITE` still passes the step when every trial matches it.
 
@@ -287,7 +287,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kriyanshii/fuss@v0.9.1
+      - uses: kriyanshii/fuss@v0.9.2
         with:
           config: fuss.yaml
           seed: "1"

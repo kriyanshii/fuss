@@ -239,6 +239,40 @@ workload:
   targets: "${client_addrs}"
 ```
 
+### `driver: exec_op`
+
+One process per operation. Fuss records one of three statuses: `ok`, `fail`,
+or `info`. There is no fourth status. `exec.put`, `exec.get`, and `exec.cas`
+are the argv for that operation. An empty list uses `exec.command`.
+
+Each argument is expanded. The call sets `${target}`, `${key}`, `${value}`,
+`${old}`, `${op}`, `${process}`, `${key_b64}`, `${value_b64}`, and
+`${old_b64}`. `${expected_version}` is set for `vcas`. The process inherits
+fuss's environment. Fuss does not set extra variables and does not add
+`FUSS_*` variables. Stderr is discarded. The working directory is the
+directory fuss was launched from.
+
+**Exit 0, plus stdout.** Status `ok` (`StatusOK`). On `get`, fuss keeps
+stdout and strips only trailing CR and LF. Empty stdout is a successful read
+of an absent key. On `put` and `cas`, stdout is ignored.
+
+**Non-zero exit before the deadline.** Status `fail` (`StatusFail`). The
+operation definitely did not apply, and stdout is discarded. `fail` is
+excluded from the Porcupine history.
+
+**Timeout, or no exit code.** Status `info` (`StatusInfo`). The process runs
+inside `workload.timeout`, which is `200ms` when `timeout` is omitted. When
+that deadline fires, or the run is cancelled, fuss SIGKILLs the process
+group and records `info`, whatever the process would have exited with. No
+exit code is an indeterminate outcome, so it stays `info`.
+
+**A non-zero exit on an ambiguous write is a false `NONLINEARIZABLE`.**
+`fail` means the operation did not happen. If the leader committed the write
+and the response was then lost, and the wrapper exits non-zero, a later read
+of that value has no successful write in the history. Porcupine reports
+`NONLINEARIZABLE`. That report is about the wrapper. Leave the process
+running until fuss records `info`.
+
 ## `kill`
 
 `LoadYAMLTarget` accepts `kill.at` of empty, `delay`, or `file`. Anything

@@ -105,7 +105,7 @@ Both examples use `topology.client_via_proxy: true` for client traffic and `topo
 Run from the Fuss checkout root so the scenario scripts resolve. Use `nats-server v2.15.3`, the `nats` CLI, `curl`, and `python3` for NATS, and `oxia v0.18.0` for Oxia. Each sweep emits JSON and saves a bundle with `summary.txt` for each non-PASS seed. `OXIA_LOG_LEVEL=info` enables the server events needed to compare term changes with the client history. [NATS setup](../examples/nats-kv/README.md) · [Oxia setup](../examples/oxia/README.md)
 
 ```sh
-go install github.com/kriyanshii/fuss@v0.7.0
+go install github.com/kriyanshii/fuss@v0.9.2
 
 fuss -target-config=examples/nats-kv/nats-kv-no-direct-isolate.yaml \
   -n=10 -seed=1 -save-failed-bundle /tmp/nats-runs-no-direct-isolate -json

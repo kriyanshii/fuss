@@ -27,6 +27,10 @@ const (
 	exitControlBroken = 3 // Fuss cannot be trusted here; no seeds were run
 )
 
+// BuildVersion is printed by -version. package main copies the GoReleaser
+// ldflags value into it. Local builds and tests keep dev.
+var BuildVersion = "dev"
+
 // Main runs the fuss CLI. args are the arguments after the program name.
 func Main(args []string) int {
 	if len(args) > 0 && args[0] == "shrink" {
@@ -34,6 +38,7 @@ func Main(args []string) int {
 	}
 	fs := flag.NewFlagSet("fuss", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
+	showVersion := fs.Bool("version", false, "print the build version and exit")
 	adapterName := fs.String("adapter", "", `target adapter: "fake", or examples/<name>/<name>.yaml`)
 	targetConfig := fs.String("target-config", "", "path to a YAML target config")
 	saveBundle := fs.String("save-bundle", "", "after one seed, write a replay bundle (scenario, revision, checksum, ack, cut, read) to this directory")
@@ -61,6 +66,10 @@ func Main(args []string) int {
 	_ = fs.Bool("measure-status", true, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	if err := fs.Parse(args); err != nil {
 		return exitSetup
+	}
+	if *showVersion {
+		fmt.Println(versionString())
+		return exitPass
 	}
 
 	if *jobs < 1 || *n < 0 {
@@ -241,6 +250,13 @@ func validateBundleFlags(save, failed, replay, shrink string, n int) error {
 }
 
 var exitProcess = os.Exit
+
+func versionString() string {
+	if BuildVersion == "" {
+		return "dev"
+	}
+	return BuildVersion
+}
 
 func fatal(err error) {
 	reapTrackedProcs()

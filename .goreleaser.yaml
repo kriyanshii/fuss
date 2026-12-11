@@ -13,6 +13,7 @@ builds:
       - -mod=readonly
     ldflags:
       - -s -w
+      - -X main.version={{ .Version }}
     goos:
       - linux
       - darwin

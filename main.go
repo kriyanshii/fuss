@@ -11,7 +11,16 @@ import (
 	"github.com/kriyanshii/fuss/internal/engine"
 )
 
+// version is the release version printed by -version.
+// GoReleaser sets it with -ldflags "-X main.version=<version>".
+// A local go build or go run leaves it as dev.
+var version = "dev"
+
 var exitProcess = os.Exit
+
+func init() {
+	engine.BuildVersion = version
+}
 
 func main() {
 	exitProcess(engine.Main(os.Args[1:]))

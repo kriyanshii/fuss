@@ -33,7 +33,10 @@ selects Medium and is a possible negative control. A surviving quorum
 can mask a single node's loss. The default GoLevelDB file storage uses
 ordinary I/O. The optional Bolt backend requires shared mmap, which
 Fuss crashfs rejects. The power-cut scenario mounts the whole node
-directory and retains the default sync mode.
+directory and retains the default sync mode. `crashfs` `power_cut`
+requires Linux with `/dev/fuse`. The single-node case is
+`icefiredb-p1-single.yaml` (`start-p1-single.sh`). The 3-node barrier
+case is `icefiredb-barrier.yaml` (`start-barrier.sh`, `kvcli.sh`).
 
 ## Approved run sequence
 

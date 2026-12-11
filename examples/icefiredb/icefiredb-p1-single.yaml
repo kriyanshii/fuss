@@ -1,0 +1,66 @@
+# P1: with default fsync, an acknowledged SET survives a power loss on that
+# node (README.md:243-246). One IceFireDB process, no -j. power_cut scope
+# single discards unsynced bytes. --openreads and --nosync are omitted.
+# Fuss fires once: interval is not shorter than duration.
+name: icefiredb-p1-single
+binary:
+  default: IceFireDB
+topology:
+  nodes: 1
+  crash_fs: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  proxy_mode: per_node_owned
+  peers:
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/icefiredb/start-p1-single.sh
+    - "${i}"
+    - "127.0.0.1:${port}"
+    - "${node_proxy_addr_0}"
+    - "${data_dir}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/icefiredb/kvcli.sh
+      - ready
+      - "${node_proxy_addr_0}"
+      - "${dir}"
+      - "${i}"
+      - "${node_proxy_addr_0}"
+      - "${node_proxy_addr_0}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 3s
+  duration: 15s
+  interval: 15s
+  quiet_period: 4s
+  actions:
+    - type: power_cut
+      scope: single
+      target: random
+      restart_delay: 500ms
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 15
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${node_proxy_addr_0}"
+  exec:
+    put: ["/bin/sh", "examples/icefiredb/kvcli.sh", "put", "${target}", "${key}", "${value}"]
+    get: ["/bin/sh", "examples/icefiredb/kvcli.sh", "get", "${target}", "${key}"]
+properties:
+  always:
+    - porcupine: {timeout: 20s}
+    - set: {}
+  eventually:
+    - eventually_available: {min_ok: 5}
+  sometimes:
+    - fault_action_fired: {action: power_cut}
+    - fault_during_inflight: {}

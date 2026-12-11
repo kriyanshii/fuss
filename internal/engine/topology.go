@@ -103,6 +103,10 @@ type topologyRuntime struct {
 	ClientLinks   []*topologyLink
 	ClientPorts   []int
 	ClientProxies []string
+	// ObjectLinks are one proxy per node in front of a shared object-store
+	// upstream. Peer and client isolates do not cut them.
+	ObjectLinks   []*topologyLink
+	ObjectProxies []string
 	// PeerAddrs and NodeProxies are the addresses start scripts and ready
 	// probes expand. The post-quiet recheck has to see them too.
 	PeerAddrs   [][]string
@@ -895,6 +899,21 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 		rt.ClientPorts = clientPorts
 		rt.ClientProxies = clientProxies
 	}
+	var objectProxies []string
+	if up := strings.TrimSpace(topo.ObjectStore.Upstream); up != "" {
+		objectProxies = make([]string, n)
+		for i := 0; i < n; i++ {
+			link, err := rt.startProxy(up)
+			if err != nil {
+				return nil, fmt.Errorf("topology object store proxy %d: %w", i, err)
+			}
+			tl := &topologyLink{From: -1, To: i, Kind: "object_store", Link: link, Upstream: up}
+			tl.Listen = link.Addr().String()
+			rt.ObjectLinks = append(rt.ObjectLinks, tl)
+			objectProxies[i] = tl.Listen
+		}
+		rt.ObjectProxies = objectProxies
+	}
 	rt.PeerAddrs = peerAddrs
 	rt.NodeProxies = nodeProxies
 	rt.peerListen = make([]string, n)
@@ -940,6 +959,7 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			setNodePortVars(vars, ports[i], namedPorts, i)
 			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
 			y.addClientVars(vars, clientPorts, clientProxies, i)
+			y.addObjectStoreVars(vars, objectProxies, i)
 			args := anchorArgv(y.expandSlice(topo.Start, vars))
 			if len(args) == 0 {
 				errs[i] = fmt.Errorf("topology.start expanded empty for node %d", i)
@@ -1006,6 +1026,7 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			setNodePortVars(vars, node.Port, namedPorts, i)
 			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
 			y.addClientVars(vars, clientPorts, clientProxies, i)
+			y.addObjectStoreVars(vars, objectProxies, i)
 			if err := y.waitTopologyReady(ctx, node, vars, readyTo); err != nil {
 				mu.Lock()
 				allReady = false
@@ -1093,6 +1114,24 @@ func (y *YAMLAdapter) addClientVars(vars map[string]string, ports []int, proxies
 	}
 	vars["client_proxy"] = addrs[i]
 	vars["client_addrs"] = strings.Join(addrs, ",")
+}
+
+// addObjectStoreVars exposes each node's proxy in front of the shared upstream.
+// object_store_addr is host:port. object_store_url is that address with http://.
+func (y *YAMLAdapter) addObjectStoreVars(vars map[string]string, proxies []string, i int) {
+	if i < 0 || i >= len(proxies) {
+		return
+	}
+	for j, addr := range proxies {
+		vars["object_store_addr_"+strconv.Itoa(j)] = addr
+		if addr != "" {
+			vars["object_store_url_"+strconv.Itoa(j)] = "http://" + addr
+		}
+	}
+	vars["object_store_addr"] = proxies[i]
+	if proxies[i] != "" {
+		vars["object_store_url"] = "http://" + proxies[i]
+	}
 }
 func (y *YAMLAdapter) waitTopologyReady(ctx context.Context, node *topologyNode, vars map[string]string, timeout time.Duration) error {
 	if ctx == nil {
@@ -1213,6 +1252,7 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 	}
 	links := append([]*topologyLink(nil), rt.Links...)
 	links = append(links, rt.ClientLinks...)
+	links = append(links, rt.ObjectLinks...)
 	for _, n := range nodes {
 		if n == nil {
 			continue
@@ -1649,6 +1689,7 @@ func (y *YAMLAdapter) waitNodeReadyAlive(t *BaseTrial, rt *topologyRuntime, i in
 			rt.mu.Lock()
 			clientPorts := append([]int(nil), rt.ClientPorts...)
 			clientProxies := append([]string(nil), rt.ClientProxies...)
+			objectProxies := append([]string(nil), rt.ObjectProxies...)
 			peerAddrs := rt.PeerAddrs
 			nodeProxies := rt.NodeProxies
 			named := rt.NamedPorts
@@ -1660,6 +1701,7 @@ func (y *YAMLAdapter) waitNodeReadyAlive(t *BaseTrial, rt *topologyRuntime, i in
 			setNodePortVars(vars, port, named, i)
 			y.addClientVars(vars, clientPorts, clientProxies, i)
 			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
+			y.addObjectStoreVars(vars, objectProxies, i)
 			if y.topologyReadyOnce(t.Context(), vars, deadline) {
 				rt.mu.Lock()
 				same := i < len(rt.Nodes) && rt.Nodes[i] == n && n.PID == pid && !n.dead && !n.paused

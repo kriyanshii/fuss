@@ -102,6 +102,22 @@ nemesis:
 `,
 		},
 		{
+			name: "object-store",
+			want: "object_store.upstream",
+			body: `
+name: object-store
+binary: { default: hold }
+topology:
+  nodes: 1
+  start: ["hold", "${data_dir}"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+    - { type: isolate_object_store, target: "0", mode: blackhole }
+`,
+		},
+		{
 			name: "client",
 			want: "client_via_proxy",
 			body: `

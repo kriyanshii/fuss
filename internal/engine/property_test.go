@@ -22,6 +22,7 @@ func TestFaultDuringInflight(t *testing.T) {
 		{TimestampNS: 15, Action: "pause_node"},
 		{TimestampNS: 30, Action: "partition_halves"},
 		{TimestampNS: 40, Action: "isolate_client"},
+		{TimestampNS: 15, Action: "isolate_object_store"},
 	}
 	for _, ev := range overlap {
 		if !faultDuringInflight(ops, []NemesisEvent{ev}) {
@@ -35,6 +36,7 @@ func TestFaultDuringInflight(t *testing.T) {
 		{TimestampNS: 15, Action: "kill_node", Details: "error=dead"},
 		{TimestampNS: 15, Action: "isolate_node", Details: "no peer links"},
 		{TimestampNS: 15, Action: "isolate_client", Details: "no client link"},
+		{TimestampNS: 15, Action: "isolate_object_store", Details: "no object store link"},
 		{TimestampNS: 15, Action: "partition_halves", Details: "skipped single node"},
 	}
 	for _, ev := range outside {
@@ -96,6 +98,9 @@ func TestFaultActionFired(t *testing.T) {
 	if faultActionFired([]NemesisEvent{{Action: "isolate_client", Details: "no client link"}}, "isolate_client") {
 		t.Fatal("no client link")
 	}
+	if faultActionFired([]NemesisEvent{{Action: "isolate_object_store", Details: "no object store link"}}, "isolate_object_store") {
+		t.Fatal("no object store link")
+	}
 	if faultActionFired([]NemesisEvent{{Action: "partition_halves", Details: "skipped single node"}}, "partition_halves") {
 		t.Fatal("skipped single node")
 	}
@@ -104,6 +109,9 @@ func TestFaultActionFired(t *testing.T) {
 func TestNemesisActionFiredNoops(t *testing.T) {
 	if nemesisActionFired(NemesisEvent{Action: "isolate_client", Details: "no client link"}) {
 		t.Fatal("no client link")
+	}
+	if nemesisActionFired(NemesisEvent{Action: "isolate_object_store", Details: "no object store link"}) {
+		t.Fatal("no object store link")
 	}
 	if nemesisActionFired(NemesisEvent{Action: "partition_halves", Details: "skipped single node"}) {
 		t.Fatal("skipped single node")

@@ -1,4 +1,30 @@
-# t4 local disk power cuts
+# t4
+
+## S3 leader lease
+
+Three unmodified t4 v1.7.0 nodes share one local S3 endpoint. Each node dials that endpoint through its own proxy. `isolate_object_store` blackholes the proxy of the node named in `${dir}/leader_node`. Peer listeners and client listeners stay up. The workload is `put`, linearizable `range` (`serializable` false), and value `txn` against the JSON gateway.
+
+`--leader-watch-interval-sec 2` is the documented minimum. The lock stays valid for 6 seconds. The handler is `examples/t4/s3handler`. It returns `409 ConditionalRequestConflict` when `If-None-Match: *` hits an existing key, and `412 PreconditionFailed` when `If-Match` does not match.
+
+```sh
+go build -o /tmp/fuss-t4-s3 examples/t4/s3handler/main.go
+/tmp/fuss-t4-s3 -listen 127.0.0.1:19090
+```
+
+Leave that process up, then from the Fuss root:
+
+```sh
+git clone --depth 1 --branch v1.7.0 https://github.com/t4db/t4 /tmp/t4
+(cd /tmp/t4 && test "$(git rev-parse HEAD)" = cc5d37955110ef175780bf4177c84d48291260fb &&
+  CGO_ENABLED=0 go build -mod=readonly -o /tmp/fuss-t4-host ./cmd/t4)
+go build -o /tmp/fuss-t4-runner .
+/tmp/fuss-t4-runner -target /tmp/fuss-t4-host -target-config examples/t4/t4-s3-lease.yaml \
+  -seed 1 -n 1 -jobs 1 -json -save-failed-bundle /tmp/t4-s3-lease-bundles
+```
+
+The leader file is written from each node's metrics HTTP endpoint. No file under a node's data directory is read.
+
+## Local disk power cuts
 
 Target [v1.7.0](https://github.com/t4db/t4/tree/cc5d37955110ef175780bf4177c84d48291260fb).
 Three nodes use separate Pebble and WAL directories, loopback peer and

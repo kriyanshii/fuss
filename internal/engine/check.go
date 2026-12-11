@@ -369,7 +369,7 @@ func faultDuringInflight(ops []history.OpRecord, events []NemesisEvent) bool {
 
 func isFaultAction(action string) bool {
 	switch action {
-	case "isolate_node", "isolate_client", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node":
+	case "isolate_node", "isolate_client", "isolate_object_store", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node":
 		return true
 	default:
 		return false
@@ -435,6 +435,7 @@ func nemesisActionExecuted(ev NemesisEvent) bool {
 	if strings.Contains(d, "error=") ||
 		strings.Contains(d, "no peer links") ||
 		strings.Contains(d, "no client link") ||
+		strings.Contains(d, "no object store link") ||
 		strings.Contains(d, "skipped single node") {
 		return false
 	}

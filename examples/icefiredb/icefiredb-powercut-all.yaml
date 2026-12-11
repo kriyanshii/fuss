@@ -1,0 +1,75 @@
+# P9: a read runs on the leader after a write barrier. A follower that is
+# not allowed to read answers -TRY or -MOVED (COMMAND-AUDIT.md:18-20,
+# COMMAND-REFERENCE.md:53).
+# P1: with default fsync, an acknowledged SET survives a power loss on that
+# node (README.md:243-246). power_cut scope all discards unsynced bytes on
+# every node at once. --openreads and --nosync are omitted, so an
+# acknowledged SET is fsynced to a majority before the reply and must still
+# be readable after the cluster restarts.
+name: icefiredb-powercut-all
+binary:
+  default: IceFireDB
+topology:
+  nodes: 3
+  crash_fs: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  proxy_mode: per_node_owned
+  peers:
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/icefiredb/start-barrier.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${node_proxy_addr_${i}}"
+    - "${node_proxy_addr_0}"
+    - "${node_proxy_addr_0}"
+    - "${node_proxy_addr_1}"
+    - "${node_proxy_addr_2}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/icefiredb/kvcli.sh
+      - ready
+      - "${node_proxy_addr_${i}}"
+      - "${dir}"
+      - "${i}"
+      - "${node_proxy_addr_0}"
+      - "${node_proxy_addr_1}"
+      - "${node_proxy_addr_2}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 24s
+  interval: 4s
+  quiet_period: 30s
+  actions:
+    - type: power_cut
+      scope: all
+      restart_delay: 2s
+workload:
+  driver: exec_op
+  workers: 3
+  rate: 15
+  keyspace: 3
+  timeout: 2000ms
+  targets: "${node_proxy_addr_0},${node_proxy_addr_1},${node_proxy_addr_2}"
+  exec:
+    put: ["/bin/sh", "examples/icefiredb/kvcli.sh", "put", "${target}", "${key}", "${value}"]
+    get: ["/bin/sh", "examples/icefiredb/kvcli.sh", "get", "${target}", "${key}"]
+properties:
+  always:
+    - porcupine: {timeout: 20s}
+    - set: {}
+  eventually:
+    - eventually_available: {min_ok: 5}
+  sometimes:
+    - fault_action_fired: {action: power_cut}
+    - fault_during_inflight: {}

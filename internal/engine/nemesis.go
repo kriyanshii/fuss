@@ -547,6 +547,14 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 		}
 		ev.Targets = []string{nodeName(idx)}
 		ev.Details = actionDetails(action, y.isolateClient(rt, idx, action, rng))
+	case "isolate_object_store":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = []string{nodeName(idx)}
+		ev.Details = actionDetails(action, y.isolateObjectStore(rt, idx, action, rng))
 	case "partition_halves":
 		targets, details := y.partitionHalves(rt, action, rng)
 		ev.Targets = targets
@@ -757,6 +765,26 @@ func (y *YAMLAdapter) isolateClient(rt *topologyRuntime, idx int, action yamlNem
 	}
 	if n == 0 {
 		notes = append(notes, "no client link")
+	}
+	return strings.Join(notes, " ")
+}
+
+func (y *YAMLAdapter) isolateObjectStore(rt *topologyRuntime, idx int, action yamlNemesisAction, rng *rand.Rand) string {
+	links := rt.objectLinkSnap()
+	n := 0
+	var notes []string
+	profile := faultProfile(action)
+	for _, l := range links {
+		if l.To != idx {
+			continue
+		}
+		n++
+		if err := applyLink(l.Link, profile, rng); err != nil {
+			notes = append(notes, err.Error())
+		}
+	}
+	if n == 0 {
+		notes = append(notes, "no object store link")
 	}
 	return strings.Join(notes, " ")
 }
@@ -1100,8 +1128,22 @@ func (rt *topologyRuntime) clientLinkSnap() []*topologyLink {
 	}
 	return out
 }
+
+func (rt *topologyRuntime) objectLinkSnap() []*topologyLink {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	out := make([]*topologyLink, 0, len(rt.ObjectLinks))
+	for _, l := range rt.ObjectLinks {
+		if l != nil && l.Link != nil {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
 func (y *YAMLAdapter) nemesisHealAll(rt *topologyRuntime) {
 	links := append(rt.peerLinkSnap(), rt.clientLinkSnap()...)
+	links = append(links, rt.objectLinkSnap()...)
 	healthy := proxy.FaultProfile{Mode: proxy.ModeHealthy, Direction: proxy.DirBoth}
 	for _, l := range links {
 		_ = l.Link.Apply(healthy, nil)

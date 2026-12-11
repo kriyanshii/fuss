@@ -1,0 +1,115 @@
+# t4 v1.7.0, three nodes, one conditional S3 store.
+# Each node dials its own proxy. isolate_object_store blackholes the
+# current leader's proxy. Peer ports and client ports stay up.
+# --leader-watch-interval-sec 2 is the documented minimum. The lock
+# stays valid three times that long.
+name: t4-s3-lease
+binary:
+  default: t4
+env:
+  T4_S3_ACCESS_KEY_ID: fuss
+  T4_S3_SECRET_ACCESS_KEY: fuss-secret
+topology:
+  nodes: 3
+  data_dir: "${dir}/node${i}"
+  client_via_proxy: true
+  object_store:
+    upstream: "127.0.0.1:19090"
+  ports:
+    base: 0
+    names: [metrics]
+  start:
+    - /bin/sh
+    - -euc
+    - |
+      test -n "$T4_S3_ACCESS_KEY_ID"
+      test -n "$T4_S3_SECRET_ACCESS_KEY"
+      printf '%s\n' "$6" > "$8/metrics-$2"
+      watch_leader() {
+        dir=$1
+        set +e
+        while true; do
+          found=
+          count=0
+          i=0
+          while [ "$i" -lt 3 ]; do
+            mp=$(cat "$dir/metrics-$i" 2>/dev/null) || mp=
+            if [ -n "$mp" ]; then
+              # /healthz/leader is 200 only on the current leader.
+              # Use $mp, not a ${...} template: fuss expands those before exec.
+              code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 1 "http://127.0.0.1:$mp/healthz/leader") || code=
+              if [ "$code" = 200 ]; then
+                found=$i
+                count=$((count + 1))
+              fi
+            fi
+            i=$((i + 1))
+          done
+          if [ "$count" -eq 1 ]; then
+            printf 'node_%s\n' "$found" > "$dir/leader_node.tmp"
+            mv -f "$dir/leader_node.tmp" "$dir/leader_node"
+          fi
+          sleep 0.2
+        done
+      }
+      if mkdir "$8/leader-watch.lock" 2>/dev/null; then
+        watch_leader "$8" >/dev/null 2>&1 &
+      fi
+      # t4 exits when it steps down. Start it again so the node can rejoin.
+      trap 'exit 0' TERM INT
+      while true; do
+        code=0
+        "$1" run --node-id "node-$2" --data-dir "$3" \
+          --listen "127.0.0.1:$4" --peer-listen "127.0.0.1:$5" \
+          --advertise-peer "127.0.0.1:$5" --metrics-addr "127.0.0.1:$6" \
+          --s3-endpoint "$7" --s3-bucket fuss-t4 \
+          --s3-prefix "trials/$(basename "$8")/" \
+          --leader-watch-interval-sec 2 \
+          --enable-grpc-gateway || code=$?
+        if [ "$code" -eq 0 ]; then
+          exit 0
+        fi
+        sleep 0.5
+      done
+    - t4-start
+    - "${binary}"
+    - "${i}"
+    - "${data_dir}"
+    - "${client_port}"
+    - "${port}"
+    - "${port_metrics}"
+    - "${object_store_url}"
+    - "${dir}"
+  ready:
+    command: [curl, -fsS, --max-time, "2", -o, /dev/null, -w, "%{http_code}", "http://127.0.0.1:${port_metrics}/readyz"]
+    contains: "200"
+    timeout: 90s
+  stop_grace: 3s
+nemesis:
+  warmup: 10s
+  duration: 30s
+  interval: 8s
+  quiet_period: 20s
+  node_file: "${dir}/leader_node"
+  actions:
+    - {type: isolate_object_store, target: leader, mode: blackhole}
+workload:
+  driver: exec_op
+  workers: 3
+  rate: 12
+  keyspace: 3
+  timeout: 3s
+  targets: "${client_addrs}"
+  exec:
+    command: ["/bin/sh", "examples/t4/gateway-op.sh", "${target}", "${op}", "${key}", "${value}", "${old}"]
+    cas: ["/bin/sh", "examples/t4/gateway-op.sh", "${target}", "${op}", "${key}", "${value}", "${old}"]
+check:
+  porcupine: {timeout: 20s}
+  set: {}
+  eventually_available: {min_ok: 5}
+properties:
+  sometimes:
+    - name: fault_action_fired_isolate_object_store
+      fault_action_fired: {action: isolate_object_store}
+    - name: fault_during_inflight
+      fault_during_inflight: {}

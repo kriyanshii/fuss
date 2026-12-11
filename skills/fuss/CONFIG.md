@@ -11,10 +11,12 @@ purpose they do not have: `workload.until` and `kill.signal`.
 
 ## Template variables
 
-`expandTemplates` replaces these fourteen names, once, in this order: `run_id`,
+`expandTemplates` replaces these names, once, in this order: `run_id`,
 `binary`, `home`, `addr`, `seed`, `dir`, `key`, `n`, `i`, `port`,
-`data_dir`, `peers`, `peers_via_proxy`, `name`. Then any `${peer_addr_<j>}` or
-`${node_proxy_addr_<k>}` present in `vars`. Text inserted for an earlier
+`data_dir`, `peers`, `peers_via_proxy`, `name`, `object_store_addr`,
+`object_store_url`. Then any `${peer_addr_<j>}`, `${node_proxy_addr_<k>}`,
+`${object_store_addr_<j>}`, or `${object_store_url_<j>}` present in `vars`.
+Text inserted for an earlier
 name is still scanned for a later name. Any other `${...}` is left as written.
 
 | Variable | Value in `vars` | When it is set |
@@ -37,6 +39,10 @@ name is still scanned for a later name. Any other `${...}` is left as written.
 | `${node_proxy_addr_<k>}` | inbound proxy listen for node `k` | Topology expansion when `topology.proxy_mode` is `per_node`. |
 | `${peers_via_proxy}` | same as `${peers}` | Set with `per_node` (and `via_proxy`); convenient when the start line should name the shared inbound fronts. |
 | `${name}` | `yamlTarget.Name` | Every expansion after `Init`. The YAML `name` field. |
+| `${object_store_addr}` | that node's object-store proxy, `host:port` | Topology expansion when `topology.object_store.upstream` is set. |
+| `${object_store_url}` | `http://` plus `${object_store_addr}` | Same expansion. |
+| `${object_store_addr_<j>}` | node `j`'s object-store proxy | Same expansion. |
+| `${object_store_url_<j>}` | `http://` plus that proxy | Same expansion. |
 
 These strings are expanded: `data_dir`, `args`, `restart.args`, `env` values,
 `steps[].command`, `topology.data_dir`, `topology.start`,
@@ -490,6 +496,13 @@ shaped when `via_proxy` is true:
 
 Example: `proxy_mode: per_node`
 
+**`topology.object_store.upstream`** (string, default: empty). Literal
+`host:port` of one shared object store. Not template-expanded. When set,
+Fuss starts one `proxy.Link` per node whose upstream is that address.
+Node start lines get `${object_store_addr}` and `${object_store_url}`
+for the proxy that node dials. Peer and client links are separate.
+Example: `object_store: { upstream: "127.0.0.1:19090" }`
+
 ## `fault`
 
 Live fault while topology nodes keep running. Empty `isolate` disables it.
@@ -562,11 +575,20 @@ Example: `after: { file: { glob: "${dir}/cut_now", contains: NOW, poll: 10ms, ti
 Seeded schedule of weighted actions while the topology stays up. `duration` and
 `interval` are required. Draws use the trial `*rand.Rand` (`-seed`). After the
 window, Fuss runs `heal_all`, restarts dead nodes, waits `quiet_period`, and
-re-checks ready. `heal_all` restores every peer and client proxy link to
-healthy, including sockets that discarded bytes under `blackhole`.
+re-checks ready. `heal_all` restores every peer, client, and object-store
+proxy link to healthy, including sockets that discarded bytes under `blackhole`.
 
-Actions: `isolate_node`, `isolate_client`, `partition_halves`, `cut_link`,
-`kill_node`, `power_cut`, `pause_node`, `heal_all`. `weight` defaults to 1.
+Actions: `isolate_node`, `isolate_client`, `isolate_object_store`,
+`partition_halves`, `cut_link`, `kill_node`, `power_cut`, `pause_node`,
+`heal_all`. `weight` defaults to 1.
+
+**`isolate_object_store`** blackholes, resets, or degrades one node's proxy
+in front of `topology.object_store.upstream`. Peer links and client links
+stay as they are. `target` is `leader`, `random`, or a node index. `leader`
+requires `node_file` on the action or on `nemesis`. `mode` is `reset`,
+`blackhole`, or `degraded`. A trial with no object-store proxy records
+`no object store link` and does not satisfy `fault_action_fired`.
+Example: `{ type: isolate_object_store, target: leader, mode: blackhole }`
 
 **`power_cut`** requires `topology.crash_fs: true`, Linux, accessible
 `/dev/fuse`, and `fusermount3` or `fusermount`. It freezes the targeted

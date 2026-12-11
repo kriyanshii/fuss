@@ -1,0 +1,53 @@
+# Stability (v1.0.0)
+
+This is the v1.0.0 contract. A change to the exit codes, the `-json` keys below, the failure-bundle files, or an accepted YAML key is a new major version. Field meaning for scenario authors stays in `skills/fuss/CONFIG.md`.
+
+## Strict YAML
+
+`unmarshalStrictYAML` decodes with `KnownFields(true)`. An unknown mapping key, at any depth, is a setup error (exit 2). An empty document is an error. Nested keys that `yaml.Node` would otherwise ignore are rejected the same way.
+
+Accepted keys are the `yaml` struct tags in `internal/engine/yaml_config.go` at this tag. Top-level keys:
+
+`name`, `binary`, `args`, `env`, `data_dir`, `port_base`, `port_mod`, `start`, `health`, `workload`, `kill`, `restart`, `steps`, `topology`, `fault`, `nemesis`, `check`, `properties`, `controls`.
+
+## Exit codes
+
+| Code | When |
+| --- | --- |
+| 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict and check reason. |
+| 1 | A trial is not `PASS`, a `sometimes` check is unmet, or a replay does not match. |
+| 2 | The scenario, flags, bundle, or environment cannot be loaded. No verdict was produced. |
+| 3 | A control is broken. No seeds were run. |
+| 130 | `SIGINT` (`128+2`) after topologies and FUSE mounts are torn down. |
+| 143 | `SIGTERM` (`128+15`) after the same cleanup. |
+
+130 and 143 replace the trial code. Shrink uses the same six codes.
+
+## `-json`
+
+Stdout is one JSON object per line. Human text, including a non-PASS `summary.txt`, stays on stderr.
+
+`control`: `type`, `name`, `ok`. `seed` when the control is per-seed. `error` when `ok` is false.
+
+`trial`: `type`, `mode`, `seed`, `label`, `verdict`, `dir`, `dir_kept`, `evidence`. `reason` only when it starts with `bank_`. `dir_kept` is false when `verdict` is `PASS`. `evidence` always has `delay_ms`, `killed`, `status`, `exit`, `took_ms`, `acks`, and may add `topology`, `isolate`, `pause`, `check`.
+
+`summary`: `type`, `mode`, `seeds`, `pass`, `fail`, `acks`. `properties` when any property ran. `failed_bundles` when any were saved. `auto_shrink` when auto-shrink ran. Each property object has `name`, `kind`, `hits`, `total_trials`, `passed`. `sometimes` also has `min_hits`. A calibration skip adds `skipped`.
+
+`shrink`: `type`, `before`, `after`, `trials`, `attempts_limit`, `trials_run`, `capped`, `out`, `events`.
+
+## Failure bundle
+
+`-save-failed-bundle <dir>` writes `<dir>/seed-<seed>/` for each non-PASS trial. `-save-bundle` is the same layout for one seed (`-n` must be 1).
+
+| File | When |
+| --- | --- |
+| `bundle.json` | Always. `format` is `1`. Keys: `format`, `fuss_revision`, `target` (`name`, `binary`, `checksum`, optional `version`), `seed`, `scenario`, `scenario_sha256`, `inputs` (`seed`, `n`, `scenario`), `ack`, `cut`, `read`, `verdict`, optional `minimized`, `no_kill`, `check_reason`, `evidence.topology`. |
+| `scenario.yaml` | Always. The checksum in `bundle.json` is of this copy. |
+| `history.jsonl` | One operation per line: `process`, `op`, `key`, `value`, `call_ns`, `return_ns`, `status`. Optional: `old_value`, `expected_version`, `version`, `from`, `to`, `amount`, `balances`, `target`. `history.edn` is the same history. |
+| `nemesis_events.json` | A JSON array. Each event has `timestamp_ns` and `action`. Optional: `targets`, `mode`, `direction`, `flow`, `details`, and the `run_command` fields (`name`, `phase`, `target_node_id`, `target_index`, `cmd`, `heal_cmd`, `at_ms`, `duration_ms`, `timeout_ms`, `on_error`, `exit_code`, `timed_out`, `stdout_tail`, `stderr_tail`, `pair`). |
+| `summary.txt` | The non-PASS checker text, when there is any. |
+| `porcupine.html` | When Porcupine wrote a trace. |
+| `triage.json` | Non-PASS only. `format` is `1`, and the file is at most 64 KiB. Keys: `verdict`, `seed`, `target`, `config_path`, `replay_command`, `failed_checks`, `unobserved_sometimes`, `fault_window`, `fault_window_truncated`, `op_excerpt`, `op_excerpt_truncated`, `log_tails`. |
+| `target.log`, `node_<id>.log` | Combined trial output, and one file per node when the trial wrote node logs. |
+
+`triage.json` `replay_command` is `fuss -replay-bundle .`, run from the bundle directory. A `PASS` bundle has no `triage.json`.

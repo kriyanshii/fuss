@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -234,6 +235,29 @@ func TestListDeleteAndMultipart(t *testing.T) {
 	body, _ = get(t, h.URL+"/fuss-t4/seg")
 	if string(body) != "wal" {
 		t.Fatalf("conflict overwrote %q", body)
+	}
+}
+
+func TestLeaderLockWritesNodeFile(t *testing.T) {
+	path := t.TempDir() + "/leader_node"
+	t.Setenv("T4_LEADER_FILE", path)
+	h := httptest.NewServer(newStore())
+	defer h.Close()
+	put(t, h.URL+"/fuss-t4/trials/one/leader-lock", strings.NewReader(`{"node_id":"node-0"}`), "If-None-Match", "*", http.StatusOK)
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "node_0\n" {
+		t.Fatalf("leader file %q", got)
+	}
+	put(t, h.URL+"/fuss-t4/trials/one/leader-lock", strings.NewReader(`{"node_id":"node-1"}`), "If-None-Match", "*", http.StatusConflict)
+	got, err = os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "node_0\n" {
+		t.Fatalf("rejected put changed leader file %q", got)
 	}
 }
 

@@ -1,0 +1,66 @@
+# t4 v1.7.0, three nodes, one conditional S3 store.
+# One kill_node of the current leader, then an empty --data-dir on restart
+# (T4_WIPE_ON_RESTART=1). crashfs is off: the loss is the wiped directory.
+# The cut is about 4.5s, before the 10s WAL segment age, then 5s quiet.
+# T4_LEADER_WATCH_INTERVAL_SEC and T4_CHECKPOINT_ENTRIES override the launcher.
+# The S3 handler writes /tmp/fuss-t4-leader_node when T4_LEADER_FILE is that path.
+name: t4-leader-wipe-mode-b
+binary:
+  default: t4
+env:
+  T4_S3_ACCESS_KEY_ID: fuss
+  T4_S3_SECRET_ACCESS_KEY: fuss-secret
+topology:
+  nodes: 3
+  crash_fs: false
+  data_dir: "${dir}/node${i}"
+  client_via_proxy: true
+  object_store:
+    upstream: "127.0.0.1:19090"
+  ports:
+    base: 0
+    names: [metrics]
+  start:
+    - /bin/sh
+    - examples/t4/start-recovery.sh
+    - "${binary}"
+    - "${i}"
+    - "${data_dir}"
+    - "${client_port}"
+    - "${port}"
+    - "${port_metrics}"
+    - "${object_store_url}"
+    - "${dir}"
+  ready:
+    command: [curl, -fsS, --max-time, "2", -o, /dev/null, -w, "%{http_code}", "http://127.0.0.1:${port_metrics}/readyz"]
+    contains: "200"
+    timeout: 90s
+  stop_grace: 3s
+nemesis:
+  warmup: 4.5s
+  duration: 6s
+  interval: 10s
+  quiet_period: 5s
+  node_file: /tmp/fuss-t4-leader_node
+  actions:
+    - {type: kill_node, target: leader, restart_delay: 300ms}
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 12
+  keyspace: 1
+  timeout: 3s
+  targets: "${client_addrs}"
+  exec:
+    command: ["/bin/sh", "examples/t4/gateway-op.sh", "${target}", "${op}", "${key}", "${value}", "${old}"]
+    cas: ["/bin/sh", "examples/t4/gateway-op.sh", "${target}", "${op}", "${key}", "${value}", "${old}"]
+check:
+  porcupine: {timeout: 20s}
+  set: {}
+  eventually_available: {min_ok: 5}
+properties:
+  sometimes:
+    - name: fault_action_fired_kill_node
+      fault_action_fired: {action: kill_node}
+    - name: fault_during_inflight
+      fault_during_inflight: {}

@@ -24,6 +24,53 @@ go build -o /tmp/fuss-t4-runner .
 
 The leader file is written from each node's metrics HTTP endpoint. No file under a node's data directory is read.
 
+## S3 WAL recovery
+
+`t4-s3-wal-recovery.yaml` uses the same three-node S3 layout and the same gateway client, `examples/t4/gateway-op.sh`. There is no separate kvcli. `topology.crash_fs` puts each `--data-dir` on crashfs. The nemesis cuts one random node at about 4s and again at about 14s. Clients run through that 24s window and through the 5s quiet window after it. `--checkpoint-entries 50` is the documented WAL-entry checkpoint threshold, so a short trial can upload a checkpoint and still leave later WAL segments in S3. `--leader-watch-interval-sec 2` is the documented minimum. The gateway client's own HTTP limit is 2s; the Fuss op timeout is 3s so a finished HTTP result is recorded before the process is killed.
+
+`examples/t4/start-recovery.sh` records a marker in the trial directory, outside `--data-dir`. `T4_WIPE_ON_RESTART=0` restarts on the torn directory. `T4_WIPE_ON_RESTART=1` deletes the files inside `--data-dir` before the restarted process starts and does not read them. That is the disk-replacement case: t4's own empty-directory startup restores the latest S3 checkpoint and replays the trailing S3 WAL. The mount point stays, because crashfs is mounted there.
+
+`t4-leader-wipe-mode-b.yaml` is the same cluster with one change in how the node is lost. `crash_fs` is off. One `kill_node` hits the leader named in `/tmp/fuss-t4-leader_node` at about 4.5s, restarts it 300ms later, and the quiet window is 5s. `T4_WIPE_ON_RESTART=1` clears that node's data directory on the restart. The handler writes the leader file when `T4_LEADER_FILE=/tmp/fuss-t4-leader_node`. `T4_LEADER_WATCH_INTERVAL_SEC` and `T4_CHECKPOINT_ENTRIES` override the launcher; unset, they stay 2 and 50. This run does not need `/dev/fuse`.
+
+```sh
+go build -o /tmp/fuss-t4-s3 examples/t4/s3handler/main.go
+T4_LEADER_FILE=/tmp/fuss-t4-leader_node /tmp/fuss-t4-s3 -listen 127.0.0.1:19090
+
+mkdir -p /tmp/fuss-t4-leader-wipe-failed
+T4_WIPE_ON_RESTART=1 \
+T4_LEADER_WATCH_INTERVAL_SEC=5 \
+T4_CHECKPOINT_ENTRIES=25 \
+./fuss \
+  -target-config examples/t4/t4-leader-wipe-mode-b.yaml \
+  -target /usr/local/bin/t4 \
+  -n 5 \
+  -seed 1 \
+  -save-failed-bundle /tmp/fuss-t4-leader-wipe-failed \
+  -json
+```
+
+This needs Linux, `/dev/fuse`, and `fusermount3` or `fusermount` for the power-cut scenario above. The conditional S3 handler must already be listening on `127.0.0.1:19090` in that environment. Run from the Fuss root:
+
+```sh
+mkdir -p /tmp/fuss-t4-recovery-failed
+
+T4_WIPE_ON_RESTART=0 ./fuss \
+  -target-config examples/t4/t4-s3-wal-recovery.yaml \
+  -target /usr/local/bin/t4 \
+  -n 10 \
+  -seed 1 \
+  -save-failed-bundle /tmp/fuss-t4-recovery-failed \
+  -json
+
+T4_WIPE_ON_RESTART=1 ./fuss \
+  -target-config examples/t4/t4-s3-wal-recovery.yaml \
+  -target /usr/local/bin/t4 \
+  -n 10 \
+  -seed 1 \
+  -save-failed-bundle /tmp/fuss-t4-recovery-failed \
+  -json
+```
+
 ## Local disk power cuts
 
 Target [v1.7.0](https://github.com/t4db/t4/tree/cc5d37955110ef175780bf4177c84d48291260fb).

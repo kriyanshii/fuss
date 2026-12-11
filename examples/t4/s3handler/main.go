@@ -9,6 +9,7 @@ import (
 	"bufio"
 	"bytes"
 	"crypto/md5"
+	"encoding/json"
 	"encoding/xml"
 	"flag"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -134,6 +136,29 @@ func (s *store) put(w http.ResponseWriter, r *http.Request, bucket, key string) 
 	s.objs[objKey(bucket, key)] = object{body: body, etag: etag, mod: time.Now().UTC()}
 	w.Header().Set("ETag", etag)
 	w.WriteHeader(http.StatusOK)
+	noteLeader(key, body)
+}
+
+// noteLeader records a successful leader-lock put for fuss target: leader.
+// T4_LEADER_FILE is read by the handler process, which is not in a t4 process group.
+// The file is left unchanged when the variable is empty or the body has no node_id.
+func noteLeader(key string, body []byte) {
+	path := os.Getenv("T4_LEADER_FILE")
+	if path == "" || !strings.HasSuffix(key, "leader-lock") {
+		return
+	}
+	var rec struct {
+		NodeID string `json:"node_id"`
+	}
+	if json.Unmarshal(body, &rec) != nil || rec.NodeID == "" {
+		return
+	}
+	name := strings.ReplaceAll(rec.NodeID, "-", "_")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, []byte(name+"\n"), 0o644); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, path)
 }
 
 func (s *store) get(w http.ResponseWriter, r *http.Request, bucket, key string, head bool) {

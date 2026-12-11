@@ -1,0 +1,65 @@
+# t4 v1.7.0, three nodes, one conditional S3 store, crashfs on each data dir.
+# power_cut drops unsynced bytes and restarts the same directory.
+# T4_WIPE_ON_RESTART=1 makes that restart an empty directory instead.
+# Two cuts land at about 4s and 14s. The client keeps calling through 24s,
+# then the quiet window is 5s.
+# --checkpoint-entries 50 and --leader-watch-interval-sec 2 are documented.
+name: t4-s3-wal-recovery
+binary:
+  default: t4
+env:
+  T4_S3_ACCESS_KEY_ID: fuss
+  T4_S3_SECRET_ACCESS_KEY: fuss-secret
+topology:
+  nodes: 3
+  crash_fs: true
+  data_dir: "${dir}/node${i}"
+  client_via_proxy: true
+  object_store:
+    upstream: "127.0.0.1:19090"
+  ports:
+    base: 0
+    names: [metrics]
+  start:
+    - /bin/sh
+    - examples/t4/start-recovery.sh
+    - "${binary}"
+    - "${i}"
+    - "${data_dir}"
+    - "${client_port}"
+    - "${port}"
+    - "${port_metrics}"
+    - "${object_store_url}"
+    - "${dir}"
+  ready:
+    command: [curl, -fsS, --max-time, "2", -o, /dev/null, -w, "%{http_code}", "http://127.0.0.1:${port_metrics}/readyz"]
+    contains: "200"
+    timeout: 90s
+  stop_grace: 3s
+nemesis:
+  warmup: 4s
+  duration: 20s
+  interval: 10s
+  quiet_period: 5s
+  actions:
+    - {type: power_cut, scope: single, target: random, restart_delay: 500ms}
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 12
+  keyspace: 3
+  timeout: 3s
+  targets: "${client_addrs}"
+  exec:
+    command: ["/bin/sh", "examples/t4/gateway-op.sh", "${target}", "${op}", "${key}", "${value}", "${old}"]
+    cas: ["/bin/sh", "examples/t4/gateway-op.sh", "${target}", "${op}", "${key}", "${value}", "${old}"]
+check:
+  porcupine: {timeout: 20s}
+  set: {}
+  eventually_available: {min_ok: 5}
+properties:
+  sometimes:
+    - name: fault_action_fired_power_cut
+      fault_action_fired: {action: power_cut}
+    - name: fault_during_inflight
+      fault_during_inflight: {}

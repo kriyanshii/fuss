@@ -592,6 +592,9 @@ func loadReplayBundle(dir string) (*replayBundle, error) {
 	if got.Format != 1 {
 		return nil, fmt.Errorf("replay bundle: format %d is not supported", got.Format)
 	}
+	if strings.TrimSpace(got.Verdict) == "" {
+		return nil, fmt.Errorf("replay bundle: verdict %q is empty", got.Verdict)
+	}
 	if _, err := os.Stat(filepath.Join(dir, "scenario.yaml")); err != nil {
 		return nil, fmt.Errorf("replay bundle: scenario.yaml: %w", err)
 	}
@@ -635,23 +638,30 @@ func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
 			problems = append(problems, err.Error())
 		}
 	}
-	switch want.Verdict {
-	case "LOST WRITE", "PASS":
-		if !got.Read.OK {
-			problems = append(problems, "read was not a successful read after the cut")
+	// Partition read lines are evidence from an isolate trial. A rules check
+	// or a workload without a cut records neither key, and matching that
+	// bundle on the read line rejects a faithful replay.
+	if want.Ack.Key != "" || want.Read.Key != "" {
+		switch want.Verdict {
+		case "LOST WRITE", "PASS":
+			if !got.Read.OK {
+				problems = append(problems, "read was not a successful read after the cut")
+			}
+			if got.Read.From == "" || !strings.HasPrefix(got.Read.From, "node_") || got.Read.From == got.Cut.Target {
+				problems = append(problems, "read was not from a surviving leader")
+			}
+			if got.Ack.Key == "" || got.Read.Key == "" || got.Ack.Key != got.Read.Key {
+				problems = append(problems, fmt.Sprintf("ack key %q, read key %q", got.Ack.Key, got.Read.Key))
+			}
 		}
-		if got.Read.From == "" || !strings.HasPrefix(got.Read.From, "node_") || got.Read.From == got.Cut.Target {
-			problems = append(problems, "read was not from a surviving leader")
+		if want.Verdict == "LOST WRITE" && !got.Read.Missing {
+			problems = append(problems, "read did not show the value missing")
 		}
-		if got.Ack.Key == "" || got.Read.Key == "" || got.Ack.Key != got.Read.Key {
-			problems = append(problems, fmt.Sprintf("ack key %q, read key %q", got.Ack.Key, got.Read.Key))
+		if want.Verdict == "PASS" && got.Read.Missing {
+			problems = append(problems, "read showed the value missing")
 		}
-	}
-	if want.Verdict == "LOST WRITE" && !got.Read.Missing {
-		problems = append(problems, "read did not show the value missing")
-	}
-	if want.Verdict == "PASS" && got.Read.Missing {
-		problems = append(problems, "read showed the value missing")
+	} else if want.Verdict != "PASS" && got.CheckReason != want.CheckReason {
+		problems = append(problems, fmt.Sprintf("reason %s, bundle %s", got.CheckReason, want.CheckReason))
 	}
 	if len(problems) == 0 {
 		return nil
@@ -692,38 +702,38 @@ func formatCutLine(saved string, cut bundleCut, pinNode bool) string {
 	return line
 }
 
-func printReplayReport(want *replayBundle, got *replayFacts, pinNode bool) {
-	fmt.Printf("replay: seed=%d fuss_revision=%s target_version=%s target_checksum=%s\n",
+func printReplayReport(w io.Writer, want *replayBundle, got *replayFacts, pinNode bool) {
+	fmt.Fprintf(w, "replay: seed=%d fuss_revision=%s target_version=%s target_checksum=%s\n",
 		want.Seed, want.FussRevision, want.Target.Version, want.Target.Checksum)
 	if got == nil {
-		fmt.Println("ack:")
-		fmt.Println("cut:")
-		fmt.Println("read:")
-		fmt.Println("verdict:")
+		fmt.Fprintln(w, "ack:")
+		fmt.Fprintln(w, "cut:")
+		fmt.Fprintln(w, "read:")
+		fmt.Fprintln(w, "verdict:")
 		return
 	}
 	if got.Checksum != "" && got.Checksum != want.Target.Checksum {
-		fmt.Printf("replay: this_target_checksum=%s\n", got.Checksum)
+		fmt.Fprintf(w, "replay: this_target_checksum=%s\n", got.Checksum)
 	}
 	if got.Version != "" && got.Version != want.Target.Version {
-		fmt.Printf("replay: this_target_version=%s\n", got.Version)
+		fmt.Fprintf(w, "replay: this_target_version=%s\n", got.Version)
 	}
 	if want.Minimized || got.HasNemesis {
-		fmt.Printf("verdict: %s\n", got.Verdict)
+		fmt.Fprintf(w, "verdict: %s\n", got.Verdict)
 		return
 	}
-	fmt.Printf("ack: key=%s\n", got.Ack.Key)
+	fmt.Fprintf(w, "ack: key=%s\n", got.Ack.Key)
 	cut := got.Cut
 	if cut.LeaderID == "" {
 		cut.LeaderID = got.Read.LeaderID
 	}
-	fmt.Println(formatCutLine(want.Cut.Target, cut, pinNode))
-	fmt.Printf("read: %s\n", formatReplayRead(got.Read))
+	fmt.Fprintln(w, formatCutLine(want.Cut.Target, cut, pinNode))
+	fmt.Fprintf(w, "read: %s\n", formatReplayRead(got.Read))
 	if got.Verdict == "UNKNOWN" && got.Read.Reason != "" {
-		fmt.Printf("verdict: UNKNOWN reason=%s\n", got.Read.Reason)
+		fmt.Fprintf(w, "verdict: UNKNOWN reason=%s\n", got.Read.Reason)
 		return
 	}
-	fmt.Printf("verdict: %s\n", got.Verdict)
+	fmt.Fprintf(w, "verdict: %s\n", got.Verdict)
 }
 
 // openReplayBundle loads a directory written by -save-bundle or

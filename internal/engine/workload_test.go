@@ -367,6 +367,102 @@ func TestOpRunnerRecordsTarget(t *testing.T) {
 	}
 }
 
+func TestInfoOnlyHistoryIsNotVacuousPass(t *testing.T) {
+	ops := []history.OpRecord{
+		{Process: 1, Op: history.OpPut, Key: "k", Value: "v1", CallNS: 1, ReturnNS: 2, Status: history.StatusInfo},
+		{Process: 2, Op: history.OpGet, Key: "k", Value: "v1", CallNS: 3, ReturnNS: 4, Status: history.StatusInfo},
+	}
+	cr, html := runCoreChecks(coreSpec{ops: ops, porcupine: true, porcupineTimeout: time.Second})
+	if cr.Verdict != "UNKNOWN" || cr.Reason != "empty_history" || cr.Evidence != 0 || len(html) != 0 {
+		t.Fatalf("info-only core check %+v html %d", cr, len(html))
+	}
+	if verdictFromCheck(cr) == "PASS" {
+		t.Fatalf("verdictFromCheck turned empty evidence into %s", verdictFromCheck(cr))
+	}
+
+	log := history.NewLog(time.Now())
+	for _, op := range ops {
+		log.Append(op)
+	}
+	bt := NewBaseTrial(1, t.TempDir(), "", "info-only")
+	bt.Data()["history"] = log
+	y := &YAMLAdapter{cfg: yamlTarget{
+		Check: yamlCheck{Porcupine: &yamlPorcupineCheck{timeout: time.Second}},
+	}}
+	checked := y.checkHistory(bt)
+	if checked.Verdict == "PASS" || checked.Evidence != 0 {
+		t.Fatalf("checkHistory %+v", checked)
+	}
+	withProps := &YAMLAdapter{cfg: yamlTarget{
+		Properties: yamlProperties{Always: []yamlProperty{{
+			Name:      "lin",
+			yamlCheck: yamlCheck{Porcupine: &yamlPorcupineCheck{timeout: time.Second}},
+		}}},
+	}}
+	got := withProps.finishCheck(bt, CheckResult{Verdict: "PASS", Evidence: 1})
+	if got.Evidence != 0 || verdictFromCheck(got) == "PASS" {
+		t.Fatalf("finishCheck would report verdict %s acks %d (%s)", verdictFromCheck(got), got.Evidence, got.Verdict)
+	}
+}
+
+func TestNodesNotReadyDoesNotMaskNonlinearizable(t *testing.T) {
+	ops := []history.OpRecord{
+		{Process: 1, Op: history.OpPut, Key: "k", Value: "v1", Target: "node0", CallNS: 100, ReturnNS: 200, Status: history.StatusOK},
+		{Process: 2, Op: history.OpPut, Key: "k", Value: "v2", Target: "node1", CallNS: 180, ReturnNS: 280, Status: history.StatusOK},
+		{Process: 3, Op: history.OpGet, Key: "k", Value: "v1", Target: "node2", CallNS: 300, ReturnNS: 400, Status: history.StatusOK},
+		{Process: 1, Op: history.OpGet, Key: "k", Value: "", Target: "node0", CallNS: 500, ReturnNS: 600, Status: history.StatusOK},
+	}
+	log := history.NewLog(time.Now())
+	for _, op := range ops {
+		log.Append(op)
+	}
+	bt := NewBaseTrial(1, t.TempDir(), "", "mask")
+	bt.Data()["history"] = log
+	y := &YAMLAdapter{cfg: yamlTarget{
+		Properties: yamlProperties{Always: []yamlProperty{{
+			Name:      "lin",
+			yamlCheck: yamlCheck{Porcupine: &yamlPorcupineCheck{timeout: time.Second}},
+		}}},
+	}}
+	got := y.finishCheck(bt, CheckResult{
+		Verdict:  "UNKNOWN",
+		Reason:   "nodes_not_ready",
+		Evidence: 1,
+		Problems: []error{fmt.Errorf("nemesis: nodes not ready after quiet_period")},
+	})
+	if got.Verdict != "NONLINEARIZABLE" || got.Summary == "" {
+		t.Fatalf("nodes_not_ready masked the history: %+v", got)
+	}
+	if verdictFromCheck(got) != "NONLINEARIZABLE" {
+		t.Fatalf("trial verdict %s", verdictFromCheck(got))
+	}
+	if !correctnessFailure(&adapterTrialResult{verdict: verdictFromCheck(got), reason: got.Reason}) {
+		t.Fatal("auto-shrink would skip a nonlinearizable trial")
+	}
+	dir := t.TempDir()
+	scenario := filepath.Join(dir, "scenario.yaml")
+	if err := os.WriteFile(scenario, []byte("name: mask\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "bundle")
+	if err := writeReplayBundle(out, scenario, scenario, "mask", 1, replayFacts{
+		Verdict:        got.Verdict,
+		CheckReason:    got.Reason,
+		FailureSummary: got.Summary,
+		History:        ops,
+		HasHistory:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(out, "summary.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "NONLINEARIZABLE") {
+		t.Fatalf("summary.txt:\n%s", body)
+	}
+}
+
 func TestPassWorkloadAcksCountOKOps(t *testing.T) {
 	log := history.NewLog(time.Now())
 	for i := 0; i < 4; i++ {

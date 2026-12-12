@@ -139,6 +139,26 @@ func TestReplayElectedLeaderDifferentNode(t *testing.T) {
 	}
 }
 
+func TestReplayMatchesNonPartitionBundle(t *testing.T) {
+	want := &replayBundle{Verdict: "PASS"}
+	got := replayFacts{Verdict: "PASS"}
+	if err := replayMatches(want, got, true); err != nil {
+		t.Fatal(err)
+	}
+	want.Verdict = "FAIL"
+	want.CheckReason = "rules"
+	got.Verdict = "FAIL"
+	got.CheckReason = "rules"
+	if err := replayMatches(want, got, false); err != nil {
+		t.Fatal(err)
+	}
+	got.CheckReason = "other"
+	err := replayMatches(want, got, false)
+	if err == nil || !strings.Contains(err.Error(), "reason other, bundle rules") {
+		t.Fatal(err)
+	}
+}
+
 func TestReplayMatchesRulesBundleWithoutAck(t *testing.T) {
 	want := &replayBundle{
 		Verdict: "NONLINEARIZABLE",

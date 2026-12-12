@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,6 +140,101 @@ func TestCLIShrinkBundleValidation(t *testing.T) {
 				t.Fatalf("invalid input produced an output bundle: %v", err)
 			}
 		})
+	}
+}
+
+func TestReplayJSONAndNonPartitionBundle(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	saved := filepath.Join(t.TempDir(), "saved")
+	code, stdout, stderr := callCLI(t, "-target-config", "testdata/yaml/steps/target.yaml", "-save-bundle", saved, "-n", "1")
+	if code != exitPass {
+		t.Fatalf("save exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	code, stdout, stderr = callCLI(t, "-replay-bundle", saved)
+	if code != exitPass || !strings.Contains(stdout, "verdict: PASS") {
+		t.Fatalf("replay exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	code, stdout, stderr = callCLI(t, "-replay-bundle", saved, "-json")
+	if code != exitPass {
+		t.Fatalf("json replay exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if strings.TrimSpace(stdout) == "" || strings.Contains(stdout, "replay:") {
+		t.Fatalf("stdout is not strict JSONL:\n%s", stdout)
+	}
+	sawTrial := false
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("stdout line is not JSON: %q\n%s", line, stdout)
+		}
+		if rec["type"] == "trial" {
+			sawTrial = true
+		}
+	}
+	if !sawTrial {
+		t.Fatalf("stdout missing a trial object:\n%s", stdout)
+	}
+	if !strings.Contains(stderr, "replay:") || !strings.Contains(stderr, "verdict: PASS") {
+		t.Fatalf("stderr missing replay report:\n%s", stderr)
+	}
+}
+
+func TestZeroTrialsUnmetSometimesExits1(t *testing.T) {
+	scenario := writeYAML(t, `
+name: zero-trials
+binary: {default: /bin/sh}
+properties:
+  sometimes:
+    - name: saw_info
+      info_ops_observed: {}
+      min_hits: 1
+`)
+	code, stdout, stderr := callCLI(t, "-target-config", scenario, "-n", "0", "-json")
+	if code != exitFail {
+		t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stderr, "UNMET_SOMETIMES saw_info") {
+		t.Fatalf("stderr:\n%s", stderr)
+	}
+	if strings.Contains(stdout, "seed=") || strings.Contains(stderr, "seed=") {
+		t.Fatalf("a trial ran\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+	summary := summaryObject(t, stdout)
+	props, _ := summary["properties"].([]any)
+	if len(props) != 1 {
+		t.Fatalf("summary %+v", summary)
+	}
+	item, _ := props[0].(map[string]any)
+	if item["passed"] != false || item["hits"] != float64(0) || item["total_trials"] != float64(0) {
+		t.Fatalf("property %+v", item)
+	}
+}
+
+func TestReplayRejectsEmptyVerdictBeforeStart(t *testing.T) {
+	root := t.TempDir()
+	marker := filepath.Join(root, "booted")
+	scenario := writeYAML(t, fmt.Sprintf(`
+name: empty-verdict
+binary: {default: /bin/sh}
+args: ["-c", "touch %s"]
+start: {wait_exit: true}
+check:
+  rules:
+    - else: PASS
+`, marker))
+	dir := filepath.Join(root, "bundle")
+	if err := writeReplayBundle(dir, scenario, "/bin/sh", "empty-verdict", 1, replayFacts{}); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr := callCLI(t, "-replay-bundle", dir, "-target", "/bin/sh")
+	if code != exitSetup || !strings.Contains(stderr, `verdict "" is empty`) {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("node started: %v", err)
+	}
+	if strings.Contains(stdout, "seed=") || strings.Contains(stderr, "seed=") {
+		t.Fatalf("trial ran\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
 	}
 }
 

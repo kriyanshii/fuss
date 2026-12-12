@@ -51,3 +51,7 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 | `target.log`, `node_<id>.log` | Combined trial output, and one file per node when the trial wrote node logs. |
 
 `triage.json` `replay_command` is `fuss -replay-bundle .`, run from the bundle directory. A `PASS` bundle has no `triage.json`.
+
+### Replay
+
+`-replay-bundle` replays the nemesis schedule recorded in `nemesis_events.json`. `actionForReplay` applies the saved node indices for `power_cut`, `pause_node`, and every other targeted action. It does not re-read `node_file` for `target: leader`. A target with non-deterministic leader election can diverge on replay unless the initial leader is stabilized before the schedule runs.

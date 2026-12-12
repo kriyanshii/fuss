@@ -532,7 +532,11 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 	}
 	emit(summary)
 	if bundleRun.want != nil {
-		printReplayReport(bundleRun.want, bundleRun.got, bundleRun.pinNode)
+		report := os.Stdout
+		if jsonOut {
+			report = os.Stderr
+		}
+		printReplayReport(report, bundleRun.want, bundleRun.got, bundleRun.pinNode)
 		if bundleRun.got == nil {
 			return exitSetup
 		}

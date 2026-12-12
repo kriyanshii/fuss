@@ -72,7 +72,7 @@ func observeProperties(tallies []propertyTally, outcomes []PropertyOutcome) {
 func unmetSometimes(tallies []propertyTally, calibration bool) []propertyTally {
 	var out []propertyTally
 	for _, t := range tallies {
-		if t.Kind != "sometimes" || t.Trials == 0 {
+		if t.Kind != "sometimes" {
 			continue
 		}
 		ok, skipped := t.passed(calibration)

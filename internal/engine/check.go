@@ -114,9 +114,6 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 			evidence++
 		}
 	}
-	if evidence == 0 {
-		evidence = 1
-	}
 	return CheckResult{Verdict: verdict, Reason: reason, Problems: problems, Evidence: evidence, Summary: summary}, html
 }
 
@@ -536,8 +533,9 @@ func (y *YAMLAdapter) finishCheck(t *BaseTrial, base CheckResult) CheckResult {
 	t.Data()["properties"] = outcomes
 	var result CheckResult
 	switch {
-	case base.Verdict == "UNAVAILABLE" && (prop.Verdict == "NONLINEARIZABLE" || prop.Verdict == "LOST WRITE" ||
-		(prop.Verdict == "FAIL" && strings.HasPrefix(prop.Reason, "bank_"))):
+	// Safety failures outrank both liveness (UNAVAILABLE) and an
+	// inconclusive trial (UNKNOWN, including nodes_not_ready).
+	case (base.Verdict == "UNAVAILABLE" || base.Verdict == "UNKNOWN") && verdictRank(prop.Verdict) >= verdictRank("FAIL"):
 		result = prop
 		result.Problems = append(result.Problems, base.Problems...)
 	case base.Verdict != "" && base.Verdict != "PASS":
@@ -557,18 +555,12 @@ func (y *YAMLAdapter) finishCheck(t *BaseTrial, base CheckResult) CheckResult {
 }
 
 // applyWorkloadAcks replaces the placeholder evidence on a workload trial
-// with the number of completed ok operations. A PASS with no ok operations
-// keeps its evidence so an empty count does not become UNKNOWN. Rule checks
-// without a history log are left alone.
+// with the number of completed ok operations. Zero ok operations stay at
+// evidence 0 so verdictFromCheck turns a vacuous PASS into UNKNOWN. Rule
+// checks without a history log are left alone.
 func applyWorkloadAcks(t *BaseTrial, cr CheckResult) CheckResult {
 	n, ok := okOpCount(t)
 	if !ok {
-		return cr
-	}
-	if n == 0 && (cr.Verdict == "PASS" || cr.Verdict == "") {
-		if cr.Evidence < 1 {
-			cr.Evidence = 1
-		}
 		return cr
 	}
 	cr.Evidence = n

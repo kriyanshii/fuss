@@ -47,8 +47,11 @@ write_leader() {
 # Followers answer GET with TRY <leader>. A nil GET is the leader, because
 # follower reads stay closed. CLUSTERDOWN is not a leader answer. The file
 # is outside every data directory. This process is started in its own session.
+# The launcher execs into IceFireDB, so parent_pid is that process. The loop
+# stops within one 0.2s sleep after it exits.
 poll_leader() {
-  while true; do
+  parent_pid=$1
+  while kill -0 "$parent_pid" 2>/dev/null; do
     status=0
     reply=$(limited_redis --raw -h "$(host_of "$advertise")" -p "$(port_of "$advertise")" GET fuss-barrier 2>/dev/null) || status=$?
     if [ "$status" -ne 0 ]; then
@@ -89,7 +92,8 @@ if [ "${1:-}" = --poll ]; then
   addr0=$5
   addr1=$6
   addr2=$7
-  poll_leader
+  poll_leader "$8"
+  exit 0
 fi
 
 index=$1
@@ -141,10 +145,10 @@ find_leader() {
   return 1
 }
 
-# Own session, so a power_cut of the node process group does not leave this
-# poller or its redis-cli as an unreaped zombie in that group.
+# Own session, so a power_cut of the node process group does not kill this
+# poller with the node. It exits on its own once the exec'd process is gone.
 perl -MPOSIX -e 'POSIX::setsid(); exec @ARGV or die $!' \
-  /bin/sh "$0" --poll "$index" "$trial_dir" "$advertise" "$addr0" "$addr1" "$addr2" \
+  /bin/sh "$0" --poll "$index" "$trial_dir" "$advertise" "$addr0" "$addr1" "$addr2" "$$" \
   >/dev/null 2>&1 &
 
 set -- -a "127.0.0.1:$port" --advertise "$advertise" -n "$((index + 1))" -d "$data_dir" \

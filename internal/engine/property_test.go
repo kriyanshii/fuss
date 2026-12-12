@@ -199,6 +199,12 @@ func TestUnmetSometimesCalibration(t *testing.T) {
 	if unmetSometimes(info, false) != nil {
 		t.Fatal("min_hits met")
 	}
+	none := []propertyTally{{
+		Name: "saw_info", Kind: "sometimes", MinHits: 1, Hits: 0, Trials: 0,
+	}}
+	if got := unmetSometimes(none, false); len(got) != 1 || got[0].Name != "saw_info" {
+		t.Fatalf("zero trials should be unmet: %+v", got)
+	}
 	always := propertyTally{Name: "lin", Kind: "always", Hits: 2, Trials: 2}
 	if ok, _ := always.passed(false); !ok {
 		t.Fatal("always passed")

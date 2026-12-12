@@ -127,7 +127,12 @@ func TestPorcupineIllegalWritesHTML(t *testing.T) {
 }
 
 func TestPorcupineTimeoutKeepsHTML(t *testing.T) {
-	ops := make([]OpRecord, 0, 18)
+	// One completed put keeps the history eligible for Porcupine. The
+	// overlapping info writes are what can blow the timeout.
+	ops := []OpRecord{{
+		Process: 0, Op: OpPut, Key: "other", Value: "seed",
+		CallNS: 0, ReturnNS: 1, Status: StatusOK,
+	}}
 	for i := 0; i < 18; i++ {
 		ops = append(ops, OpRecord{
 			Process:  i + 1,
@@ -203,8 +208,39 @@ func TestCheckSetInfoPutAfterAck(t *testing.T) {
 		{Op: OpPut, Key: "k", Value: "v2", CallNS: 1, ReturnNS: 8, Status: StatusInfo},
 		{Op: OpPut, Key: "k", Value: "v1", CallNS: 10, ReturnNS: 20, Status: StatusOK},
 	}
-	if kind, reason := CheckSet(early, []Observation{{Key: "k", Value: "v2", Status: StatusOK}}); kind != "fail" {
-		t.Fatalf("info finished before ack started: %s %s", kind, reason)
+	if kind, reason := CheckSet(early, []Observation{{Key: "k", Value: "v2", Status: StatusOK}}); kind != "pass" {
+		t.Fatalf("info write stays open until the end of history: %s %s", kind, reason)
+	}
+}
+
+func TestCheckPorcupineInfoOnlyIsEmpty(t *testing.T) {
+	ops := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "k", Value: "v1", CallNS: 1, ReturnNS: 2, Status: StatusInfo},
+		{Process: 2, Op: OpGet, Key: "k", Value: "v1", CallNS: 3, ReturnNS: 4, Status: StatusInfo},
+	}
+	if got := CheckPorcupine(ops, time.Second); got.Kind != PorcupineEmpty {
+		t.Fatalf("info-only history: %s, want empty", got.Kind)
+	}
+	if got := CheckPorcupine(nil, time.Second); got.Kind != PorcupineEmpty {
+		t.Fatalf("nil history: %s", got.Kind)
+	}
+}
+
+func TestCheckSetEarlierInfoWriteCanOverwrite(t *testing.T) {
+	// A timed-out put stays open until the end of the history, so an
+	// earlier info put(k, v1) can linearize after a later ok put(k, v2).
+	ops := []OpRecord{
+		{Op: OpPut, Key: "k", Value: "v1", CallNS: 1, ReturnNS: 5, Status: StatusInfo},
+		{Op: OpPut, Key: "k", Value: "v2", CallNS: 10, ReturnNS: 20, Status: StatusOK},
+	}
+	if kind, reason := CheckSet(ops, []Observation{{Key: "k", Value: "v1", Status: StatusOK}}); kind != "pass" {
+		t.Fatalf("earlier info put: %s %s", kind, reason)
+	}
+	if kind, reason := CheckSet(ops, []Observation{{Key: "k", Value: "v2", Status: StatusOK}}); kind != "pass" {
+		t.Fatalf("acked value: %s %s", kind, reason)
+	}
+	if kind, reason := CheckSet(ops, []Observation{{Key: "k", Value: "other", Status: StatusOK}}); kind != "fail" {
+		t.Fatalf("unexplained value: %s %s", kind, reason)
 	}
 }
 

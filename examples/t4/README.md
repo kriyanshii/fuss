@@ -34,15 +34,16 @@ The leader file is written from each node's metrics HTTP endpoint. No file under
 
 ```sh
 go build -o /tmp/fuss-t4-s3 examples/t4/s3handler/main.go
-T4_LEADER_FILE=/tmp/fuss-t4-leader_node /tmp/fuss-t4-s3 -listen 127.0.0.1:19090
+T4_LEADER_FILE=/tmp/fuss-t4-leader_node /tmp/fuss-t4-s3 -listen 127.0.0.1:19090 >/tmp/fuss-t4-s3.log 2>&1 &
 
 mkdir -p /tmp/fuss-t4-leader-wipe-failed
 T4_WIPE_ON_RESTART=1 \
+T4_FOLLOWER_START_DELAY_SEC=1 \
 T4_LEADER_WATCH_INTERVAL_SEC=5 \
 T4_CHECKPOINT_ENTRIES=25 \
-./fuss \
+/tmp/fuss-t4-runner \
   -target-config examples/t4/t4-leader-wipe-mode-b.yaml \
-  -target /usr/local/bin/t4 \
+  -target /tmp/fuss-t4-host \
   -n 5 \
   -seed 1 \
   -save-failed-bundle /tmp/fuss-t4-leader-wipe-failed \
@@ -54,17 +55,17 @@ This needs Linux, `/dev/fuse`, and `fusermount3` or `fusermount` for the power-c
 ```sh
 mkdir -p /tmp/fuss-t4-recovery-failed
 
-T4_WIPE_ON_RESTART=0 ./fuss \
+T4_WIPE_ON_RESTART=0 /tmp/fuss-t4-runner \
   -target-config examples/t4/t4-s3-wal-recovery.yaml \
-  -target /usr/local/bin/t4 \
+  -target /tmp/fuss-t4-host \
   -n 10 \
   -seed 1 \
   -save-failed-bundle /tmp/fuss-t4-recovery-failed \
   -json
 
-T4_WIPE_ON_RESTART=1 ./fuss \
+T4_WIPE_ON_RESTART=1 /tmp/fuss-t4-runner \
   -target-config examples/t4/t4-s3-wal-recovery.yaml \
-  -target /usr/local/bin/t4 \
+  -target /tmp/fuss-t4-host \
   -n 10 \
   -seed 1 \
   -save-failed-bundle /tmp/fuss-t4-recovery-failed \
@@ -126,7 +127,7 @@ pgrep -fl '^/tmp/fuss-t4-host run '  # Expect no matches (exit 1).
 
 These commands target an arm64 Linux Docker daemon. Use amd64 for an
 x86-64 daemon. The runtime image needs fusermount3 and /dev/fuse. The
-following builds a runner with etcdctl and procps. The container shares
+following builds a runner with etcdctl, procps, curl, and python3. The container shares
 the emulator's loopback network and keeps its writable files on Linux.
 
 ```sh
@@ -138,7 +139,7 @@ cp -R examples/t4 "$stage/examples/"
 docker build -t fuss-t4-check:local -f - "$stage" <<'DOCKER'
 FROM registry.k8s.io/etcd:3.6.5-0 AS client
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends fuse3 procps
+RUN apt-get update && apt-get install -y --no-install-recommends fuse3 procps curl python3
 COPY --from=client /usr/local/bin/etcdctl /usr/local/bin/
 COPY fuss t4 /usr/local/bin/
 WORKDIR /work
@@ -162,7 +163,7 @@ cut_check() {
   docker exec fuss-t4-check sh -c '
     name=$1
     status=0
-    fuss -target /usr/local/bin/t4 -target-config "examples/t4/$name.yaml" \
+    /usr/local/bin/fuss -target /usr/local/bin/t4 -target-config "examples/t4/$name.yaml" \
       -seed 1 -n 3 -jobs 1 -json -save-failed-bundle "/results/$name-bundles" \
       > "/results/$name.jsonl" || status=$?
     cat "/results/$name.jsonl"

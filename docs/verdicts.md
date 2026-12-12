@@ -31,7 +31,7 @@ The engine also uses the reason codes below internally. For a command-based chec
 | Engine reason | When it applies |
 | --- | --- |
 | `porcupine_timeout` | Porcupine reached its configured time limit. A saved bundle can still contain `porcupine.html`. |
-| `empty_history` | The recorded history contained no `ok` or `info` operations for Porcupine to check. |
+| `empty_history` | The recorded history contained no `ok` operations for Porcupine to check. `info` operations alone are not a completed history. |
 | `read_back` | The `set` check lacked a definitive read-back for at least one acknowledged key. |
 | `eventually_available` | The quiet window was inverted. Missing a configured threshold in a valid window yields `UNAVAILABLE`. |
 | `no_history` | A check that requires a workload history ran without a recorded history. |
@@ -43,9 +43,9 @@ The engine also uses the reason codes below internally. For a command-based chec
 
 When declared properties disagree, Fuss selects the highest-ranked failing verdict.
 
-`NONLINEARIZABLE` > `LOST WRITE` > `UNAVAILABLE` > `FAIL` > `UNKNOWN`
+`NONLINEARIZABLE` > `LOST WRITE` > `FAIL` > `UNAVAILABLE` > `UNKNOWN`
 
-A non-`PASS` result from the base scenario check takes precedence over the declared properties. A YAML rule list uses the first matching rule.
+A property verdict at `FAIL` or above overrides a base `UNAVAILABLE` or `UNKNOWN`, including `nodes_not_ready`. Any other non-`PASS` base verdict stays. A YAML rule list uses the first matching rule.
 
 ## UNMET_SOMETIMES
 

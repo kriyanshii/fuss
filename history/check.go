@@ -123,8 +123,19 @@ type reg struct {
 // status fail is omitted: the server rejected the call before it could take
 // effect. status info keeps its call time and has its return extended to the
 // end of the history, because a client timeout is not the moment the write
-// landed or was abandoned.
+// landed or was abandoned. A history with no status ok operation is empty,
+// even when status info operations are present: those calls never completed,
+// so a pass would be vacuous.
 func CheckPorcupine(ops []OpRecord, timeout time.Duration) PorcupineReport {
+	ok := 0
+	for _, op := range ops {
+		if op.Status == StatusOK {
+			ok++
+		}
+	}
+	if ok == 0 {
+		return PorcupineReport{Kind: PorcupineEmpty}
+	}
 	pop := porcupineOps(ops)
 	if len(pop) == 0 {
 		return PorcupineReport{Kind: PorcupineEmpty}
@@ -465,9 +476,10 @@ func LatestOK(ops []OpRecord) map[string]OpRecord {
 }
 
 // CheckSet fails when a definitive read-back does not show the latest
-// acknowledged value. An info write that returned after that write
-// started may have committed over it. An older value, or an absent read,
-// is still a lost write: an info write does not delete.
+// acknowledged value. A status info write may have committed any time from
+// its call until the end of the history, so it can replace that value even
+// when its recorded return is earlier. An older acknowledged value, or an
+// absent read, is still a lost write: an info write does not delete.
 func CheckSet(ops []OpRecord, obs []Observation) (kind, reason string) {
 	latest := LatestOK(ops)
 	if len(latest) == 0 {
@@ -489,7 +501,7 @@ func CheckSet(ops []OpRecord, obs []Observation) (kind, reason string) {
 			seen[ob.Key] = true
 			continue
 		}
-		if infoCouldOverwrite(ops, ob.Key, ob.Value, lw) {
+		if infoCouldOverwrite(ops, ob.Key, ob.Value) {
 			seen[ob.Key] = true
 			continue
 		}
@@ -503,11 +515,12 @@ func CheckSet(ops []OpRecord, obs []Observation) (kind, reason string) {
 	return "pass", ""
 }
 
-// infoCouldOverwrite reports whether an indeterminate write of value
-// returned after the latest acknowledged write of key started. That call
-// may have committed and replaced the acknowledged value. An info write
-// that finished before the acknowledged write started cannot.
-func infoCouldOverwrite(ops []OpRecord, key, value string, latest OpRecord) bool {
+// infoCouldOverwrite reports whether an indeterminate write of value on key
+// can linearize after the latest acknowledged write started. A status info
+// write's possible commit interval runs from its call to the end of the
+// history, matching CheckPorcupine, so the recorded return time does not
+// limit it.
+func infoCouldOverwrite(ops []OpRecord, key, value string) bool {
 	for _, op := range ops {
 		if op.Key != key || op.Status != StatusInfo {
 			continue
@@ -515,7 +528,7 @@ func infoCouldOverwrite(ops []OpRecord, key, value string, latest OpRecord) bool
 		if !isWriteOp(op.Op) {
 			continue
 		}
-		if op.Value == value && op.ReturnNS > latest.CallNS {
+		if op.Value == value {
 			return true
 		}
 	}

@@ -145,7 +145,7 @@ func TestCheckSetVersionedCAS(t *testing.T) {
 		{Op: OpVCas, Key: "k", Value: "rejected", CallNS: 6, ReturnNS: 7, Status: StatusFail},
 	}
 	for _, tc := range []struct{ value, want string }{
-		{"latest", "pass"}, {"uncertain", "pass"}, {"early", "fail"}, {"rejected", "fail"},
+		{"latest", "pass"}, {"uncertain", "pass"}, {"early", "pass"}, {"rejected", "fail"},
 	} {
 		if got, reason := CheckSet(ops, []Observation{{Key: "k", Value: tc.value, Status: StatusOK}}); got != tc.want {
 			t.Errorf("value %q: %s (%s), want %s", tc.value, got, reason, tc.want)

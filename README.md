@@ -72,7 +72,7 @@ The hraftd counts come from a five-seed sweep. In the `rqlite-http.yaml` trial, 
 
 ## Trophy Case
 
-IceFireDB met the 10/10 `-replay-bundle` bar. Netsy is the other filed bug kept beside it. A finding that does not replay 10 of 10 stays out of this table.
+The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. [netsy#12](https://github.com/netsy-dev/netsy/issues/12) was filed before bundle replay existed and has no recorded replay count, so it stays in this table without one. A later finding that does not replay 10 of 10 stays out.
 
 | Target | Scenario | What it showed |
 | --- | --- | --- |
@@ -81,7 +81,7 @@ IceFireDB met the 10/10 `-replay-bundle` bar. Netsy is the other filed bug kept 
 
 ## Other upstream reports
 
-[t4 v1.7.0](https://github.com/t4db/t4) leader disk loss is not in the Trophy Case. Replay diverged. The write-up is [notes/t4-leader-wipe-findings.md](notes/t4-leader-wipe-findings.md), filed as [t4#484](https://github.com/t4db/t4/issues/484).
+[t4 v1.7.0](https://github.com/t4db/t4) leader disk loss is not in the Trophy Case. Replay diverged at 6/10. The write-up is [notes/t4-leader-wipe-findings.md](notes/t4-leader-wipe-findings.md), filed as [t4#484](https://github.com/t4db/t4/issues/484).
 
 ## Found in the wild
 
@@ -99,6 +99,7 @@ Network actions affect TCP traffic routed through Fuss proxies. Enable `topology
 | --- | --- |
 | `isolate_node` | Faults the peer links to and from one node, as selected by `direction`. |
 | `isolate_client` | Faults the client proxy for one node and leaves its peer links up. |
+| `isolate_object_store` | Faults one node's proxy in front of `topology.object_store.upstream`. Peer links and client links stay up. |
 | `partition_halves` | Splits the nodes into a seeded minority and the remaining nodes, then faults peer links between the groups. |
 | `cut_link` | Faults the selected peer paths between `from` and `to`. Other peer and client links stay up. Use `per_pair` or `per_node_owned` for pair selection. |
 | `heal_all` | Restores healthy forwarding on all peer and client proxies. Healing closes sockets that discarded bytes during a blackhole. |
@@ -298,7 +299,7 @@ Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill r
 Install needs Go 1.27.2 or newer.
 
 ```bash
-go install github.com/kriyanshii/fuss@v0.9.2
+go install github.com/kriyanshii/fuss@v1.0.0
 ```
 
 Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
@@ -342,10 +343,10 @@ Do not write into the target's data dir. Fuss does not. The demo server is
 
 ## In CI
 
-Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v0.9.2` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
+Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v1.0.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
 
 ```yaml
-    - uses: kriyanshii/fuss@v0.9.2
+    - uses: kriyanshii/fuss@v1.0.0
       with:
         config: path/to/your.yaml
         target: ./your-binary

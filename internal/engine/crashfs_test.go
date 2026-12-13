@@ -290,13 +290,15 @@ type fakeCrashFS struct {
 	cutOpts []crashfs.CutOptions
 }
 
-func (f *fakeCrashFS) Freeze()   { f.calls = append(f.calls, "freeze") }
-func (f *fakeCrashFS) Unfreeze() { f.calls = append(f.calls, "unfreeze") }
+func (f *fakeCrashFS) Unmount() error { return nil }
+func (f *fakeCrashFS) Remount() error { return nil }
+func (f *fakeCrashFS) Freeze()        { f.calls = append(f.calls, "freeze") }
+func (f *fakeCrashFS) Unfreeze()      { f.calls = append(f.calls, "unfreeze") }
 func (f *fakeCrashFS) DropDirty() crashfs.DropStats {
 	f.calls = append(f.calls, "drop")
 	return crashfs.DropStats{}
 }
-func (f *fakeCrashFS) PowerCut(opts crashfs.CutOptions) crashfs.DropStats {
+func (f *fakeCrashFS) Rollback(opts crashfs.CutOptions) crashfs.DropStats {
 	f.cutOpts = append(f.cutOpts, opts)
 	return f.DropDirty()
 }
@@ -611,7 +613,7 @@ func TestPowerCutScopeSummaryAndSometimes(t *testing.T) {
 	}
 }
 
-func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
+func TestPowerCutDrainErrorFencesFailedNode(t *testing.T) {
 	origDrain := waitProcessGroupGoneFn
 	t.Cleanup(func() { waitProcessGroupGoneFn = origDrain })
 
@@ -635,7 +637,7 @@ func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
 		return n
 	}
 
-	t.Run("single node post-SIGKILL drain timeout still unfreezes and restarts", func(t *testing.T) {
+	t.Run("single node drain timeout fences restart", func(t *testing.T) {
 		y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{CrashFS: true, StopGrace: "20ms"}}}
 		fake := &fakeCrashFS{}
 		rt := &topologyRuntime{
@@ -644,28 +646,36 @@ func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
 		}
 		rt.Nodes[0] = spawnNode(y, rt, 0)
 		oldPID := rt.Nodes[0].PID
-		t.Cleanup(func() { _ = y.stopTopology(rt) })
+		t.Cleanup(func() {
+			if err := y.stopTopology(rt); err != nil {
+				t.Error(err)
+			}
+		})
 
 		waitProcessGroupGoneFn = func(pid int, _ time.Duration) error {
 			return fmt.Errorf("process group %d still alive after SIGKILL", pid)
 		}
 
 		detail := y.powerCutNodes(rt, []int{0}, 0, crashfs.CutOptions{})
+		if rt.Nemesis.AbortReason == "" || faultActionFired([]NemesisEvent{{Action: "power_cut", Targets: []string{"node_0"}, Details: detail}}, "power_cut") {
+			t.Fatalf("failed cut counted: %s", detail)
+		}
 		if !strings.Contains(detail, "error=process group") {
 			t.Fatalf("detail = %q; want drain error", detail)
 		}
-		if !slices.Equal(fake.calls, []string{"freeze", "unfreeze"}) {
-			t.Fatalf("mount calls = %v; want [freeze unfreeze]", fake.calls)
+		if !slices.Equal(fake.calls, []string{"freeze"}) {
+			t.Fatalf("mount calls = %v; want [freeze]", fake.calls)
 		}
 		rt.mu.Lock()
 		dead, newPID := rt.Nodes[0].dead, rt.Nodes[0].PID
 		rt.mu.Unlock()
-		if dead || newPID == 0 || newPID == oldPID {
-			t.Fatalf("node 0 stranded after drain timeout: dead=%t oldPID=%d newPID=%d", dead, oldPID, newPID)
+		verifyIncompleteCut(t, y, rt)
+		if !dead || newPID != oldPID {
+			t.Fatalf("node 0 restarted after drain timeout: dead=%t oldPID=%d newPID=%d", dead, oldPID, newPID)
 		}
 	})
 
-	t.Run("multi-node partial drain timeout restarts every killed node", func(t *testing.T) {
+	t.Run("partial drain failure fences only the affected node", func(t *testing.T) {
 		y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{CrashFS: true, StopGrace: "20ms"}}}
 		m0, m1 := &fakeCrashFS{}, &fakeCrashFS{}
 		rt := &topologyRuntime{
@@ -675,7 +685,11 @@ func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
 		rt.Nodes[0] = spawnNode(y, rt, 0)
 		rt.Nodes[1] = spawnNode(y, rt, 1)
 		old0, old1 := rt.Nodes[0].PID, rt.Nodes[1].PID
-		t.Cleanup(func() { _ = y.stopTopology(rt) })
+		t.Cleanup(func() {
+			if err := y.stopTopology(rt); err != nil {
+				t.Error(err)
+			}
+		})
 
 		var mu sync.Mutex
 		failPID := old1
@@ -690,14 +704,17 @@ func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
 		}
 
 		detail := y.powerCutNodes(rt, []int{0, 1}, 0, crashfs.CutOptions{})
+		if rt.Nemesis.AbortReason == "" || faultActionFired([]NemesisEvent{{Action: "power_cut", Targets: []string{"node_0"}, Details: detail}}, "power_cut") {
+			t.Fatalf("failed cut counted: %s", detail)
+		}
 		if !strings.Contains(detail, "error=process group") {
 			t.Fatalf("partial multi-node detail = %q; want surfaced drain error", detail)
 		}
 		if !slices.Equal(m0.calls, []string{"freeze", "drop", "unfreeze"}) {
 			t.Fatalf("m0 calls = %v; want [freeze drop unfreeze]", m0.calls)
 		}
-		if !slices.Equal(m1.calls, []string{"freeze", "unfreeze"}) {
-			t.Fatalf("m1 calls = %v; want [freeze unfreeze]", m1.calls)
+		if !slices.Equal(m1.calls, []string{"freeze"}) {
+			t.Fatalf("m1 calls = %v; want [freeze]", m1.calls)
 		}
 		rt.mu.Lock()
 		d0, p0 := rt.Nodes[0].dead, rt.Nodes[0].PID
@@ -706,8 +723,9 @@ func TestPowerCutNodesRestartsAfterPostSIGKILLDrainError(t *testing.T) {
 		if d0 || p0 == 0 || p0 == old0 {
 			t.Fatalf("node 0 did not restart: dead=%t old=%d new=%d", d0, old0, p0)
 		}
-		if d1 || p1 == 0 || p1 == old1 {
-			t.Fatalf("node 1 stranded after drain timeout: dead=%t old=%d new=%d", d1, old1, p1)
+		verifyIncompleteCut(t, y, rt)
+		if !d1 || p1 != old1 {
+			t.Fatalf("node 1 restarted after drain timeout: dead=%t old=%d new=%d", d1, old1, p1)
 		}
 	})
 }
@@ -880,5 +898,152 @@ func TestPowerCutPartialFailureReporting(t *testing.T) {
 				t.Fatalf("summary included unexecuted power_cut:\n%s", cr.Summary)
 			}
 		}
+	})
+}
+
+// Run final adjudication on a ready topology with an active nemesis. It
+// must surface the drain failure even without a sometimes property.
+func verifyIncompleteCut(t *testing.T, y *YAMLAdapter, rt *topologyRuntime) {
+	t.Helper()
+	y.cfg.Nemesis.Actions = []yamlNemesisAction{{Type: "power_cut"}}
+	rt.AllReady = true
+	trial := NewBaseTrial(1, t.TempDir(), "", "")
+	trial.Data()["topology"] = rt
+	got := y.CheckNamed(trial, true, "")
+	if got.Verdict != "UNKNOWN" || !strings.Contains(got.Reason, "incomplete power cut") {
+		t.Fatalf("incomplete cut verdict: %+v", got)
+	}
+	if !rt.Stopped || rt.stopErr != nil {
+		t.Fatalf("teardown: stopped=%t err=%v", rt.Stopped, rt.stopErr)
+	}
+}
+
+type orderedCrashFS struct {
+	id         int
+	log        *[]string
+	unmountErr error
+	remountErr error
+}
+
+func (f *orderedCrashFS) record(op string) {
+	*f.log = append(*f.log, fmt.Sprintf("%d:%s", f.id, op))
+}
+func (f *orderedCrashFS) Freeze() { f.record("freeze") }
+func (f *orderedCrashFS) Unmount() error {
+	f.record("unmount")
+	return f.unmountErr
+}
+func (f *orderedCrashFS) Rollback(crashfs.CutOptions) crashfs.DropStats {
+	f.record("rollback")
+	return crashfs.DropStats{Files: 1, Bytes: 4096}
+}
+func (f *orderedCrashFS) Remount() error {
+	f.record("remount")
+	return f.remountErr
+}
+func (f *orderedCrashFS) Unfreeze()    { f.record("unfreeze") }
+func (f *orderedCrashFS) Close() error { f.record("close"); return nil }
+
+func TestPowerCutFiveStepLifecycleAndMountErrors(t *testing.T) {
+	spawn := func(y *YAMLAdapter, rt *topologyRuntime, idx int) *topologyNode {
+		t.Helper()
+		cmd := exec.Command("/bin/sleep", "60")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		n := &topologyNode{
+			Index: idx, PID: cmd.Process.Pid, DataDir: t.TempDir(),
+			cmd: cmd, waitDone: done, args: []string{"/bin/sleep", "60"},
+		}
+		go y.watchCmd(rt, n, cmd, done, n.PID)
+		return n
+	}
+
+	t.Run("strict five-step phase ordering across multi-node cut", func(t *testing.T) {
+		y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{CrashFS: true, StopGrace: "20ms"}}}
+		var log []string
+		m0 := &orderedCrashFS{id: 0, log: &log}
+		m1 := &orderedCrashFS{id: 1, log: &log}
+		rt := &topologyRuntime{Nodes: make([]*topologyNode, 2), crashMounts: []nodeCrashFS{m0, m1}}
+		rt.Nodes[0] = spawn(y, rt, 0)
+		rt.Nodes[1] = spawn(y, rt, 1)
+		t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+		// Pass unsorted duplicate indices; Freeze/Unmount/Rollback/Remount/Unfreeze
+		// must execute in deterministic sorted node order across all phases.
+		detail := y.powerCutNodes(rt, []int{1, 0, 1}, 0, crashfs.CutOptions{})
+		if strings.Contains(detail, "error=") || strings.Contains(detail, "cut_incomplete") {
+			t.Fatalf("unexpected cut failure: %s", detail)
+		}
+		want := []string{
+			"0:freeze", "1:freeze",
+			"0:unmount", "1:unmount",
+			"0:rollback", "1:rollback",
+			"0:remount", "1:remount",
+			"0:unfreeze", "1:unfreeze",
+		}
+		if !slices.Equal(log, want) {
+			t.Fatalf("phase order = %v; want %v", log, want)
+		}
+	})
+
+	t.Run("unmount EBUSY skips rollback remount and restart", func(t *testing.T) {
+		y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{CrashFS: true, StopGrace: "20ms"}}}
+		var log []string
+		m0 := &orderedCrashFS{id: 0, log: &log, unmountErr: syscall.EBUSY}
+		rt := &topologyRuntime{Nodes: make([]*topologyNode, 1), crashMounts: []nodeCrashFS{m0}}
+		rt.Nodes[0] = spawn(y, rt, 0)
+		oldPID := rt.Nodes[0].PID
+		t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+		detail := y.powerCutNodes(rt, []int{0}, 0, crashfs.CutOptions{})
+		if !strings.Contains(detail, "cut_incomplete=true") || !strings.Contains(detail, "node 0 unmount") {
+			t.Fatalf("unmount error detail = %q", detail)
+		}
+		if faultActionFired([]NemesisEvent{{Action: "power_cut", Targets: []string{"node_0"}, Details: detail}}, "power_cut") {
+			t.Fatalf("incomplete unmount cut satisfied sometimes: %q", detail)
+		}
+		want := []string{"0:freeze", "0:unmount"}
+		if !slices.Equal(log, want) {
+			t.Fatalf("calls = %v; want %v", log, want)
+		}
+		rt.mu.Lock()
+		dead, pid := rt.Nodes[0].dead, rt.Nodes[0].PID
+		rt.mu.Unlock()
+		if !dead || pid != oldPID {
+			t.Fatalf("node restarted after failed unmount: dead=%t old=%d new=%d", dead, oldPID, pid)
+		}
+		verifyIncompleteCut(t, y, rt)
+	})
+
+	t.Run("remount failure skips unfreeze and restart", func(t *testing.T) {
+		y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{CrashFS: true, StopGrace: "20ms"}}}
+		var log []string
+		m0 := &orderedCrashFS{id: 0, log: &log, remountErr: errors.New("fuse unavailable")}
+		rt := &topologyRuntime{Nodes: make([]*topologyNode, 1), crashMounts: []nodeCrashFS{m0}}
+		rt.Nodes[0] = spawn(y, rt, 0)
+		oldPID := rt.Nodes[0].PID
+		t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+		detail := y.powerCutNodes(rt, []int{0}, 0, crashfs.CutOptions{})
+		if !strings.Contains(detail, "cut_incomplete=true") || !strings.Contains(detail, "node 0 remount") {
+			t.Fatalf("remount error detail = %q", detail)
+		}
+		if faultActionFired([]NemesisEvent{{Action: "power_cut", Targets: []string{"node_0"}, Details: detail}}, "power_cut") {
+			t.Fatalf("incomplete remount cut satisfied sometimes: %q", detail)
+		}
+		want := []string{"0:freeze", "0:unmount", "0:rollback", "0:remount"}
+		if !slices.Equal(log, want) {
+			t.Fatalf("calls = %v; want %v", log, want)
+		}
+		rt.mu.Lock()
+		dead, pid := rt.Nodes[0].dead, rt.Nodes[0].PID
+		rt.mu.Unlock()
+		if !dead || pid != oldPID {
+			t.Fatalf("node restarted after failed remount: dead=%t old=%d new=%d", dead, oldPID, pid)
+		}
+		verifyIncompleteCut(t, y, rt)
 	})
 }

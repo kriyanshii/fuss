@@ -432,13 +432,13 @@ func TestPowerCutFreezesConcurrentTruncate(t *testing.T) {
 		}()
 	}
 
-	// Hold the storm until Freeze is active and power_cut finishes DropDirty.
-	// Use a wrapper around the real mount so we can stop the external test storm
-	// right before Unfreeze (simulating the killed node's process group being gone).
+	// Hold the storm until Freeze is active and killNode finishes draining.
+	// Stop the external test storm right before Unmount (simulating the killed
+	// node's process group being gone so strict unmount can proceed cleanly).
 	realMount := rt.crashMounts[0]
 	rt.crashMounts[0] = &freezeHookMount{
 		nodeCrashFS: realMount,
-		beforeUnfreeze: func() {
+		beforeUnmount: func() {
 			stopStorm.Store(true)
 			wg.Wait()
 		},
@@ -461,14 +461,14 @@ func TestPowerCutFreezesConcurrentTruncate(t *testing.T) {
 
 type freezeHookMount struct {
 	nodeCrashFS
-	beforeUnfreeze func()
+	beforeUnmount func()
 }
 
-func (m *freezeHookMount) Unfreeze() {
-	if m.beforeUnfreeze != nil {
-		m.beforeUnfreeze()
+func (m *freezeHookMount) Unmount() error {
+	if m.beforeUnmount != nil {
+		m.beforeUnmount()
 	}
-	m.nodeCrashFS.Unfreeze()
+	return m.nodeCrashFS.Unmount()
 }
 
 func TestPowerCutScopeMajorityAndAllWithShrink(t *testing.T) {

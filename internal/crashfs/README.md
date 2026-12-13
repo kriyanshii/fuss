@@ -50,19 +50,32 @@ removes it. When a tear happens, the event reports `torn_files` and
 `dropped_dir_ops`. `torn_bytes` is the prefix that was persisted.
 `dropped_bytes` is the discarded tail and any fully dropped files.
 
-The FUSE mount opens files with `FOPEN_DIRECT_IO` and disables
-`CAP_DIRECT_IO_ALLOW_MMAP` so the kernel cannot serve stale page-cache data
-after a simulated cut. Use ordinary read/write I/O on the mount: `MAP_SHARED`
-`mmap` (used by `bbolt`, LMDB, and similar memory-mapped engines) fails with
-`ENODEV` (`no such device`), and in-kernel file copies and file allocation
-operations are unsupported. For engines with a separate WAL flag, place the
-WAL on the `crashfs` mount and keep the `mmap`-backed database directory
-outside it (for example, on `etcd`):
+Crashfs uses Linux FUSE cached write-through I/O. Shared mappings use the
+kernel page cache. Ordinary writes reach the FUSE server synchronously, where
+the existing volatile extent model applies. Entry, attribute and negative
+lookup timeouts are zero. The kernel handles local POSIX and flock locks.
+This supports bbolt and SQLite WAL on the same mount as their other files.
 
-```yaml
---data-dir "${dir}/etcd-data-${i}"
---wal-dir "${data_dir}/wal"
-```
+Each power cut has five phases across the target set:
+
+1. Freeze the target mounts in node order. New mutating requests receive EIO.
+2. Kill and drain the target process groups, releasing descriptors and mappings.
+3. Unmount the old FUSE sessions to discard their kernel cache and dentries.
+4. Roll back file extents and directory operations offline. Apply the recorded
+   per-node torn-write seed when enabled.
+5. Mount fresh sessions at the original paths before restarting eligible nodes.
+
+A busy mount is retried briefly. Failure to drain, unmount, roll back or
+remount leaves the affected node stopped and marks the cut incomplete.
+Teardown retains ownership of the current mount throughout.
+
+Dirty CPU stores that never reached FUSE disappear with the old kernel
+mapping and do not increment file or byte counters. Linux may submit mapped
+pages before an explicit sync, for example under memory pressure. Such
+writes enter the same volatile extent model as pwrite. Ordinary writes to
+bbolt and SQLite database and WAL files are accounted for there. The event
+fields are `dropped_files`, `dropped_bytes`, and `dropped_dir_ops`;
+`torn_files` and `torn_bytes` report any persisted prefix.
 
 Mounts are torn down after node process groups stop, including on trial
 errors, readiness timeouts, and handled interrupts. An uncatchable kill of

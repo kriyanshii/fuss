@@ -1341,6 +1341,17 @@ func formatPowerCutDetail(total crashfs.DropStats, restartStatus string, opts cr
 }
 
 func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay time.Duration, opts crashfs.CutOptions) string {
+	rt.cutMu.Lock()
+	defer rt.cutMu.Unlock()
+	rt.mu.Lock()
+	stopped := rt.Stopped
+	rt.mu.Unlock()
+	if stopped {
+		return "error=topology stopped"
+	}
+	indices = slices.Clone(indices)
+	slices.Sort(indices)
+	indices = slices.Compact(indices)
 	if len(indices) == 0 {
 		return "error=no running topology nodes"
 	}
@@ -1354,15 +1365,6 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 	for _, m := range mounts {
 		m.Freeze()
 	}
-	unfrozen := false
-	defer func() {
-		if !unfrozen {
-			for _, m := range mounts {
-				m.Unfreeze()
-			}
-		}
-	}()
-
 	gens := make([]int, len(indices))
 	errs := make([]error, len(indices))
 	if len(indices) == 1 {
@@ -1379,58 +1381,65 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 		wg.Wait()
 	}
 
-	killedCount := 0
-	var firstErr error
-	for _, err := range errs {
-		if err == nil {
-			killedCount++
-		} else if firstErr == nil {
-			firstErr = err
-		}
-	}
-
-	var total crashfs.DropStats
-	if killedCount > 0 {
-		rt.mu.Lock()
-		if rt.Stopped {
-			rt.mu.Unlock()
-			return "error=topology stopped"
-		}
-		for i, m := range mounts {
-			if errs[i] == nil {
-				nodeOpts := opts
-				if nodeOpts.TornWrites {
-					nodeOpts.Seed = tornWriteSeed(opts.Seed, indices[i])
-				}
-				st := m.PowerCut(nodeOpts)
-				total.Files += st.Files
-				total.Bytes += st.Bytes
-				total.DirOps += st.DirOps
-				total.TornFiles += st.TornFiles
-				total.TornBytes += st.TornBytes
-				total.RemovedInodes += st.RemovedInodes
-				if st.Err != nil && firstErr == nil {
-					firstErr = fmt.Errorf("node %d rollback: %w", indices[i], st.Err)
-				}
+	// End every old session before changing any backing directory.
+	for i, m := range mounts {
+		if errs[i] == nil {
+			if err := m.Unmount(); err != nil {
+				errs[i] = fmt.Errorf("node %d unmount: %w", indices[i], err)
 			}
 		}
-		rt.mu.Unlock()
 	}
-
-	for _, m := range mounts {
-		m.Unfreeze()
+	var total crashfs.DropStats
+	for i, m := range mounts {
+		if errs[i] != nil {
+			continue
+		}
+		nodeOpts := opts
+		if opts.TornWrites {
+			nodeOpts.Seed = tornWriteSeed(opts.Seed, indices[i])
+		}
+		st := m.Rollback(nodeOpts)
+		total.Files += st.Files
+		total.Bytes += st.Bytes
+		total.DirOps += st.DirOps
+		total.TornFiles += st.TornFiles
+		total.TornBytes += st.TornBytes
+		total.RemovedInodes += st.RemovedInodes
+		if st.Err != nil {
+			errs[i] = fmt.Errorf("node %d rollback: %w", indices[i], st.Err)
+		}
 	}
-	unfrozen = true
-
-	// Any node with gen > 0 already received SIGKILL and was marked dead,
-	// even if draining its process group timed out or errored. Schedule its
-	// restart after unfreezing so it is never left stranded.
+	for i, m := range mounts {
+		if errs[i] == nil {
+			if err := m.Remount(); err != nil {
+				errs[i] = fmt.Errorf("node %d remount: %w", indices[i], err)
+			}
+		}
+	}
+	var firstErr error
+	for i, m := range mounts {
+		if errs[i] == nil || gens[i] == 0 {
+			m.Unfreeze()
+		}
+		if errs[i] != nil {
+			if firstErr == nil {
+				firstErr = errs[i]
+			}
+			if gens[i] > 0 {
+				rt.mu.Lock()
+				n := rt.Nodes[indices[i]]
+				n.cutFailed = true
+				n.finishPowerCut()
+				rt.mu.Unlock()
+			}
+		}
+	}
 	restartStatus := "restarted"
 	if delay > 0 {
 		restartStatus = "restart_in=" + delay.String()
 	}
 	for i, idx := range indices {
-		if gens[i] <= 0 {
+		if gens[i] <= 0 || errs[i] != nil {
 			continue
 		}
 		res := y.scheduleNodeRestart(rt, idx, gens[i], delay)
@@ -1441,8 +1450,14 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 		}
 	}
 
-	if killedCount == 0 {
-		return "error=" + firstErr.Error()
+	if firstErr != nil {
+		rt.mu.Lock()
+		if rt.Nemesis == nil {
+			rt.Nemesis = &nemesisRun{}
+		}
+		rt.Nemesis.AbortReason = "incomplete power cut: " + firstErr.Error()
+		rt.mu.Unlock()
+		restartStatus = "cut_incomplete=true"
 	}
 	return formatPowerCutDetail(total, restartStatus, opts, firstErr)
 }

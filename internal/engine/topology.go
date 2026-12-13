@@ -41,6 +41,7 @@ type topologyNode struct {
 	paused       bool
 	restarting   bool
 	powerCutDone chan struct{}
+	cutFailed    bool
 }
 
 // topologyLink is one directed proxy.Link from node From to node To's peer port.
@@ -86,14 +87,16 @@ type pauseState struct {
 }
 
 type nodeCrashFS interface {
+	Unmount() error
+	Remount() error
 	Freeze()
 	Unfreeze()
-	DropDirty() crashfs.DropStats
-	PowerCut(crashfs.CutOptions) crashfs.DropStats
+	Rollback(crashfs.CutOptions) crashfs.DropStats
 	Close() error
 }
 
 type topologyRuntime struct {
+	cutMu     sync.Mutex // serializes mount replacement and teardown
 	mu        sync.Mutex
 	ProxyMode string
 	Nodes     []*topologyNode
@@ -818,7 +821,7 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			if err != nil {
 				return nil, fmt.Errorf("topology node %d: %w", i, err)
 			}
-			rt.crashMounts[i] = mount
+			rt.crashMounts[i] = &topologyMount{FS: mount, backing: backing, path: dir}
 			rt.backingDirs[i] = backing
 		}
 	}
@@ -1236,6 +1239,8 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 		rt.triggerCancel()
 		rt.triggerWG.Wait()
 	}
+	rt.cutMu.Lock()
+	defer rt.cutMu.Unlock()
 	rt.mu.Lock()
 	rt.Stopped = true
 	for _, timer := range rt.restarts {
@@ -1444,7 +1449,7 @@ func (y *YAMLAdapter) nodeNeedsRestart(rt *topologyRuntime, i int) bool {
 		return false
 	}
 	n := rt.Nodes[i]
-	if n.restarting || n.powerCutDone != nil {
+	if n.cutFailed || n.restarting || n.powerCutDone != nil {
 		return false
 	}
 	if n.paused && pidLive(n.PID) {
@@ -1506,6 +1511,7 @@ func (y *YAMLAdapter) killNode(rt *topologyRuntime, idx int, powerCut bool) (int
 		if err != nil {
 			rt.mu.Lock()
 			if n.gen == gen {
+				n.cutFailed = powerCut
 				n.finishPowerCut()
 			}
 			rt.mu.Unlock()
@@ -1553,7 +1559,7 @@ func (y *YAMLAdapter) restartNode(rt *topologyRuntime, idx, expectGen int, force
 		return nil
 	}
 	n := rt.Nodes[idx]
-	if n.restarting || (force && n.powerCutDone != nil) {
+	if n.cutFailed || n.restarting || (force && n.powerCutDone != nil) {
 		rt.mu.Unlock()
 		return nil
 	}

@@ -23,7 +23,8 @@ type FS struct {
 	cache     pageCache
 	journal   dirJournal
 	mountDir  string
-	server    *fuse.Server
+	served    chan struct{}
+	detached  bool
 	closeMu   sync.Mutex
 	unmounted bool
 }
@@ -56,6 +57,13 @@ func mountHelpers() []string {
 
 // Mount exposes an existing backing directory at a separate, empty directory.
 func Mount(backingDir, mountDir string) (*FS, error) {
+	return mount(backingDir, mountDir, false)
+}
+
+// MountFrozen keeps writers fenced until every node in a correlated cut is remounted.
+func MountFrozen(backingDir, mountDir string) (*FS, error) { return mount(backingDir, mountDir, true) }
+
+func mount(backingDir, mountDir string, frozen bool) (*FS, error) {
 	if err := CheckSupport(); err != nil {
 		return nil, err
 	}
@@ -84,6 +92,10 @@ func Mount(backingDir, mountDir string) (*FS, error) {
 	}
 
 	m := &FS{mountDir: mountDir}
+	if frozen {
+		m.cache.cutFence.Store(true)
+		m.cache.freeze()
+	}
 	var st unix.Stat_t
 	if err := unix.Stat(backingDir, &st); err != nil {
 		return nil, err
@@ -101,8 +113,11 @@ func Mount(backingDir, mountDir string) (*FS, error) {
 		EntryTimeout: &zero, AttrTimeout: &zero, NegativeTimeout: &zero,
 		MountOptions: fuse.MountOptions{
 			Name: "crashfs", FsName: "fuss-crashfs", Options: []string{"default_permissions"},
-			DisableReadDirPlus:   true,
-			DisabledCapabilities: fuse.CAP_WRITEBACK_CACHE | fuse.CAP_PASSTHROUGH | fuse.CAP_DIRECT_IO_ALLOW_MMAP,
+			DisableReadDirPlus: true,
+			// Reads already materialize the overlay in memory. Avoid retaining
+			// splice pipe pages across kernel read cancellation and teardown.
+			DisableSplice:        true,
+			DisabledCapabilities: fuse.CAP_WRITEBACK_CACHE | fuse.CAP_PASSTHROUGH | fuse.CAP_POSIX_LOCKS | fuse.CAP_FLOCK_LOCKS,
 		},
 	}
 	server, err := fuse.NewServer(fs.NewNodeFS(root.RootNode, opts), mountDir, &opts.MountOptions)
@@ -113,8 +128,8 @@ func Mount(backingDir, mountDir string) (*FS, error) {
 		}
 		return nil, fmt.Errorf("mount crashfs at %s: %w", mountDir, err)
 	}
-	m.server = server
-	go server.Serve()
+	m.served = make(chan struct{})
+	go func() { defer close(m.served); server.Serve() }()
 	if err := server.WaitMount(); err != nil {
 		return nil, errors.Join(fmt.Errorf("initialize crashfs at %s: %w", mountDir, err), m.Close())
 	}
@@ -140,11 +155,9 @@ func resolvedDir(path string) (string, error) {
 	return path, nil
 }
 
-// Freeze blocks mutating FUSE handlers until Unfreeze is called.
+// Freeze closes the request admission gate, including writes from kernel writeback.
 func (m *FS) Freeze() {
-	m.cache.mu.Lock()
-	defer m.cache.mu.Unlock()
-	m.cache.freeze()
+	m.cache.cutFence.Store(true)
 }
 
 // Unfreeze resumes mutating FUSE handlers after a power-cut barrier.
@@ -152,17 +165,20 @@ func (m *FS) Unfreeze() {
 	m.cache.mu.Lock()
 	defer m.cache.mu.Unlock()
 	m.cache.unfreeze()
+	m.cache.cutFence.Store(false)
 }
 
-// DropDirty discards pending data and fences mutations from pre-cut handles.
-func (m *FS) DropDirty() DropStats {
-	return m.PowerCut(CutOptions{})
+// Rollback applies a cut to the backing directory after a strict unmount.
+func (m *FS) Rollback(opts CutOptions) DropStats {
+	m.closeMu.Lock()
+	defer m.closeMu.Unlock()
+	if !m.unmounted {
+		return DropStats{Err: fmt.Errorf("rollback requires unmounted crashfs at %s", m.mountDir)}
+	}
+	return m.rollback(opts)
 }
 
-// PowerCut applies opts, then rolls back unsynced directory operations.
-// Synced file data is already absent from the cache. Inodes whose remaining
-// visible links will be removed by directory rollback are not partially flushed.
-func (m *FS) PowerCut(opts CutOptions) DropStats {
+func (m *FS) rollback(opts CutOptions) DropStats {
 	m.cache.mu.Lock()
 	defer m.cache.mu.Unlock()
 	// Snapshot removals before rollback clears the journal operations.
@@ -175,29 +191,78 @@ func (m *FS) PowerCut(opts CutOptions) DropStats {
 	return stats
 }
 
-// Close discards dirty data and unmounts. It may be called more than once.
-func (m *FS) Close() error {
+// Unmount retains the undo journal and dirty extents for offline rollback.
+func (m *FS) Unmount() error {
 	m.closeMu.Lock()
 	defer m.closeMu.Unlock()
+	return m.unmountLocked()
+}
+
+func (m *FS) unmountLocked() error {
 	if m.unmounted {
 		return nil
 	}
-	m.cache.mu.Lock()
-	m.cache.closed = true
-	m.cache.discard()
-	cleanupErr := m.journal.clear(&m.cache)
-	m.cache.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	if !m.detached {
+		helpers := mountHelpers()
+		if len(helpers) == 0 {
+			return fmt.Errorf("unmount %s: no fusermount helper", m.mountDir)
+		}
+		for {
+			cmd := exec.CommandContext(ctx, helpers[0], "-u", "--", m.mountDir)
+			cmd.Env = append(os.Environ(), "LC_ALL=C")
+			output, err := cmd.CombinedOutput()
+			if err == nil {
+				break
+			}
+			if mounted, checkErr := isMounted(m.mountDir); checkErr == nil && !mounted {
+				break
+			}
+			if !strings.Contains(strings.ToLower(string(output)), "busy") || ctx.Err() != nil {
+				return fmt.Errorf("unmount %s: %w: %s", m.mountDir, err, strings.TrimSpace(string(output)))
+			}
+			select {
+			case <-ctx.Done():
+				return fmt.Errorf("unmount %s: %w after retry: %w", m.mountDir, unix.EBUSY, ctx.Err())
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
+		m.detached = true
+	}
+	drainTimer := time.NewTimer(1500 * time.Millisecond)
+	defer drainTimer.Stop()
+	select {
+	case <-m.served:
+		m.unmounted = true
+		return nil
+	case <-drainTimer.C:
+		return fmt.Errorf("drain FUSE server %s: %w", m.mountDir, context.DeadlineExceeded)
+	}
+}
 
-	if err := m.server.Unmount(); err != nil {
+// Close unmounts before releasing journal pins, falling back to lazy detach
+// on final teardown so a busy mount does not leak in mountinfo. A failed
+// unmount retains ownership so callers do not delete a live backing directory.
+func (m *FS) Close() error {
+	m.closeMu.Lock()
+	defer m.closeMu.Unlock()
+	m.Freeze()
+	if err := m.unmountLocked(); err != nil {
 		mounted, checkErr := isMounted(m.mountDir)
 		if mounted || checkErr != nil {
 			if detachErr := detach(m.mountDir); detachErr != nil {
-				return errors.Join(err, checkErr, detachErr, cleanupErr)
+				return errors.Join(err, checkErr, detachErr)
 			}
 		}
+		m.detached = true
+		m.unmounted = true
 	}
-	m.unmounted = true
-	return cleanupErr
+	m.cache.mu.Lock()
+	defer m.cache.mu.Unlock()
+	m.cache.closed = true
+	m.cache.discard()
+	return m.journal.clear(&m.cache)
 }
 
 func detach(path string) error {

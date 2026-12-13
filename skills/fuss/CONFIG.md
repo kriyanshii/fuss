@@ -418,13 +418,9 @@ directory under `${dir}/.crashfs-*` (reported per node as
 memory until `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`, and are discarded by
 the `power_cut` nemesis action. Requires Linux, accessible `/dev/fuse`, and
 `fusermount3` or `fusermount`. Rejected when `topology.nodes` is `0`.
-Because `crashfs` opens files with `FOPEN_DIRECT_IO` and disables
-`CAP_DIRECT_IO_ALLOW_MMAP` to prevent stale kernel page-cache reads after a
-cut, `mmap`-backed engines such as `bbolt` or LMDB fail with `ENODEV` if
-placed directly on `${data_dir}`. When the target exposes a separate WAL
-flag, put the WAL on `${data_dir}` and keep the `mmap`-backed directory
-outside it (for example on `etcd`: `--wal-dir "${data_dir}/wal"` and
-`--data-dir "${dir}/etcd-data-${i}"`).
+Cached write-through mounts support shared mmap and kernel-local locking.
+After a power cut a fresh mount at the same path exposes the recovered data.
+See [crashfs](../../internal/crashfs/README.md) for durability and accounting.
 Example: `crash_fs: true`
 
 **`topology.ports.base`** (int, default: `0`). When `0`, each node gets a

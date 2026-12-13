@@ -446,6 +446,9 @@ func nemesisActionFired(ev NemesisEvent) bool {
 		return false
 	}
 	if ev.Action == "power_cut" {
+		if strings.Contains(ev.Details, "cut_incomplete=true") {
+			return false
+		}
 		files, _ := powerCutCount(ev.Details, "dropped_files")
 		ops, _ := powerCutCount(ev.Details, "dropped_dir_ops")
 		torn, _ := powerCutCount(ev.Details, "torn_files")

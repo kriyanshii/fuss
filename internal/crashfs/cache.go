@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -71,6 +72,7 @@ type pageCache struct {
 	dirty      map[fileID]*dirtyFile
 	openCount  map[fileID]int
 	hidden     map[fileID]uint64
+	cutFence   atomic.Bool // rejects new FUSE requests without waiting on backing I/O
 	frozen     bool
 	closed     bool
 }

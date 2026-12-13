@@ -526,10 +526,13 @@ func (n *cacheNode) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHan
 	return &cacheDir{dir, n, cache.generation}, opts, 0
 }
 func (dir *cacheDir) Fsyncdir(ctx context.Context, flags uint32) syscall.Errno {
+	if dir.node.mount.cache.cutFence.Load() {
+		return syscall.EIO
+	}
 	cache := &dir.node.mount.cache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if cache.closed || cache.frozen || cache.generation != dir.generation || ctx.Err() != nil {
+	if cache.closed || cache.cutFence.Load() || cache.frozen || cache.generation != dir.generation || ctx.Err() != nil {
 		return syscall.EIO
 	}
 	if errno := dir.loopDir.Fsyncdir(ctx, flags); errno != 0 {
@@ -539,13 +542,16 @@ func (dir *cacheDir) Fsyncdir(ctx context.Context, flags uint32) syscall.Errno {
 }
 
 func (n *cacheNode) created(ctx context.Context, name string, fresh bool, makeNode func() (*fs.Inode, syscall.Errno)) (*fs.Inode, syscall.Errno) {
+	if n.mount.cache.cutFence.Load() {
+		return nil, syscall.EIO
+	}
 	cache := &n.mount.cache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.closed || ctx.Err() != nil {
 		return nil, syscall.EINTR
 	}
-	if cache.frozen {
+	if cache.cutFence.Load() || cache.frozen {
 		return nil, syscall.EIO
 	}
 	j := &n.mount.journal

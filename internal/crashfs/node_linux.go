@@ -16,11 +16,13 @@ import (
 )
 
 var (
-	_ fs.NodeStatxer  = (*cacheNode)(nil)
-	_ fs.FileStatxer  = (*cacheFile)(nil)
-	_ fs.NodeLinker   = (*cacheNode)(nil)
-	_ fs.NodeUnlinker = (*cacheNode)(nil)
-	_ fs.NodeRenamer  = (*cacheNode)(nil)
+	_ fs.NodeStatxer        = (*cacheNode)(nil)
+	_ fs.FileStatxer        = (*cacheFile)(nil)
+	_ fs.FileAllocater      = (*cacheFile)(nil)
+	_ fs.NodeLinker         = (*cacheNode)(nil)
+	_ fs.NodeUnlinker       = (*cacheNode)(nil)
+	_ fs.NodeRenamer        = (*cacheNode)(nil)
+	_ fs.NodeCopyFileRanger = (*cacheNode)(nil)
 )
 
 type cacheNode struct {
@@ -122,6 +124,9 @@ func isMutatingOpen(flags uint32) bool {
 }
 
 func (n *cacheNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if isMutatingOpen(flags) && n.mount.cache.cutFence.Load() {
+		return nil, 0, syscall.EIO
+	}
 	if n.StableAttr().Mode != syscall.S_IFREG {
 		return nil, 0, syscall.ENOTSUP
 	}
@@ -131,7 +136,7 @@ func (n *cacheNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint
 	if c.closed || ctx.Err() != nil {
 		return nil, 0, syscall.EINTR
 	}
-	if c.frozen && isMutatingOpen(flags) {
+	if (c.cutFence.Load() || c.frozen) && isMutatingOpen(flags) {
 		return nil, 0, syscall.EIO
 	}
 	handle, _, errno := n.LoopbackNode.Open(ctx, backingFlags(flags))
@@ -152,17 +157,20 @@ func (n *cacheNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint
 			return nil, 0, errno
 		}
 	}
-	return f, fuse.FOPEN_DIRECT_IO, 0
+	return f, 0, 0
 }
 
 func (n *cacheNode) Create(ctx context.Context, name string, flags, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
+	if n.mount.cache.cutFence.Load() {
+		return nil, nil, 0, syscall.EIO
+	}
 	c := &n.mount.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || ctx.Err() != nil {
 		return nil, nil, 0, syscall.EINTR
 	}
-	if c.frozen {
+	if c.frozen || c.cutFence.Load() {
 		return nil, nil, 0, syscall.EIO
 	}
 	// O_EXCL prevents a stale negative lookup from opening a replacement file.
@@ -187,7 +195,7 @@ func (n *cacheNode) Create(ctx context.Context, name string, flags, mode uint32,
 		op.created = cn.id
 	}
 	j.ops = append(j.ops, op)
-	return child, f, fuse.FOPEN_DIRECT_IO, 0
+	return child, f, 0, 0
 }
 
 func backingFlags(flags uint32) uint32 {
@@ -257,13 +265,16 @@ func (n *cacheNode) Rmdir(ctx context.Context, name string) syscall.Errno {
 	return n.remove(ctx, name, true)
 }
 func (n *cacheNode) remove(ctx context.Context, name string, directory bool) syscall.Errno {
+	if n.mount.cache.cutFence.Load() {
+		return syscall.EIO
+	}
 	c := &n.mount.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || ctx.Err() != nil {
 		return syscall.EINTR
 	}
-	if c.frozen {
+	if c.frozen || c.cutFence.Load() {
 		return syscall.EIO
 	}
 	j := &n.mount.journal
@@ -290,13 +301,16 @@ func (n *cacheNode) remove(ctx context.Context, name string, directory bool) sys
 }
 
 func (n *cacheNode) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
+	if n.mount.cache.cutFence.Load() {
+		return syscall.EIO
+	}
 	c := &n.mount.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || ctx.Err() != nil {
 		return syscall.EINTR
 	}
-	if c.frozen {
+	if c.frozen || c.cutFence.Load() {
 		return syscall.EIO
 	}
 	np, ok := newParent.(*cacheNode)
@@ -382,13 +396,16 @@ func (n *cacheNode) Rename(ctx context.Context, name string, newParent fs.InodeE
 }
 
 func (n *cacheNode) Setattr(ctx context.Context, handle fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	if n.mount.cache.cutFence.Load() {
+		return syscall.EIO
+	}
 	c := &n.mount.cache
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || ctx.Err() != nil {
 		return syscall.EINTR
 	}
-	if c.frozen {
+	if c.frozen || c.cutFence.Load() {
 		return syscall.EIO
 	}
 	f, _ := handle.(*cacheFile)
@@ -536,6 +553,9 @@ func (f *cacheFile) Read(_ context.Context, buf []byte, off int64) (fuse.ReadRes
 }
 
 func (f *cacheFile) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
+	if f.cache.cutFence.Load() {
+		return 0, syscall.EIO
+	}
 	f.cache.mu.Lock()
 	defer f.cache.mu.Unlock()
 	if !f.canMutate(ctx) {
@@ -565,7 +585,7 @@ func (f *cacheFile) Write(ctx context.Context, data []byte, off int64) (uint32, 
 }
 
 func (f *cacheFile) canMutate(ctx context.Context) bool {
-	return !f.cache.closed && !f.cache.frozen && f.generation == f.cache.generation && ctx.Err() == nil
+	return !f.cache.closed && !f.cache.frozen && !f.cache.cutFence.Load() && f.generation == f.cache.generation && ctx.Err() == nil
 }
 
 func (c *pageCache) statxFD(fd int, id fileID, flags uint32, mask uint32, out *fuse.StatxOut) syscall.Errno {
@@ -600,6 +620,9 @@ func (f *cacheFile) sync() error {
 }
 
 func (f *cacheFile) Fsync(ctx context.Context, _ uint32) syscall.Errno {
+	if f.cache.cutFence.Load() {
+		return syscall.EIO
+	}
 	f.cache.mu.Lock()
 	defer f.cache.mu.Unlock()
 	if !f.canMutate(ctx) {
@@ -609,7 +632,18 @@ func (f *cacheFile) Fsync(ctx context.Context, _ uint32) syscall.Errno {
 }
 
 // Flush runs on close(2) and leaves the simulated page cache intact.
-func (f *cacheFile) Flush(context.Context) syscall.Errno { return 0 }
+func (f *cacheFile) Flush(context.Context) syscall.Errno {
+	if f.cache.cutFence.Load() {
+		return syscall.EIO
+	}
+	return 0
+}
+func (f *cacheFile) Allocate(context.Context, uint64, uint64, uint32) syscall.Errno {
+	if f.cache.cutFence.Load() {
+		return syscall.EIO
+	}
+	return syscall.EOPNOTSUPP
+}
 
 func (f *cacheFile) releaseLocked(ctx context.Context) syscall.Errno {
 	f.cache.dropHandle(f.id)
@@ -622,4 +656,25 @@ func (f *cacheFile) Release(ctx context.Context) syscall.Errno {
 	f.cache.mu.Lock()
 	defer f.cache.mu.Unlock()
 	return f.releaseLocked(ctx)
+}
+
+func (n *cacheNode) CopyFileRange(_ context.Context, _ fs.FileHandle, _ uint64, _ *fs.Inode, _ fs.FileHandle, _ uint64, _ uint64, _ uint64) (uint32, syscall.Errno) {
+	if n.mount.cache.cutFence.Load() {
+		return 0, syscall.EIO
+	}
+	return 0, syscall.EOPNOTSUPP
+}
+
+func (n *cacheNode) Setxattr(ctx context.Context, attr string, data []byte, flags uint32) syscall.Errno {
+	if n.mount.cache.cutFence.Load() {
+		return syscall.EIO
+	}
+	return n.LoopbackNode.Setxattr(ctx, attr, data, flags)
+}
+
+func (n *cacheNode) Removexattr(ctx context.Context, attr string) syscall.Errno {
+	if n.mount.cache.cutFence.Load() {
+		return syscall.EIO
+	}
+	return n.LoopbackNode.Removexattr(ctx, attr)
 }

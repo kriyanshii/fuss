@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"github.com/kriyanshii/fuss/internal/crashfs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -35,4 +36,18 @@ func makeTopologyMountDir(trialDir, mountDir string) error {
 		return err
 	}
 	return trial.Mkdir(rel, 0o755)
+}
+
+// The topology owns this handle across cuts. Only the FUSE session changes.
+type topologyMount struct {
+	*crashfs.FS
+	backing, path string
+}
+
+func (m *topologyMount) Remount() error {
+	next, err := crashfs.MountFrozen(m.backing, m.path)
+	if err == nil {
+		m.FS = next
+	}
+	return err
 }

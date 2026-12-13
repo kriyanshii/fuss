@@ -345,8 +345,8 @@ func TestPreCancelledFileWriteLeavesCacheClean(t *testing.T) {
 	f := cacheFile{cache: &c}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if n, errno := f.Write(ctx, []byte("cancelled"), 0); n != 0 || errno != syscall.EIO {
-		t.Fatalf("cancelled write = %d, %v", n, errno)
+	if n, errno := f.Write(ctx, []byte("cancelled"), 0); n != 0 || errno != syscall.EINTR {
+		t.Fatalf("cancelled write = %d, %v; want 0, EINTR", n, errno)
 	}
 	if n, errno := f.Write(context.Background(), nil, 0); n != 0 || errno != fs.OK {
 		t.Fatalf("empty write = %d, %v", n, errno)
@@ -354,6 +354,84 @@ func TestPreCancelledFileWriteLeavesCacheClean(t *testing.T) {
 	if got := c.discard(); got != (DropStats{}) {
 		t.Fatalf("drop = %+v", got)
 	}
+}
+
+func TestCancelledContextReturnsEINTRUnfrozenAndEIOFrozen(t *testing.T) {
+	backingFile := openFile(t, filepath.Join(t.TempDir(), "data"), os.O_CREATE|os.O_RDWR, 0o600)
+	var st syscall.Stat_t
+	if err := syscall.Fstat(int(backingFile.Fd()), &st); err != nil {
+		t.Fatal(err)
+	}
+	id := fileID{uint64(st.Dev), st.Ino}
+
+	m := &FS{}
+	node := &cacheNode{mount: m, id: fileID{dev: 1, ino: 2}}
+	m.journal.ops = []dirOp{{to: entry{parent: node.id, name: "pending"}}}
+	dir := &cacheDir{node: node}
+	file := &cacheFile{cache: &m.cache, fd: int(backingFile.Fd()), id: id}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Unfrozen mount: pre-cancelled ctx must return EINTR without mutating
+	// pageCache or committing journal ops.
+	if errno := dir.Fsyncdir(ctx, 0); errno != syscall.EINTR {
+		t.Fatalf("unfrozen Fsyncdir(cancelled) = %v; want EINTR", errno)
+	}
+	if len(m.journal.ops) != 1 {
+		t.Fatalf("unfrozen Fsyncdir(cancelled) mutated journal: ops=%d", len(m.journal.ops))
+	}
+	if n, errno := file.Write(ctx, []byte("interrupted"), 0); n != 0 || errno != syscall.EINTR {
+		t.Fatalf("unfrozen Write(cancelled) = %d, %v; want 0, EINTR", n, errno)
+	}
+	if len(m.cache.dirty) != 0 {
+		t.Fatalf("unfrozen Write(cancelled) dirtied cache: %d files", len(m.cache.dirty))
+	}
+	// Stage a dirty write using an active ctx, then interrupt Fsync.
+	if n, errno := file.Write(context.Background(), []byte("dirty"), 0); n != 5 || errno != 0 {
+		t.Fatalf("Write(active) = %d, %v", n, errno)
+	}
+	if errno := file.Fsync(ctx, 0); errno != syscall.EINTR {
+		t.Fatalf("unfrozen Fsync(cancelled) = %v; want EINTR", errno)
+	}
+	if len(m.cache.dirty) != 1 {
+		t.Fatalf("unfrozen Fsync(cancelled) flushed dirty cache: %d files", len(m.cache.dirty))
+	}
+	if errno := file.Flush(ctx); errno != syscall.EINTR {
+		t.Fatalf("unfrozen Flush(cancelled) = %v; want EINTR", errno)
+	}
+
+	// Frozen via Freeze() (cutFence + frozen): EIO must outrank ctx.Err().
+	m.Freeze()
+	if errno := dir.Fsyncdir(ctx, 0); errno != syscall.EIO {
+		t.Fatalf("frozen Fsyncdir(cancelled) = %v; want EIO", errno)
+	}
+	if n, errno := file.Write(ctx, []byte("frozen"), 0); n != 0 || errno != syscall.EIO {
+		t.Fatalf("frozen Write(cancelled) = %d, %v; want 0, EIO", n, errno)
+	}
+	if errno := file.Fsync(ctx, 0); errno != syscall.EIO {
+		t.Fatalf("frozen Fsync(cancelled) = %v; want EIO", errno)
+	}
+	if errno := file.Flush(ctx); errno != syscall.EIO {
+		t.Fatalf("frozen Flush(cancelled) = %v; want EIO", errno)
+	}
+
+	// Also verify the under-mutex frozen flag outranks ctx.Err() even if
+	// cutFence was not observed on the fast path.
+	m.cache.cutFence.Store(false)
+	m.cache.freeze()
+	if errno := dir.Fsyncdir(ctx, 0); errno != syscall.EIO {
+		t.Fatalf("mu-frozen Fsyncdir(cancelled) = %v; want EIO", errno)
+	}
+	if n, errno := file.Write(ctx, []byte("frozen"), 0); n != 0 || errno != syscall.EIO {
+		t.Fatalf("mu-frozen Write(cancelled) = %d, %v; want 0, EIO", n, errno)
+	}
+	if errno := file.Fsync(ctx, 0); errno != syscall.EIO {
+		t.Fatalf("mu-frozen Fsync(cancelled) = %v; want EIO", errno)
+	}
+
+	// Clean up dirty handle before TempDir removal.
+	_ = m.cache.discard()
 }
 
 func assertMounted(t *testing.T, path string, want bool) {

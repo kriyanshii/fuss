@@ -532,8 +532,11 @@ func (dir *cacheDir) Fsyncdir(ctx context.Context, flags uint32) syscall.Errno {
 	cache := &dir.node.mount.cache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if cache.closed || cache.cutFence.Load() || cache.frozen || cache.generation != dir.generation || ctx.Err() != nil {
+	if cache.cutFence.Load() || cache.frozen || cache.closed || cache.generation != dir.generation {
 		return syscall.EIO
+	}
+	if ctx.Err() != nil {
+		return syscall.EINTR
 	}
 	if errno := dir.loopDir.Fsyncdir(ctx, flags); errno != 0 {
 		return errno
@@ -548,11 +551,11 @@ func (n *cacheNode) created(ctx context.Context, name string, fresh bool, makeNo
 	cache := &n.mount.cache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if cache.closed || ctx.Err() != nil {
-		return nil, syscall.EINTR
-	}
 	if cache.cutFence.Load() || cache.frozen {
 		return nil, syscall.EIO
+	}
+	if cache.closed || ctx.Err() != nil {
+		return nil, syscall.EINTR
 	}
 	j := &n.mount.journal
 	key, err := j.pin(n, name)

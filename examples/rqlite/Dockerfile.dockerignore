@@ -1,0 +1,6 @@
+*
+!start-node.sh
+!ready.sh
+!kv-op.sh
+!kv_op.py
+!rqlite-snapshot-*.yaml

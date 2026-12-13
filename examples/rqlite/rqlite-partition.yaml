@@ -68,6 +68,8 @@ workload:
       - "${key}"
       - "${value}"
     get:
+      - env
+      - RQLITE_READ_LEVEL=strong
       - /bin/sh
       - examples/rqlite/kv-op.sh
       - get

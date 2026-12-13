@@ -1,90 +1,79 @@
-"""POST one rqlite execute or strong query. Exit 0 on success.
-
-A get of a missing key prints nothing. Any refusal prints nothing and
-exits 1. Redirects keep the POST body (curl -L would turn a 301 into a GET).
-"""
-
+"""One exec_op request. Keep ambiguous writes alive until Fuss cancels them."""
 import json
+import os
+import subprocess
 import sys
-import urllib.error
-import urllib.request
+from urllib.parse import urlencode
 
 
-class KeepPost(urllib.request.HTTPRedirectHandler):
-    max_redirections = 5
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if code not in (301, 302, 307, 308):
-            raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
-        return urllib.request.Request(
-            newurl,
-            data=req.data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
+def uncertain(op):
+    if op in ("put", "cas"):
+        os.execlp("sleep", "sleep", "3600")
+    return 1
 
 
-def refused(doc):
-    if not isinstance(doc, dict):
-        return True
-    if doc.get("error"):
-        return True
-    results = doc.get("results")
-    if not isinstance(results, list) or not results or not isinstance(results[0], dict):
-        return True
-    return bool(results[0].get("error"))
-
-
-def main():
-    op = sys.argv[1]
-    target = sys.argv[2]
-    timeout = 2
-    if op == "put":
-        key, value = sys.argv[3], sys.argv[4]
-        url = f"http://{target}/db/execute"
-        payload = [["INSERT OR REPLACE INTO kv (k, v) VALUES (?, ?)", key, value]]
+def main(op, target, key="", value="", old=""):
+    endpoint = "/db/execute"
+    if op == "init":
+        stmt = ["CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT NOT NULL)"]
+    elif op == "prime":
+        stmt = ["INSERT INTO kv VALUES(?,1) ON CONFLICT(k) DO UPDATE SET v=v+1", "__snapshot_setup__"]
+    elif op == "put":
+        stmt = ["INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", key, value]
+    elif op == "cas":
+        stmt = (["UPDATE kv SET v=? WHERE k=? AND v=?", value, key, old] if old
+                else ["INSERT OR IGNORE INTO kv(k,v) VALUES(?,?)", key, value])
     elif op == "get":
-        key = sys.argv[3]
-        url = f"http://{target}/db/query?level=strong"
-        payload = [["SELECT v FROM kv WHERE k = ?", key]]
-    elif op == "init":
-        timeout = 5
-        url = f"http://{target}/db/execute"
-        payload = ["CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT)"]
+        level = os.environ.get("RQLITE_READ_LEVEL") or "linearizable"
+        endpoint = "/db/query?" + urlencode({"level": level})
+        stmt = ["SELECT v FROM kv WHERE k = ?", key]
     else:
-        return 1
-    body = json.dumps(payload).encode()
-    opener = urllib.request.build_opener(KeepPost)
-    req = urllib.request.Request(
-        url, data=body, headers={"Content-Type": "application/json"}, method="POST"
+        return 2
+
+    # Keep the body on redirects. Only a first-hop connect failure proves
+    # that the write never reached any server.
+    response = subprocess.run(
+        ["curl", "-q", "-sS", "--max-time", "2", "--location", "--max-redirs", "5",
+         "--post301", "--post302", "--post303", "-w", "\\n%{http_code} %{num_redirects}",
+         "-H", "Content-Type: application/json", "--data-binary", "@-",
+         "http://" + target + endpoint],
+        input=json.dumps([stmt]).encode(), stdout=subprocess.PIPE,
     )
+    body, _, trailer = response.stdout.rpartition(b"\n")
+    code, _, redirects = trailer.partition(b" ")
+    if response.returncode == 7 and redirects == b"0":
+        return 1
+    if response.returncode or code != b"200":
+        return uncertain(op)
     try:
-        resp = opener.open(req, timeout=timeout)
-        raw = resp.read()
-        status = resp.status
-    except urllib.error.HTTPError as exc:
-        raw = exc.read()
-        status = exc.code
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return 1
-    if status != 200:
-        return 1
-    try:
-        doc = json.loads(raw)
-    except json.JSONDecodeError:
-        return 1
-    if refused(doc):
-        return 1
-    if op == "get":
-        values = doc["results"][0].get("values")
-        if not values:
-            return 0
-        cell = values[0][0]
-        if not isinstance(cell, str):
-            return 1
-        sys.stdout.write(cell)
+        doc = json.loads(body)
+        result, = doc["results"]
+        if not isinstance(result, dict) or any(
+            field in obj for obj in (doc, result) for field in ("error", "error_v2")
+        ):
+            return uncertain(op)
+        if op == "get":
+            rows = result.get("values", [])
+            if rows == []:
+                return 0
+            if not (isinstance(rows, list) and len(rows) == 1 and
+                    isinstance(rows[0], list) and len(rows[0]) == 1):
+                return 1
+            cell = rows[0][0]
+            if not isinstance(cell, str) or not cell:
+                return 1
+            sys.stdout.write(cell)
+        elif op != "init":
+            # rqlite's encoding.Result omits rows_affected when it is zero.
+            count = result.get("rows_affected", 0)
+            if type(count) is not int or count != 1:
+                if op == "cas" and type(count) is int and count == 0:
+                    return 1
+                return uncertain(op)
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return uncertain(op)
     return 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(*sys.argv[1:]))

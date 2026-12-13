@@ -1,4 +1,8 @@
-# rqlite (v0 isolate)
+# rqlite scenarios
+
+For Fuss v1.0.0 and rqlited v10.10.0, see the [native incremental WAL snapshot scenarios](#native-incremental-wal-snapshot-scenarios).
+
+## v0 isolate
 
 Three-node rqlite cluster exercised through Fuss userspace proxies. Pin
 **rqlited v10.7.4** (the patch release before v10.7.5) on `PATH`, then:
@@ -97,9 +101,9 @@ Save the run and replay it with the same bundle format as repkv:
 
 `isolate_node` uses `mode: reset` and `target: random`. It cuts Raft peer links. Client HTTP stays on `${client_addrs}`, including the isolated node, so a `?level=strong` read can still reach an old leader. The fault window is 30s at a 6s interval after a 6s warmup, then a 6s quiet period. `heal_all` is the other weighted action, so a cut lasts until a later heal or the end of the window.
 
-There is no `crashfs` scenario for this binary. The Raft store is bbolt, which needs `MAP_SHARED` `mmap`. `crashfs` refuses that mapping with `ENODEV` before rqlited opens the store. POSIX `write`/`fsync` WAL and block-file engines can use the mount. See the durability section of the repository README.
+This partition scenario uses a normal filesystem. The Raft store is bbolt, which needs `MAP_SHARED` `mmap`. `crashfs` refuses that mapping with `ENODEV` before rqlited opens the store. POSIX `write`/`fsync` WAL and block-file engines can use the mount. See the durability section of the repository README.
 
-`kv-op.sh` POSTs parameterized JSON. A 301, 302, 307, or 308 is followed with the same POST body. Put is `ok` only on HTTP 200 with no `error` and no `results[0].error`. Any other put sleeps until the 3s workload timeout and is recorded as `info`. Get prints `results[0].values[0][0]`. HTTP 200 with no error and no row prints nothing. Any get error exits non-zero with an empty stdout.
+`kv-op.sh` POSTs parameterized JSON. A 301, 302, 307, or 308 is followed with the same POST body. Put is `ok` only on HTTP 200 with no `error` and no `results[0].error`. A first-hop connection refusal exits non-zero. An ambiguous put sleeps until the 3s workload timeout and is recorded as `info`. Get prints `results[0].values[0][0]`. HTTP 200 with no error and no row prints nothing. Any get error exits non-zero with an empty stdout.
 
 ```sh
 ./fuss -target-config=examples/rqlite/rqlite-partition.yaml \
@@ -107,3 +111,122 @@ There is no `crashfs` scenario for this binary. The Raft store is bbolt, which n
 ```
 
 Five seeds from seed 1, `examples/rqlite/rqlited` v10.8.1 commit `bd9f40e0`, on this Mac: exit 0. Summary `pass` 5, `fail` 0, `acks` 2938. `porcupine`, `set`, `eventually_available`, `fault_during_inflight`, `info_ops_observed`, and `fault_action_fired_isolate_node` each hit 5. A non-PASS seed is replayed with `fuss -replay-bundle .` from that seed's directory.
+
+## Native incremental WAL snapshot scenarios
+
+Both scenarios run three rqlited v10.10.0 nodes on the host filesystem.
+`rqlite-snapshot-kill.yaml` kills the current leader during a workload
+that repeatedly triggers incremental snapshots and restarts it two seconds
+later. `rqlite-snapshot-partition.yaml` resets inbound and outbound Raft
+connections to the observed leader for eight seconds. The client HTTP
+endpoints remain accessible throughout the partition. Both workloads use
+linearizable reads, puts and CAS across five keys.
+
+Fuss v1.0.0 crashfs disables shared mmap. rqlite needs it for bbolt's
+`raft.db` and SQLite's WAL shared-memory file (`-shm`). rqlite v10 removed
+`-on-disk-path`. Keep the entire positional data directory on the native
+filesystem for these scenarios. A process kill leaves the OS page cache
+intact. [Fuss crashfs filesystem limits](../../internal/crashfs/README.md)
+
+### Build
+
+From a clean temp directory on a machine with Git, Go 1.27.2, a C compiler,
+curl and Python 3, build the unmodified tagged release:
+
+```sh
+git clone --depth 1 --branch v10.10.0 https://github.com/rqlite/rqlite /tmp/fuss-rqlite-src
+(cd /tmp/fuss-rqlite-src &&
+ test "$(git rev-parse HEAD)" = e52b6e5cc33864d30ff67526053c3a51c791724b &&
+ go build -o /tmp/rqlited ./cmd/rqlited)
+/tmp/rqlited -h
+GOBIN=/tmp go install github.com/kriyanshii/fuss@v1.0.0
+```
+
+The launcher passes `-node-id`, `-http-addr`, `-raft-addr`, the corresponding
+advertised proxy addresses, `-bootstrap-expect 3`, and `-join` with all three
+Raft addresses. The positional data directory contains the on-disk SQLite
+database, its WAL, `wal-staging/`, `raft.db` and `wsnapshots/`. The pinned
+release uses on-disk SQLite by default and exposes no in-memory switch.
+
+| Environment variable | Default for the native snapshot scenarios | Meaning |
+| --- | --- | --- |
+| `RQLITE_READ_LEVEL` | `linearizable` | Query consistency. Changing this changes the read semantics under test. |
+| `RQLITE_RAFT_SNAP` | `15` | Outstanding Raft entries for `-raft-snap`. |
+| `RQLITE_RAFT_SNAP_INT` | `1s` | Threshold polling interval for `-raft-snap-int`. |
+| `RQLITE_RAFT_SNAP_WAL_SIZE` | server default, 4194304 bytes | `-raft-snap-wal-size` in bytes. Zero disables this trigger. |
+
+### Workload and evidence
+
+The readiness command checks `/readyz`. On initial startup node 0 creates
+the table and increments a reserved setup key through SQL until its
+`/debug/vars` reports `store.num_snapshots_incremental > 0`. This uses a
+key outside the five workload keys. A trial-local marker skips priming on
+restart. Each node polls its own `/status` and atomically publishes its
+index in the trial's `leader_node` when it reports Leader. Elections can
+race the last poll. Replay uses the node indices in the recorded schedule.
+
+The fault fires six seconds into the workload, followed by an eight-second
+fault window and an eight-second recovery window. The checks require a
+Porcupine-linearizable history, recovery availability, a fired fault and
+overlap with an in-flight client operation. INFO-level Raft logs record
+`persisted incremental snapshot` on each node. The kill is time-based.
+The logs establish snapshot activity but cannot locate the kill inside a
+specific SQLite checkpoint or snapshot rename.
+
+Fuss expands exec arguments and inherits the environment. The client emits
+only the value for a successful get and zero bytes for absence. Writes use
+bound parameters and check the HTTP response plus both rqlite error fields.
+A CAS affecting zero rows exits 1 (rqlite can omit a zero count). Ambiguous
+writes exec `sleep 3600` until the three-second Fuss deadline records
+`info`. The client's two-second HTTP deadline lets failed reads exit first.
+
+### Run five native seeds and replay a bundle
+
+From the Fuss checkout, use one bundle per seed to retain node logs even for
+passing trials. Each JSONL file contains the Fuss verdict and acknowledgement
+count. Count persistence records across replicas with the accompanying log
+command, excluding shutdown snapshots. A snapshot persisted on three replicas
+contributes three records.
+
+```sh
+runs=$(mktemp -d)
+for scenario in kill partition; do
+  for seed in 1 2 3 4 5; do
+    bundle="$runs/$scenario-$seed"
+    RQLITE_READ_LEVEL=linearizable /tmp/fuss -target=/tmp/rqlited \
+      -target-config="examples/rqlite/rqlite-snapshot-$scenario.yaml" \
+      -seed="$seed" -n=1 -save-bundle="$bundle" -json > "$bundle.jsonl"
+    cat "$bundle.jsonl"
+    for log in "$bundle"/node_*.log; do
+      awk '/received signal "terminated"/ {exit} /persisted incremental snapshot/ {n++}
+           END {print FILENAME, n+0}' "$log"
+    done
+  done
+done
+```
+
+For ten replays of a selected bundle, keep the target binary and environment
+the same. Fuss compares the saved facts on each replay.
+
+```sh
+for i in $(seq 1 10); do
+  RQLITE_READ_LEVEL=linearizable /tmp/fuss -target=/tmp/rqlited \
+    -replay-bundle="$runs/kill-1" -json > "$runs/replay-$i.jsonl"
+  printf 'replay %s exit %s\n' "$i" "$?"
+done
+```
+
+### Native verification
+
+On macOS, Fuss v1.0.0 and the pinned rqlited v10.10.0 produced the following
+results for seeds 1–5. Acks come from the Fuss JSON trial records. Snapshot
+counts sum the three replicas' persistence log entries before shutdown.
+
+| Scenario | Fuss verdicts | Acks by seed | Incremental snapshot records by seed |
+| --- | --- | --- | --- |
+| Leader kill | 5 PASS | 276, 321, 320, 282, 339 | 35, 38, 35, 32, 38 |
+| Leader partition | 5 PASS | 214, 234, 252, 205, 253 | 24, 27, 30, 27, 24 |
+
+Every trial recorded a fault overlapping an in-flight operation and successful
+gets, puts and CAS after recovery. Each killed node had persisted three or
+four incremental snapshots before its restart.

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"math/rand"
 	"os"
@@ -339,7 +340,7 @@ func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev N
 		if err != nil {
 			replayEv.Details = actionDetails(action, "error="+err.Error())
 		} else {
-			replayEv.Details = actionDetails(action, y.powerCutNodes(rt, indices, action.restartDelay, cutOptions(t, rt, action)))
+			replayEv.Details = actionDetails(action, y.powerCutNodesFor(t, rt, indices, action.restartDelay, cutOptions(t, rt, action)))
 		}
 		rt.recordNemesisAt(origin, when, replayEv)
 		return
@@ -582,7 +583,7 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 			ev.Targets[i] = nodeName(idx)
 		}
 		when = time.Now()
-		ev.Details = actionDetails(action, y.powerCutNodes(rt, indices, action.restartDelay, cutOptions(t, rt, action)))
+		ev.Details = actionDetails(action, y.powerCutNodesFor(t, rt, indices, action.restartDelay, cutOptions(t, rt, action)))
 	case "pause_node":
 		indices, err := y.pauseTargetIndices(t, rt, action, rng)
 		if err != nil {
@@ -1341,6 +1342,10 @@ func formatPowerCutDetail(total crashfs.DropStats, restartStatus string, opts cr
 }
 
 func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay time.Duration, opts crashfs.CutOptions) string {
+	return y.powerCutNodesFor(nil, rt, indices, delay, opts)
+}
+
+func (y *YAMLAdapter) powerCutNodesFor(t *BaseTrial, rt *topologyRuntime, indices []int, delay time.Duration, opts crashfs.CutOptions) string {
 	rt.cutMu.Lock()
 	defer rt.cutMu.Unlock()
 	rt.mu.Lock()
@@ -1418,7 +1423,11 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 	}
 	var firstErr error
 	for i, m := range mounts {
-		if errs[i] == nil || gens[i] == 0 {
+		idx := indices[i]
+		rt.mu.Lock()
+		cutFailed := idx >= 0 && idx < len(rt.Nodes) && rt.Nodes[idx] != nil && rt.Nodes[idx].cutFailed
+		rt.mu.Unlock()
+		if !cutFailed && (errs[i] == nil || gens[i] == 0) {
 			m.Unfreeze()
 		}
 		if errs[i] != nil {
@@ -1427,7 +1436,7 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 			}
 			if gens[i] > 0 {
 				rt.mu.Lock()
-				n := rt.Nodes[indices[i]]
+				n := rt.Nodes[idx]
 				n.cutFailed = true
 				n.finishPowerCut()
 				rt.mu.Unlock()
@@ -1455,8 +1464,15 @@ func (y *YAMLAdapter) powerCutNodes(rt *topologyRuntime, indices []int, delay ti
 		if rt.Nemesis == nil {
 			rt.Nemesis = &nemesisRun{}
 		}
-		rt.Nemesis.AbortReason = "incomplete power cut: " + firstErr.Error()
+		if rt.Nemesis.AbortReason == "" {
+			rt.Nemesis.AbortReason = "incomplete power cut: " + firstErr.Error()
+		}
 		rt.mu.Unlock()
+		if t != nil {
+			if cancel, ok := t.Data()["nemesis_cancel"].(context.CancelFunc); ok {
+				cancel()
+			}
+		}
 		restartStatus = "cut_incomplete=true"
 	}
 	return formatPowerCutDetail(total, restartStatus, opts, firstErr)

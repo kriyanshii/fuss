@@ -1046,4 +1046,56 @@ func TestPowerCutFiveStepLifecycleAndMountErrors(t *testing.T) {
 		}
 		verifyIncompleteCut(t, y, rt)
 	})
+
+	t.Run("second cut on cutFailed node cancels schedule keeps mount frozen and preserves AbortReason", func(t *testing.T) {
+		y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{CrashFS: true, StopGrace: "20ms"}}}
+		var log []string
+		m0 := &orderedCrashFS{id: 0, log: &log, unmountErr: syscall.EBUSY}
+		rt := &topologyRuntime{Nodes: make([]*topologyNode, 1), crashMounts: []nodeCrashFS{m0}}
+		rt.Nodes[0] = spawn(y, rt, 0)
+		t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+		trial := NewBaseTrial(1, t.TempDir(), "", "")
+		schedCtx, schedCancel := beginNemesisSchedule(trial)
+		defer schedCancel()
+
+		detail1 := y.powerCutNodesFor(trial, rt, []int{0}, 0, crashfs.CutOptions{})
+		if !strings.Contains(detail1, "cut_incomplete=true") || !strings.Contains(detail1, "node 0 unmount") {
+			t.Fatalf("first cut detail = %q", detail1)
+		}
+		if schedCtx.Err() == nil {
+			t.Fatalf("expected nemesis_cancel to be invoked immediately on incomplete cut")
+		}
+		rt.mu.Lock()
+		origReason := rt.Nemesis.AbortReason
+		cutFailed := rt.Nodes[0].cutFailed
+		rt.mu.Unlock()
+		if !cutFailed {
+			t.Fatalf("expected node 0 cutFailed=true after unmount EBUSY")
+		}
+		if !strings.Contains(origReason, "node 0 unmount") {
+			t.Fatalf("AbortReason = %q; want node 0 unmount error", origReason)
+		}
+
+		// A second cut targeting the same cutFailed node must never unfreeze
+		// the mount (even when killNode returns gen=0) and must preserve the
+		// original unmount AbortReason.
+		detail2 := y.powerCutNodesFor(trial, rt, []int{0}, 0, crashfs.CutOptions{})
+		if !strings.Contains(detail2, "cut_incomplete=true") {
+			t.Fatalf("second cut detail = %q", detail2)
+		}
+		if slices.Contains(log, "0:unfreeze") {
+			t.Fatalf("cutFailed mount was unfrozen on second cut: %v", log)
+		}
+		want := []string{"0:freeze", "0:unmount", "0:freeze"}
+		if !slices.Equal(log, want) {
+			t.Fatalf("calls = %v; want %v", log, want)
+		}
+		rt.mu.Lock()
+		afterReason := rt.Nemesis.AbortReason
+		rt.mu.Unlock()
+		if afterReason != origReason {
+			t.Fatalf("AbortReason overwritten: got %q, want %q", afterReason, origReason)
+		}
+	})
 }

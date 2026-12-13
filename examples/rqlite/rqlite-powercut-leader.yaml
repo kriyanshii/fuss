@@ -1,0 +1,66 @@
+name: rqlite-powercut-leader
+binary:
+  default: rqlited
+topology:
+  nodes: 3
+  crash_fs: true
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  proxy_mode: per_node_owned
+  peers:
+    port_name: raft
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/rqlite/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "${node_proxy_addr_0},${node_proxy_addr_1},${node_proxy_addr_2}"
+    - "${dir}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/rqlite/ready.sh
+      - "${i}"
+      - "${client_port}"
+      - "${dir}"
+    contains: READY
+    timeout: 90s
+  stop_grace: 2s
+
+nemesis:
+  warmup: 6s
+  duration: 8s
+  interval: 15s
+  quiet_period: 8s
+  actions:
+    - type: power_cut
+      target: leader
+      node_file: "${dir}/leader_node"
+      restart_delay: 2s
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 24
+  keyspace: 5
+  timeout: 3s
+  targets: "${client_addrs}"
+  exec:
+    command: ["/bin/sh", "examples/rqlite/kv-op.sh", "${op}", "${target}", "${key}", "${value}", "${old}"]
+    cas: ["/bin/sh", "examples/rqlite/kv-op.sh", "cas", "${target}", "${key}", "${value}", "${old}"]
+properties:
+  always:
+    - porcupine: {timeout: 20s}
+    - set: {}
+  eventually:
+    - eventually_available: {min_ok: 5}
+  sometimes:
+    - fault_action_fired: {action: power_cut}
+    - fault_during_inflight: {}

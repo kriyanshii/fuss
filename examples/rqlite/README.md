@@ -1,6 +1,6 @@
 # rqlite scenarios
 
-For Fuss v1.0.0 and rqlited v10.10.0, see the [native incremental WAL snapshot scenarios](#native-incremental-wal-snapshot-scenarios).
+For Fuss v1.0.0 and rqlited v10.10.0, see the [native incremental WAL snapshot scenarios](#native-incremental-wal-snapshot-scenarios). For Fuss v1.1.0 cached write-through `crash_fs` power-cut testing (including `bbolt` and SQLite WAL `MAP_SHARED` `mmap`), see the [crash_fs power_cut scenarios](#crash_fs-power_cut-scenarios-fuss-v110).
 
 ## v0 isolate
 
@@ -101,7 +101,7 @@ Save the run and replay it with the same bundle format as repkv:
 
 `isolate_node` uses `mode: reset` and `target: random`. It cuts Raft peer links. Client HTTP stays on `${client_addrs}`, including the isolated node, so a `?level=strong` read can still reach an old leader. The fault window is 30s at a 6s interval after a 6s warmup, then a 6s quiet period. `heal_all` is the other weighted action, so a cut lasts until a later heal or the end of the window.
 
-This partition scenario uses a normal filesystem. The Raft store is bbolt, which needs `MAP_SHARED` `mmap`. `crashfs` refuses that mapping with `ENODEV` before rqlited opens the store. POSIX `write`/`fsync` WAL and block-file engines can use the mount. See the durability section of the repository README.
+This partition scenario uses a normal filesystem. For simulated power-cut durability testing on `rqlite` (`bbolt` `raft.db` and SQLite WAL `-shm` via cached write-through `crashfs` with `MAP_SHARED` `mmap` support), see [crash_fs power_cut scenarios](#crash_fs-power_cut-scenarios-fuss-v110) and [internal/crashfs/README.md](../../internal/crashfs/README.md).
 
 `kv-op.sh` POSTs parameterized JSON. A 301, 302, 307, or 308 is followed with the same POST body. Put is `ok` only on HTTP 200 with no `error` and no `results[0].error`. A first-hop connection refusal exits non-zero. An ambiguous put sleeps until the 3s workload timeout and is recorded as `info`. Get prints `results[0].values[0][0]`. HTTP 200 with no error and no row prints nothing. Any get error exits non-zero with an empty stdout.
 
@@ -122,11 +122,14 @@ connections to the observed leader for eight seconds. The client HTTP
 endpoints remain accessible throughout the partition. Both workloads use
 linearizable reads, puts and CAS across five keys.
 
-Fuss v1.0.0 crashfs disables shared mmap. rqlite needs it for bbolt's
-`raft.db` and SQLite's WAL shared-memory file (`-shm`). rqlite v10 removed
-`-on-disk-path`. Keep the entire positional data directory on the native
-filesystem for these scenarios. A process kill leaves the OS page cache
-intact. [Fuss crashfs filesystem limits](../../internal/crashfs/README.md)
+These two scenarios keep the entire positional data directory on the native
+filesystem, so a process kill leaves the OS page cache intact. For full
+power-loss testing that drops un-fsynced writes, directory entries, and cached
+pages via Fuss v1.1.0's cached write-through `crashfs` (which supports
+`MAP_SHARED` `mmap` for bbolt's `raft.db` and SQLite's WAL `-shm` with
+unmount-and-remount page-cache purging), see
+[crash_fs power_cut scenarios](#crash_fs-power_cut-scenarios-fuss-v110) and
+[internal/crashfs/README.md](../../internal/crashfs/README.md).
 
 ### Build
 
@@ -230,3 +233,63 @@ counts sum the three replicas' persistence log entries before shutdown.
 Every trial recorded a fault overlapping an in-flight operation and successful
 gets, puts and CAS after recovery. Each killed node had persisted three or
 four incremental snapshots before its restart.
+
+## crash_fs power_cut scenarios (Fuss v1.1.0)
+
+Fuss v1.1.0 switches `crashfs` to cached write-through mode with a 5-step
+unmount-and-remount `power_cut` lifecycle, enabling `MAP_SHARED` `mmap` for
+bbolt's `raft.db` and SQLite's WAL `-shm` while still purging 100% of cached
+pages and rolling back un-fsynced writes and directory operations on Linux
+`/dev/fuse`.
+
+Three scenarios reuse `start-node.sh`, `ready.sh`, and `kv-op.sh` with all
+persistent node state (`raft.db`, `db.sqlite*`, `wal-staging/`, `wsnapshots/`)
+mounted under `topology.crash_fs: true`, `RQLITE_RAFT_SNAP=15`,
+`RQLITE_RAFT_SNAP_INT=1s`, and `RQLITE_READ_LEVEL=linearizable` across five
+keys (`put`, `get`, `cas`), checked with `porcupine`, `set`,
+`eventually_available`, `fault_action_fired: power_cut`, and
+`fault_during_inflight`:
+
+- `rqlite-powercut-leader.yaml`: single-node `power_cut` against the tracked
+  leader (`target: leader`, `restart_delay: 2s`).
+- `rqlite-powercut-all.yaml`: correlated all-node `power_cut` (`scope: all`,
+  `restart_delay: 2s`) dropping volatile state across all three replicas
+  simultaneously.
+- `rqlite-powercut-all-torn.yaml`: correlated all-node `power_cut` with
+  `torn_writes: true` (4096-byte deterministic sector-prefix tearing).
+
+### Run Linux Docker `/dev/fuse` sweeps
+
+Build a Linux `fuss` binary (e.g., `GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o /tmp/fuss-linux .`) and run inside a Linux container with `/dev/fuse`, `fusermount3`, `python3`, `curl`, and pinned `rqlited v10.10.0`:
+
+```sh
+for pair in \
+  "rqlite-powercut-leader.yaml:leader" \
+  "rqlite-powercut-all.yaml:all" \
+  "rqlite-powercut-all-torn.yaml:torn"
+do
+  cfg="${pair%%:*}"
+  name="${pair##*:}"
+  mkdir -p "/tmp/fuss-rqlite-bundles/$name"
+  for seed in 1 2 3 4 5; do
+    RQLITE_READ_LEVEL=linearizable /usr/local/bin/fuss \
+      -target=/tmp/rqlited \
+      -target-config="examples/rqlite/$cfg" \
+      -seed="$seed" -n=1 \
+      -save-bundle="/tmp/fuss-rqlite-bundles/$name/seed-$seed" \
+      -json > "/tmp/fuss-rqlite-bundles/$name/seed-$seed.jsonl"
+  done
+done
+```
+
+### Observed Linux `/dev/fuse` results (`rqlited v10.10.0`)
+
+All three 5-seed sweeps ran inside Linux arm64 Docker (`--device /dev/fuse --cap-add SYS_ADMIN`) against `rqlited v10.10.0` (SQLite 3.54.1) with zero mount or process leaks (`MOUNTS=0 PROCS=0` after every sweep) and zero `NONLINEARIZABLE` or `LOST WRITE` verdicts (`porcupine` 15/15, `set` 15/15, `eventually_available` 15/15).
+
+| Sweep | Trial verdicts (seeds 1–5) | Acks by seed | Pre-cut incremental snapshots (3-node sum) | `crashfs` rollback ranges per cut |
+| --- | --- | --- | --- | --- |
+| Leader (`rqlite-powercut-leader.yaml`) | 5 PASS | 349, 330, 337, 358, 346 | 15, 12, 13, 14, 15 | `dropped_files=3`, `dropped_bytes=8727–95072`, `dropped_dir_ops=45–52`, `removed_inodes=21–23` |
+| All-node (`rqlite-powercut-all.yaml`) | 5 PASS *(seed 1 single-seed `UNMET_SOMETIMES fault_during_inflight`; 4/5 across sweep)* | 385, 311, 374, 339, 329 | 12, 12, 14, 13, 13 | `dropped_files=9`, `dropped_bytes=63261–182741`, `dropped_dir_ops=135–149`, `removed_inodes=63–67` |
+| All-node torn (`rqlite-powercut-all-torn.yaml`, `-n 5`) | 5 PASS *(exit 0; `fault_during_inflight` 3/5 across sweep)* | 277, 311, 371, 340, 330 | 14, 15, 14, 12, 15 *(from per-seed bundles)* | `dropped_files=9`, `dropped_bytes=5762–63635`, `dropped_dir_ops=136–156`, `removed_inodes=64–69`, `torn_files=5–6`, `torn_bytes=32779–65546` |
+
+An explicit `-seed=4 -n=1 -save-bundle` run of `rqlite-powercut-all-torn.yaml` also returned `PASS` (`343` acks, `dropped_files=9`, `dropped_bytes=47127`, `dropped_dir_ops=156`, `removed_inodes=69`, `torn_files=6`, `torn_bytes=61454`, zero `input/output error` or storage errors in `node_*.log`, `MOUNTS=0 PROCS=0`). (An earlier run before fixing `crashfs` `FUSE_INTERRUPT` handling hit a spurious `sync .../wsnapshots: input/output error` on `seed 4`; fixing `Fsyncdir`/`Write`/`Fsync`/`Flush` to return `EINTR` instead of `EIO` on unfrozen `ctx.Err()` resolved it.)

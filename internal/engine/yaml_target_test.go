@@ -1577,6 +1577,70 @@ func checkYAMLKeys(t reflect.Type, n *yaml.Node, path string) error {
 	}
 }
 
+func TestCrashFSPowerCutScenariosLoad(t *testing.T) {
+	for _, path := range []string{
+		"examples/rqlite/rqlite-powercut-crashfs-leader.yaml",
+		"examples/rqlite/rqlite-powercut-crashfs-all.yaml",
+		"examples/openbao/openbao-powercut-leader.yaml",
+		"examples/openbao/openbao-powercut-all.yaml",
+	} {
+		t.Run(path, func(t *testing.T) {
+			a, err := LoadYAMLTarget(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			topo := a.cfg.Topology
+			if topo.Nodes != 3 || !topo.CrashFS || topo.CrashFSIOMode != "write_through" {
+				t.Fatalf("topology crashfs %+v", topo)
+			}
+			w := a.cfg.Workload
+			if w.Driver != "exec_op" || w.Keyspace != 5 {
+				t.Fatalf("workload driver %s keyspace %d", w.Driver, w.Keyspace)
+			}
+			if nemesisFireCount(a.cfg.Nemesis.duration, a.cfg.Nemesis.interval) != 2 {
+				t.Fatalf("fires duration %s interval %s", a.cfg.Nemesis.duration, a.cfg.Nemesis.interval)
+			}
+			if len(a.cfg.Nemesis.Actions) == 0 {
+				t.Fatal("no nemesis actions")
+			}
+			for _, act := range a.cfg.Nemesis.Actions {
+				if act.Type != "power_cut" || !act.TornWrites || act.SectorSize != 4096 {
+					t.Fatalf("action %+v", act)
+				}
+			}
+			switch a.cfg.Name {
+			case "rqlite-powercut-crashfs-leader":
+				if a.cfg.Env["RQLITE_RAFT_SNAP"] != "64" || a.cfg.Env["RQLITE_RAFT_SNAP_INT"] != "2s" {
+					t.Fatalf("env %+v", a.cfg.Env)
+				}
+				if len(a.cfg.Nemesis.Actions) != 2 || a.cfg.Nemesis.Actions[0].Target != "leader" || a.cfg.Nemesis.Actions[1].Target != "random" {
+					t.Fatalf("actions %+v", a.cfg.Nemesis.Actions)
+				}
+			case "rqlite-powercut-crashfs-all":
+				if a.cfg.Env["RQLITE_RAFT_SNAP"] != "64" || a.cfg.Nemesis.Actions[0].Scope != "all" {
+					t.Fatalf("env %+v action %+v", a.cfg.Env, a.cfg.Nemesis.Actions[0])
+				}
+			case "openbao-powercut-leader":
+				if a.cfg.Env["OPENBAO_SEAL_KEY_FILE"] != "${dir}/seal/static.key" || a.cfg.Env["OPENBAO_RAFT_TUNED"] != "1" {
+					t.Fatalf("env %+v", a.cfg.Env)
+				}
+				if a.cfg.Nemesis.Actions[0].Target != "leader" || a.cfg.Nemesis.Actions[0].NodeFile != "${dir}/leader_node" {
+					t.Fatalf("action %+v", a.cfg.Nemesis.Actions[0])
+				}
+				if !strings.Contains(strings.Join(topo.Start, " "), "examples/openbao/start-node.sh") {
+					t.Fatalf("start %v", topo.Start)
+				}
+			case "openbao-powercut-all":
+				if a.cfg.Env["OPENBAO_RAFT_TUNED"] != "1" || a.cfg.Nemesis.Actions[0].Scope != "all" {
+					t.Fatalf("env %+v action %+v", a.cfg.Env, a.cfg.Nemesis.Actions[0])
+				}
+			default:
+				t.Fatalf("name %s", a.cfg.Name)
+			}
+		})
+	}
+}
+
 func yamlFieldTypes(t reflect.Type) map[string]reflect.Type {
 	out := map[string]reflect.Type{}
 	for i := 0; i < t.NumField(); i++ {

@@ -8,7 +8,23 @@
 # a node that has already initialized instead of forming their own Raft cluster
 # (openbao/openbao#2274). A later restart already has a raft directory and does
 # not wait.
+#
+# OPENBAO_SEAL_KEY_FILE, when set, is a 32-byte static unseal key outside the
+# node data directory (so a crashfs power_cut remount can still unseal).
+# OPENBAO_RAFT_TUNED=1 tightens Raft snapshots. A 12th argument is the trial
+# directory; the process then publishes leader_node while it is active.
 set -eu
+if [ "${1-}" = --poll ]; then
+  trial=$2 index=$3 http_port=$4 parent_pid=$5
+  while kill -0 "$parent_pid" 2>/dev/null; do
+    if curl -sf --max-time 1 "http://127.0.0.1:$http_port/v1/sys/health" >/dev/null; then
+      tmp="$trial/leader_node.$$"
+      printf 'node_%s\n' "$index" > "$tmp" && mv -f "$tmp" "$trial/leader_node"
+    fi
+    sleep 0.2
+  done
+  exit 0
+fi
 i=$1
 data_dir=$2
 binary=$3
@@ -20,6 +36,7 @@ client_0=$8
 client_1=$9
 client_2=${10}
 mode=${11}
+trial=${12-}
 
 case "$mode" in
   forward|no-standby) ;;
@@ -48,6 +65,36 @@ if [ "$i" != "0" ] && [ ! -d "$data_dir/raft" ]; then
 fi
 
 mkdir -p "$data_dir"
+config_path="$data_dir/bao.hcl"
+seal_key_line='  current_key = "ZnVzcy1vcGVuYmFvLXN0YXRpYy11bnNlYWwta2V5ISE="'
+if [ -n "${OPENBAO_SEAL_KEY_FILE:-}" ]; then
+  case "$OPENBAO_SEAL_KEY_FILE" in
+    "$data_dir"|"$data_dir"/*)
+      echo "openbao: seal key file must be outside the node data directory" >&2
+      exit 1
+      ;;
+  esac
+  mkdir -p "$(dirname "$OPENBAO_SEAL_KEY_FILE")"
+  key_bytes=0
+  if [ -f "$OPENBAO_SEAL_KEY_FILE" ]; then
+    key_bytes=$(wc -c < "$OPENBAO_SEAL_KEY_FILE" | tr -d '[:space:]')
+  fi
+  if [ "$key_bytes" -ne 32 ]; then
+    tmpkey="$(dirname "$OPENBAO_SEAL_KEY_FILE")/static.key.$i.$$"
+    printf '%s' 'fuss-openbao-static-unseal-key!!' > "$tmpkey"
+    mv -f "$tmpkey" "$OPENBAO_SEAL_KEY_FILE"
+  fi
+  seal_key_line="  current_key = \"file://${OPENBAO_SEAL_KEY_FILE}\""
+  config_path="$(dirname "$OPENBAO_SEAL_KEY_FILE")/bao-node${i}.hcl"
+fi
+raft_tune=""
+if [ "${OPENBAO_RAFT_TUNED:-}" = "1" ]; then
+  raft_tune='
+  performance_multiplier = 1
+  snapshot_threshold = 64
+  snapshot_interval = "2s"
+  trailing_logs = 32'
+fi
 forward_line=""
 standby_line=""
 if [ "$mode" = "forward" ]; then
@@ -98,7 +145,7 @@ initialize "bootstrap" {
 }'
 fi
 
-cat > "$data_dir/bao.hcl" <<EOF
+cat > "$config_path" <<EOF
 ui = false
 disable_mlock = true
 log_level = "warn"
@@ -116,14 +163,18 @@ $forward_line
 storage "raft" {
   path = "$data_dir/raft"
   node_id = "node_$i"
+$raft_tune
 $joins
 }
 
 seal "static" {
   current_key_id = "fuss-openbao-lab"
-  current_key = "ZnVzcy1vcGVuYmFvLXN0YXRpYy11bnNlYWwta2V5ISE="
+$seal_key_line
 }
 $init
 EOF
 
-exec "$binary" server -config="$data_dir/bao.hcl"
+if [ -n "$trial" ]; then
+  /bin/sh "$0" --poll "$trial" "$i" "$client_port" "$$" </dev/null >/dev/null 2>&1 &
+fi
+exec "$binary" server -config="$config_path"

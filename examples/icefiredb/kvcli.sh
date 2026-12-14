@@ -1,14 +1,19 @@
 #!/bin/sh
 # redis-cli --raw -e client for plain SET and GET.
 # -e makes a RESP error reply exit non-zero. Error text is captured and
-# never printed. One TRY or MOVED hop is followed. A GET that is not a
-# value exits 1. A SET that gets an explicit error exits 1. A SET with no
-# reply stays up until Fuss hits workload.timeout.
+# never printed to stdout. One TRY or MOVED hop is followed. A GET that fails
+# or times out exits 1. A SET with a definite pre-connect or pre-commit
+# rejection exits 1. An indeterminate SET writes a short diagnostic tag to
+# stderr and exits ${FUSS_INFO_EXIT_CODE:-120}.
 set -eu
 unset REDISCLI_AUTH
 
-hang() {
-  exec sleep 3600
+INFO_EXIT=${FUSS_INFO_EXIT_CODE:-120}
+
+info_exit() {
+  reason=${1:-ambiguous_resp}
+  printf '%s\n' "$reason" >&2
+  exit "$INFO_EXIT"
 }
 
 limited_redis() {
@@ -31,7 +36,7 @@ first_line() {
   printf '%s\n' "$1" | head -n 1
 }
 
-# Prints one line: ok, absent, reject, hang, or "redirect <addr>".
+# Prints one line: ok, absent, reject, "info <tag>", or "redirect <addr>".
 classify() {
   status=$1
   reply=$2
@@ -39,6 +44,7 @@ classify() {
   line=$(first_line "$reply")
   line=${line#(error) }
   line=${line#-}
+  lower=$(printf '%s' "$line" | tr '[:upper:]' '[:lower:]')
   case $line in
     TRY\ *)
       addr=${line#TRY }
@@ -51,13 +57,52 @@ classify() {
       printf 'redirect %s\n' "$addr"
       return
       ;;
-    ERR\ *|WRONGTYPE\ *|CLUSTERDOWN\ *|LOADING\ *|BUSY\ *|READONLY\ *)
+  esac
+  # Mid-commit Raft/server ambiguity takes precedence over generic ERR reject.
+  case $lower in
+    *"leadership lost"*)
+      printf 'info ambiguous_raft_err leadership_lost\n'
+      return
+      ;;
+    *"apply timeout"*|*timeout*)
+      printf 'info ambiguous_raft_err timeout\n'
+      return
+      ;;
+    *"raft is already shut down"*)
+      printf 'info ambiguous_raft_err raft_shutdown\n'
+      return
+      ;;
+    *"server closed the connection"*)
+      printf 'info ambiguous_transport server_closed_conn\n'
+      return
+      ;;
+  esac
+  case $line in
+    NOTLEADER*|WRONGTYPE\ *|CLUSTERDOWN\ *|LOADING\ *|BUSY\ *|READONLY\ *|ERR\ *)
       printf 'reject\n'
       return
       ;;
   esac
   if [ "$status" -ne 0 ]; then
-    printf 'hang\n'
+    case $lower in
+      *"connection refused"*)
+        printf 'reject\n'
+        return
+        ;;
+      *"not leader"*|*"no leader"*|*notleader*|*readonly*)
+        printf 'reject\n'
+        return
+        ;;
+      *"connection reset"*|*"broken pipe"*|*eof*)
+        printf 'info ambiguous_transport conn_reset\n'
+        return
+        ;;
+    esac
+    if [ "$status" -eq 124 ]; then
+      printf 'info ambiguous_transport timeout_rc=124\n'
+    else
+      printf 'info ambiguous_transport redis_cli_rc=%s\n' "$status"
+    fi
     return
   fi
   case $line in
@@ -65,7 +110,7 @@ classify() {
       if [ "$op" = get ]; then
         printf 'absent\n'
       else
-        printf 'hang\n'
+        printf 'info ambiguous_resp empty_reply\n'
       fi
       ;;
     OK)
@@ -75,7 +120,7 @@ classify() {
       if [ "$op" = get ]; then
         printf 'ok\n'
       else
-        printf 'hang\n'
+        printf 'info ambiguous_resp unexpected_reply\n'
       fi
       ;;
   esac
@@ -128,11 +173,17 @@ finish() {
     reject|redirect\ *)
       exit 1
       ;;
+    info\ *)
+      if [ "$op" = get ]; then
+        exit 1
+      fi
+      info_exit "${kind#info }"
+      ;;
     *)
       if [ "$op" = get ]; then
         exit 1
       fi
-      hang
+      info_exit "ambiguous_resp unknown"
       ;;
   esac
 }

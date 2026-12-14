@@ -47,6 +47,7 @@ type OpRecord struct {
 	CallNS          int64            `json:"call_ns"`
 	ReturnNS        int64            `json:"return_ns"`
 	Status          string           `json:"status"`
+	Error           string           `json:"error,omitempty"`
 }
 
 func (op OpRecord) clone() OpRecord {

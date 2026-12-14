@@ -29,22 +29,33 @@ func TestKVOp(t *testing.T) {
 		sql           []string
 		code          int
 		body, output  string
-		exit          int // -1 means the request remains pending until cancelled
+		exit          int
+		wantStderr    string
 	}{
-		{"put", "put", "", upsert, 200, `{"results":[{"rows_affected":1}]}`, "", 0},
-		{"found", "get", "", get, 200, `{"results":[{"values":[["value"]]}]}`, "value", 0},
-		{"absent", "get", "", get, 200, `{"results":[{"columns":["v"]}]}`, "", 0},
-		{"cas-insert", "cas", "", create, 200, `{"results":[{"rows_affected":1}]}`, "", 0},
-		{"cas-update", "cas", "old", update, 200, `{"results":[{"rows_affected":1}]}`, "", 0},
-		{"cas-miss", "cas", "old", update, 200, `{"results":[{"rows_affected":0}]}`, "", 1},
-		{"cas-zero-omitted", "cas", "", create, 200, `{"results":[{}]}`, "", 1},
-		{"read-500", "get", "", get, 500, "failed", "", 1},
-		{"malformed-read", "get", "", get, 200, `{"results":[{"values":"x"}]}`, "", 1},
-		{"read-error", "get", "", get, 200, `{"results":[{"error":"query failed"}]}`, "", 1},
-		{"read-error-v2", "get", "", get, 200, `{"results":[{"error_v2":{"message":"no leader"}}]}`, "", 1},
-		{"server-error", "put", "", upsert, 500, "failed", "", -1},
-		{"forward-error", "cas", "old", update, 200, `{"results":[{"error":"forward timeout"}]}`, "", -1},
-		{"write-error-v2", "put", "", upsert, 200, `{"results":[{"error_v2":{"message":"timeout"}}]}`, "", -1},
+		{"put", "put", "", upsert, 200, `{"results":[{"rows_affected":1}]}`, "", 0, ""},
+		{"found", "get", "", get, 200, `{"results":[{"values":[["value"]]}]}`, "value", 0, ""},
+		{"absent", "get", "", get, 200, `{"results":[{"columns":["v"]}]}`, "", 0, ""},
+		{"cas-insert", "cas", "", create, 200, `{"results":[{"rows_affected":1}]}`, "", 0, ""},
+		{"cas-update", "cas", "old", update, 200, `{"results":[{"rows_affected":1}]}`, "", 0, ""},
+		{"cas-miss", "cas", "old", update, 200, `{"results":[{"rows_affected":0}]}`, "", 1, ""},
+		{"cas-zero-omitted", "cas", "", create, 200, `{"results":[{}]}`, "", 1, ""},
+		{"read-500", "get", "", get, 500, "failed", "", 1, ""},
+		{"malformed-read", "get", "", get, 200, `{"results":[{"values":"x"}]}`, "", 1, ""},
+		{"read-error", "get", "", get, 200, `{"results":[{"error":"query failed"}]}`, "", 1, ""},
+		{"read-error-v2", "get", "", get, 200, `{"results":[{"error_v2":{"message":"no leader"}}]}`, "", 1, ""},
+		{"put-400", "put", "", upsert, 400, "bad request", "", 1, ""},
+		{"put-503-not-leader", "put", "", upsert, 503, "not leader", "", 1, ""},
+		{"put-503-leader-not-found", "put", "", upsert, 503, "leader not found", "", 1, ""},
+		{"put-503-failed-to-reach-leader", "put", "", upsert, 503, "failed to reach leader", "", 1, ""},
+		{"put-503-cannot-determine-leader", "put", "", upsert, 503, "cannot determine leader", "", 1, ""},
+		{"put-503-ambiguous", "put", "", upsert, 503, "busy", "", 120, "ambiguous_http status=503"},
+		{"put-sql-syntax-err", "put", "", upsert, 200, `{"results":[{"error":"near \"X\": syntax error"}]}`, "", 1, ""},
+		{"put-not-leader-json", "put", "", upsert, 200, `{"error":"not leader"}`, "", 1, ""},
+		{"put-stale-read-json", "put", "", upsert, 200, `{"error":"stale read"}`, "", 1, ""},
+		{"server-error", "put", "", upsert, 500, "failed", "", 120, "ambiguous_http status=500"},
+		{"leadership-lost", "put", "", upsert, 200, `{"results":[{"error":"leadership lost"}]}`, "", 120, "ambiguous_raft_err leadership_lost"},
+		{"forward-error", "cas", "old", update, 200, `{"results":[{"error":"forward timeout"}]}`, "", 120, "ambiguous_raft_err forward_timeout"},
+		{"write-error-v2", "put", "", upsert, 200, `{"results":[{"error_v2":{"message":"timeout"}}]}`, "", 120, "ambiguous_raft_err timeout"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -67,8 +78,9 @@ func TestKVOp(t *testing.T) {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
 			cmd := exec.CommandContext(ctx, "./kv-op.sh", tc.op, strings.TrimPrefix(server.URL, "http://"), key, value, tc.old)
-			var out strings.Builder
+			var out, errOut strings.Builder
 			cmd.Stdout = &out
+			cmd.Stderr = &errOut
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
@@ -79,21 +91,12 @@ func TestKVOp(t *testing.T) {
 			case <-ctx.Done():
 				t.Fatal("request never reached server")
 			}
-			if tc.exit == -1 {
-				select {
-				case err := <-done:
-					t.Fatalf("ambiguous write returned: %v", err)
-				case <-time.After(250 * time.Millisecond):
-				}
-				cancel()
-				if err := <-done; err == nil {
-					t.Fatal("expected cancellation")
-				}
-			} else {
-				err := <-done
-				if got := cmd.ProcessState.ExitCode(); got != tc.exit {
-					t.Fatalf("exit %d: %v", got, err)
-				}
+			err := <-done
+			if got := cmd.ProcessState.ExitCode(); got != tc.exit {
+				t.Fatalf("exit %d (stderr=%q): %v; want %d", got, errOut.String(), err, tc.exit)
+			}
+			if tc.wantStderr != "" && !strings.Contains(errOut.String(), tc.wantStderr) {
+				t.Fatalf("stderr %q; want substring %q", errOut.String(), tc.wantStderr)
 			}
 			if out.String() != tc.output {
 				t.Fatalf("stdout %q", out.String())
@@ -102,8 +105,8 @@ func TestKVOp(t *testing.T) {
 	}
 }
 
-// Wait for curl's own deadline, then check that an ambiguous CAS is still
-// pending. Cancelling the process group matches applyExecOp.
+// Wait for curl's own deadline, then verify an ambiguous CAS exits 120 with a
+// diagnostic stderr tag instead of hanging.
 func TestCASTransportTimeout(t *testing.T) {
 	disconnected := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +118,8 @@ func TestCASTransportTimeout(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "./kv-op.sh", "cas", strings.TrimPrefix(server.URL, "http://"), "k", "new", "old")
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	if err := cmd.Start(); err != nil {
@@ -127,14 +132,12 @@ func TestCASTransportTimeout(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("HTTP timeout never reached server")
 	}
-	select {
-	case err := <-done:
-		t.Fatalf("ambiguous timeout returned: %v", err)
-	case <-time.After(250 * time.Millisecond):
+	_ = <-done
+	if got := cmd.ProcessState.ExitCode(); got != 120 {
+		t.Fatalf("ambiguous timeout exit = %d (stderr=%q); want 120", got, stderr.String())
 	}
-	cancel()
-	if err := <-done; err == nil {
-		t.Fatal("expected cancellation")
+	if !strings.Contains(stderr.String(), "ambiguous_transport curl_rc=28") {
+		t.Fatalf("stderr = %q; want ambiguous_transport curl_rc=28", stderr.String())
 	}
 }
 

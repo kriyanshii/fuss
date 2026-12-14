@@ -867,6 +867,8 @@ func TestRqliteKVOpClassifies(t *testing.T) {
 			fmt.Fprint(w, `{"error":"leader unknown"}`)
 		case strings.Contains(string(body), `"status"`):
 			http.Error(w, "down", http.StatusInternalServerError)
+		case strings.Contains(string(body), `"lost"`):
+			fmt.Fprint(w, `{"results":[{"error":"leadership lost"}]}`)
 		case strings.Contains(string(body), "CREATE TABLE"):
 			fmt.Fprint(w, `{"results":[{"rows_affected":0}]}`)
 		default:
@@ -901,19 +903,23 @@ func TestRqliteKVOpClassifies(t *testing.T) {
 		t.Fatalf("redirect: err=%v landed=%q", redirected.err, landed)
 	}
 
-	held := exec.Command("/bin/sh", "examples/rqlite/kv-op.sh", "put", host, "sql", "v")
-	held.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	if err := held.Start(); err != nil {
-		t.Fatal(err)
+	// Deterministic SQL error exits 1 (StatusFail); indeterminate Raft/HTTP errors exit 120 (StatusInfo).
+	sqlFail := exec.Command("/bin/sh", "examples/rqlite/kv-op.sh", "put", host, "sql", "v")
+	_ = sqlFail.Run()
+	if got := sqlFail.ProcessState.ExitCode(); got != 1 {
+		t.Fatalf("put deterministic sql error exit = %d; want 1", got)
 	}
-	done := make(chan error, 1)
-	go func() { done <- held.Wait() }()
-	select {
-	case err := <-done:
-		t.Fatalf("put error exited: %v", err)
-	case <-time.After(300 * time.Millisecond):
-		_ = syscall.Kill(-held.Process.Pid, syscall.SIGKILL)
-		<-done
+	for _, key := range []string{"lost", "status"} {
+		ambig := exec.Command("/bin/sh", "examples/rqlite/kv-op.sh", "put", host, key, "v")
+		var stderr strings.Builder
+		ambig.Stderr = &stderr
+		_ = ambig.Run()
+		if got := ambig.ProcessState.ExitCode(); got != ExecOpInfoExitCode {
+			t.Fatalf("put %s exit = %d (stderr=%q); want %d", key, got, stderr.String(), ExecOpInfoExitCode)
+		}
+		if strings.TrimSpace(stderr.String()) == "" {
+			t.Fatalf("put %s exited %d with empty stderr", key, ExecOpInfoExitCode)
+		}
 	}
 
 	ready := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

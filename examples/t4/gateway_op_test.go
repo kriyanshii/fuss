@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestGatewayOpLinearizable(t *testing.T) {
@@ -92,29 +91,88 @@ func TestGatewayOpLinearizable(t *testing.T) {
 	}
 }
 
-func TestGatewayOpPutTimeoutStaysUp(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "no leader", http.StatusServiceUnavailable)
-	}))
-	defer srv.Close()
-	addr := strings.TrimPrefix(srv.URL, "http://")
-	cmd := exec.Command("/bin/sh", "gateway-op.sh", addr, "put", "k0", "v", "")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+func TestGatewayOpStatusClassification(t *testing.T) {
+	tests := []struct {
+		name       string
+		op         string
+		statusCode int
+		body       string
+		wantExit   int
+		wantStderr string
+	}{
+		{"put-500-info", "put", http.StatusInternalServerError, "boom", 120, "ambiguous_http status=500"},
+		{"put-502-info", "put", http.StatusBadGateway, "bad gateway", 120, "ambiguous_http status=502"},
+		{"put-504-info", "put", http.StatusGatewayTimeout, "timeout", 120, "ambiguous_http status=504"},
+		{"put-503-ambiguous-info", "put", http.StatusServiceUnavailable, "overloaded", 120, "ambiguous_http status=503"},
+		{"put-503-no-leader-fail", "put", http.StatusServiceUnavailable, "no leader", 1, ""},
+		{"put-503-not-leader-fail", "put", http.StatusServiceUnavailable, `{"error":"not leader"}`, 1, ""},
+		{"put-400-fail", "put", http.StatusBadRequest, "bad req", 1, ""},
+		{"put-409-fail", "put", http.StatusConflict, "conflict", 1, ""},
+		{"put-200-leadership-lost-info", "put", http.StatusOK, `{"error":"leadership lost"}`, 120, "ambiguous_raft_err leadership_lost"},
+		{"cas-200-timeout-info", "cas", http.StatusOK, `{"error":"apply timeout"}`, 120, "ambiguous_raft_err timeout"},
+		{"put-200-not-leader-fail", "put", http.StatusOK, `{"error":"not leader"}`, 1, ""},
+		{"get-500-fail", "get", http.StatusInternalServerError, "boom", 1, ""},
+		{"get-503-fail", "get", http.StatusServiceUnavailable, "overloaded", 1, ""},
 	}
-	t.Cleanup(func() {
-		if cmd.Process != nil {
-			_ = cmd.Process.Kill()
-			_, _ = cmd.Process.Wait()
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.statusCode)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer srv.Close()
+			addr := strings.TrimPrefix(srv.URL, "http://")
+			cmd := exec.Command("/bin/sh", "gateway-op.sh", addr, tc.op, "k0", "v", "")
+			var stderr strings.Builder
+			cmd.Stderr = &stderr
+			err := cmd.Run()
+			if err == nil {
+				t.Fatalf("expected non-zero exit %d, got 0", tc.wantExit)
+			}
+			if got := cmd.ProcessState.ExitCode(); got != tc.wantExit {
+				t.Fatalf("exit = %d (stderr=%q); want %d", got, stderr.String(), tc.wantExit)
+			}
+			if tc.wantStderr != "" && !strings.Contains(stderr.String(), tc.wantStderr) {
+				t.Fatalf("stderr = %q; want substring %q", stderr.String(), tc.wantStderr)
+			}
+		})
+	}
+
+	t.Run("put-transport-timeout-info", func(t *testing.T) {
+		done := make(chan struct{})
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			select {
+			case <-r.Context().Done():
+			case <-done:
+			}
+		}))
+		defer func() {
+			close(done)
+			srv.Close()
+		}()
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		cmd := exec.Command("/bin/sh", "gateway-op.sh", addr, "put", "k0", "v", "")
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		_ = cmd.Run()
+		if got := cmd.ProcessState.ExitCode(); got != 120 {
+			t.Fatalf("timeout exit = %d (stderr=%q); want 120", got, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "ambiguous_transport curl_rc=28") {
+			t.Fatalf("stderr = %q; want ambiguous_transport curl_rc=28", stderr.String())
 		}
 	})
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-	select {
-	case err := <-done:
-		t.Fatalf("put exited before the deadline: %v", err)
-	case <-time.After(500 * time.Millisecond):
-	}
+
+	t.Run("put-refused-fail", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		addr := strings.TrimPrefix(srv.URL, "http://")
+		srv.Close()
+		cmd := exec.Command("/bin/sh", "gateway-op.sh", addr, "put", "k0", "v", "")
+		_ = cmd.Run()
+		if got := cmd.ProcessState.ExitCode(); got != 1 {
+			t.Fatalf("refused exit = %d; want 1", got)
+		}
+	})
 }
 
 func runOp(t *testing.T, script, addr, op, key, value, old string) ([]byte, error) {

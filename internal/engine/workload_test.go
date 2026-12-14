@@ -239,6 +239,110 @@ func TestExecOpStatus(t *testing.T) {
 	}
 }
 
+func TestExecOpInfoExitCodeContract(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Exit 0 on put and get (StatusOK, stdout parsed for get).
+	status, val, absent, detail := applyExecOpWithDetail(ctx, []string{"/bin/sh", "-c", "exit 0"}, history.OpPut)
+	if status != history.StatusOK || val != "" || absent || detail != "" {
+		t.Fatalf("put exit 0 = (%s, %q, absent=%v, detail=%q)", status, val, absent, detail)
+	}
+	status, val, absent, detail = applyExecOpWithDetail(ctx, []string{"/bin/sh", "-c", "printf 'val-42\\n'"}, history.OpGet)
+	if status != history.StatusOK || val != "val-42" || absent || detail != "" {
+		t.Fatalf("get exit 0 = (%s, %q, absent=%v, detail=%q)", status, val, absent, detail)
+	}
+
+	// 2. Exit 1 on put -> StatusFail.
+	status, _, _, detail = applyExecOpWithDetail(ctx, []string{"/bin/sh", "-c", "echo 'rejected' >&2; exit 1"}, history.OpPut)
+	if status != history.StatusFail || detail != "rejected" {
+		t.Fatalf("put exit 1 = (%s, detail=%q); want fail, rejected", status, detail)
+	}
+
+	// 3. Exit 120 on put, cas, and delete -> StatusInfo with trimmed stderr retained.
+	for _, op := range []string{history.OpPut, history.OpCas, "delete"} {
+		status, _, _, detail = applyExecOpWithDetail(ctx, []string{"/bin/sh", "-c", "printf '  ambiguous_raft_err\\nleadership_lost  \\n' >&2; exit 120"}, op)
+		if status != history.StatusInfo || detail != "ambiguous_raft_err leadership_lost" {
+			t.Fatalf("%s exit 120 = (%s, detail=%q); want info, 'ambiguous_raft_err leadership_lost'", op, status, detail)
+		}
+	}
+
+	// Verify opRunner records StatusInfo + trimmed Error in history.jsonl (not a harness error).
+	y := &YAMLAdapter{cfg: yamlTarget{Workload: yamlWorkload{
+		Driver: "exec_op",
+		Exec: yamlExecWorkload{
+			Put: []string{"/bin/sh", "-c", "echo 'ambiguous_transport curl_rc=52' >&2; exit \"$FUSS_INFO_EXIT_CODE\""},
+		},
+	}}}
+	log := history.NewLog(time.Now())
+	r := &opRunner{
+		process:  1,
+		rng:      rand.New(rand.NewSource(7)),
+		log:      log,
+		keyspace: 1,
+		ops:      []string{history.OpPut},
+		targets:  []string{"127.0.0.1:1"},
+		timeout:  time.Second,
+		last:     map[string]string{},
+		invokeDetail: func(c context.Context, op, key, value, old, target string, expectedVersion int64) (string, string, bool, *int64, string) {
+			return y.doOpDetail(c, nil, nil, op, key, value, old, target, 1, expectedVersion)
+		},
+	}
+	r.once(ctx, true, "127.0.0.1:1")
+	snap := log.Snapshot()
+	if len(snap) != 1 || snap[0].Status != history.StatusInfo || snap[0].Error != "ambiguous_transport curl_rc=52" {
+		t.Fatalf("recorded op = %+v; want StatusInfo with stderr error", snap)
+	}
+	jsonl, err := history.WriteJSONL(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(jsonl), `"status":"info"`) || !strings.Contains(string(jsonl), `"error":"ambiguous_transport curl_rc=52"`) {
+		t.Fatalf("history.jsonl missing status/error:\n%s", jsonl)
+	}
+
+	// 4. Exit 120 on get and parent timeout on get -> consistent StatusFail read policy.
+	status, _, _, detail = applyExecOpWithDetail(ctx, []string{"/bin/sh", "-c", "echo 'read_err' >&2; exit 120"}, history.OpGet)
+	if status != history.StatusFail || detail != "read_err" {
+		t.Fatalf("get exit 120 = (%s, detail=%q); want fail, read_err", status, detail)
+	}
+	getTimeoutCtx, getCancel := context.WithTimeout(ctx, 30*time.Millisecond)
+	defer getCancel()
+	status, _, _, _ = applyExecOpWithDetail(getTimeoutCtx, []string{"/bin/sleep", "2"}, history.OpGet)
+	if status != history.StatusFail {
+		t.Fatalf("get parent timeout = %s; want fail", status)
+	}
+
+	// 5. Subprocess receives FUSS_INFO_EXIT_CODE=120 in its environment (overriding any prior value).
+	t.Setenv(EnvInfoExitCode, "99")
+	status, val, absent, _ = applyExecOpWithDetail(ctx, []string{"/bin/sh", "-c", `printf '%s' "$FUSS_INFO_EXIT_CODE"`}, history.OpGet)
+	if status != history.StatusOK || absent || val != strconv.Itoa(ExecOpInfoExitCode) {
+		t.Fatalf("env %s = (%s, %q, absent=%v); want ok, %d", EnvInfoExitCode, status, val, absent, ExecOpInfoExitCode)
+	}
+
+	// 6. Exit 127 / missing binary -> StatusFail (never StatusInfo).
+	status, _, _, _ = applyExecOpWithDetail(ctx, []string{"/bin/sh", "-c", "exit 127"}, history.OpPut)
+	if status != history.StatusFail {
+		t.Fatalf("put exit 127 = %s; want fail", status)
+	}
+	status, _, _, _ = applyExecOpWithDetail(ctx, []string{filepath.Join(t.TempDir(), "does-not-exist")}, history.OpPut)
+	if status != history.StatusFail {
+		t.Fatalf("missing binary = %s; want fail", status)
+	}
+	// Signal death without parent timeout -> StatusFail (never StatusInfo).
+	status, _, _, _ = applyExecOpWithDetail(ctx, []string{"/bin/sh", "-c", "kill -9 $$"}, history.OpPut)
+	if status != history.StatusFail {
+		t.Fatalf("signal death without timeout = %s; want fail", status)
+	}
+
+	// 7. Parent per-op context timeout on write -> StatusInfo even with ExitCode() == -1.
+	putTimeoutCtx, putCancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer putCancel()
+	status, _, _, _ = applyExecOpWithDetail(putTimeoutCtx, []string{"/bin/sleep", "2"}, history.OpPut)
+	if status != history.StatusInfo {
+		t.Fatalf("put parent timeout = %s; want info", status)
+	}
+}
+
 func TestExecOpTimeoutKillsProcessGroup(t *testing.T) {
 	pidPath := filepath.Join(t.TempDir(), "child.pid")
 	script := fmt.Sprintf("sleep 30 & echo $! > %q; wait", pidPath)

@@ -43,7 +43,7 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 | --- | --- |
 | `bundle.json` | Always. `format` is `1`. Keys: `format`, `fuss_revision`, `target` (`name`, `binary`, `checksum`, optional `version`), `seed`, `scenario`, `scenario_sha256`, `inputs` (`seed`, `n`, `scenario`), `ack`, `cut`, `read`, `verdict`, optional `minimized`, `no_kill`, `check_reason`, `evidence.topology`. |
 | `scenario.yaml` | Always. The checksum in `bundle.json` is of this copy. |
-| `history.jsonl` | One operation per line: `process`, `op`, `key`, `value`, `call_ns`, `return_ns`, `status`. Optional: `old_value`, `expected_version`, `version`, `from`, `to`, `amount`, `balances`, `target`. `history.edn` is the same history. |
+| `history.jsonl` | One operation per line: `process`, `op`, `key`, `value`, `call_ns`, `return_ns`, `status`. Optional: `old_value`, `expected_version`, `version`, `from`, `to`, `amount`, `balances`, `target`, `error`. `history.edn` is the same history. |
 | `nemesis_events.json` | A JSON array. Each event has `timestamp_ns` and `action`. Optional: `targets`, `mode`, `direction`, `flow`, `details`, and the `run_command` fields (`name`, `phase`, `target_node_id`, `target_index`, `cmd`, `heal_cmd`, `at_ms`, `duration_ms`, `timeout_ms`, `on_error`, `exit_code`, `timed_out`, `stdout_tail`, `stderr_tail`, `pair`). |
 | `summary.txt` | The non-PASS checker text, when there is any. |
 | `porcupine.html` | When Porcupine wrote a trace. |
@@ -55,3 +55,19 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 ### Replay
 
 `-replay-bundle` replays the nemesis schedule recorded in `nemesis_events.json`. `actionForReplay` applies the saved node indices for `power_cut`, `pause_node`, and every other targeted action. It does not re-read `node_file` for `target: leader`. A target with non-deterministic leader election can diverge on replay unless the initial leader is stabilized before the schedule runs.
+
+## `exec_op` status exit codes (additive)
+
+Fuss exports `FUSS_INFO_EXIT_CODE=120` (`engine.EnvInfoExitCode` / `engine.ExecOpInfoExitCode`) to every `exec_op` subprocess so adapters can signal indeterminate outcomes immediately without stalling until `workload.timeout`.
+
+Exit classification precedence for `exec_op`:
+
+| Outcome | Mutating ops (`put`, `cas`, `vcas`, `transfer`, `delete`) | Non-mutating reads (`get`, `read_all`) |
+| --- | --- | --- |
+| Exit `0` | `ok` | `ok` (empty stdout on `get` is absent) |
+| Parent `workload.timeout` / context cancellation | `info` | `fail` |
+| Exit `120` (`FUSS_INFO_EXIT_CODE`) | `info` | `fail` |
+| Any other non-zero exit (`1–119`, `121–255`), signal death without timeout, or spawn error | `fail` | `fail` |
+
+- Trimmed, whitespace-collapsed `stderr` (bounded to 512 bytes) from non-`ok` `exec_op` calls is recorded in the optional `error` field of `history.jsonl` (and carried into `triage.json` `op_excerpt`). Exit `120` is a normal workload `info` outcome, never a harness error.
+- **Backwards compatibility:** Adapters that do not opt in to exit `120` continue to work identically—exiting `0` for `ok`, any other non-zero exit for `fail`, or blocking until `workload.timeout` to record `info` on mutating ops.

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -29,6 +30,19 @@ import (
 // workloadSettle is how long to wait after cancelling workers so an
 // in-flight server-side commit can finish before read-back.
 const workloadSettle = 200 * time.Millisecond
+
+// ExecOpInfoExitCode is the explicit exit status an exec_op adapter returns to
+// classify a mutating operation as indeterminate (history.StatusInfo) without
+// blocking until workload.timeout.
+const ExecOpInfoExitCode = 120
+
+// EnvInfoExitCode is exported to exec_op subprocesses with ExecOpInfoExitCode.
+const EnvInfoExitCode = "FUSS_INFO_EXIT_CODE"
+
+const (
+	execStderrCaptureLimit = 4096
+	execDetailMaxBytes     = 512
+)
 
 func (y *YAMLAdapter) workloadActive() bool {
 	return strings.TrimSpace(y.cfg.Workload.Driver) != ""
@@ -325,8 +339,8 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 				timeout:  spec.timeout,
 				last:     map[string]string{},
 				versions: map[string]int64{},
-				invoke: func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (string, string, bool, *int64) {
-					return y.doOp(ctx, base, client, op, key, value, old, target, process, expectedVersion)
+				invokeDetail: func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (string, string, bool, *int64, string) {
+					return y.doOpDetail(ctx, base, client, op, key, value, old, target, process, expectedVersion)
 				},
 			}
 			if spec.isBank() {
@@ -361,6 +375,7 @@ type opRunner struct {
 	versions     map[string]int64
 	seq          int
 	invoke       func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (status, got string, absent bool, version *int64)
+	invokeDetail func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (status, got string, absent bool, version *int64, detail string)
 	bankAccounts int
 	invokeBank   func(context.Context, history.OpRecord) history.OpRecord
 }
@@ -420,7 +435,14 @@ func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
 	expectedVersion := w.versions[key]
 	call := w.log.Now()
 	reqCtx, cancel := context.WithTimeout(ctx, w.timeout)
-	status, got, absent, version := w.invoke(reqCtx, op, key, value, old, target, expectedVersion)
+	var status, got, detail string
+	var absent bool
+	var version *int64
+	if w.invokeDetail != nil {
+		status, got, absent, version, detail = w.invokeDetail(reqCtx, op, key, value, old, target, expectedVersion)
+	} else {
+		status, got, absent, version = w.invoke(reqCtx, op, key, value, old, target, expectedVersion)
+	}
 	cancel()
 	ret := w.log.Now()
 	recVal := value
@@ -450,6 +472,9 @@ func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
 		ReturnNS: ret,
 		Status:   status,
 		Version:  version,
+	}
+	if status != history.StatusOK && detail != "" {
+		rec.Error = detail
 	}
 	if op == history.OpCas {
 		rec.OldValue = old
@@ -500,9 +525,12 @@ func (w yamlWorkload) runBankOp(ctx context.Context, base map[string]string, log
 	ctx, cancel := context.WithTimeout(ctx, w.timeout)
 	defer cancel()
 	op.CallNS = log.Now()
-	status, output, _ := applyExecOp(ctx, args, op.Op)
+	status, output, _, detail := applyExecOpWithDetail(ctx, args, op.Op)
 	op.ReturnNS = log.Now()
 	op.Status = status
+	if op.Status != history.StatusOK && detail != "" {
+		op.Error = detail
+	}
 	if op.Op == history.OpReadAll && op.Status == history.StatusOK {
 		op.Balances = decodeBankBalances(output)
 		if op.Balances == nil {
@@ -528,6 +556,11 @@ func decodeBankBalances(output string) map[string]int64 {
 }
 
 func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *http.Client, op, key, value, old, target string, process int, expectedVersion int64) (string, string, bool, *int64) {
+	status, got, absent, version, _ := y.doOpDetail(ctx, base, client, op, key, value, old, target, process, expectedVersion)
+	return status, got, absent, version
+}
+
+func (y *YAMLAdapter) doOpDetail(ctx context.Context, base map[string]string, client *http.Client, op, key, value, old, target string, process int, expectedVersion int64) (string, string, bool, *int64, string) {
 	vars := maps.Clone(base)
 	if vars == nil {
 		vars = map[string]string{}
@@ -543,8 +576,8 @@ func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *
 	}
 	addKVEncodings(vars)
 	if y.cfg.Workload.Driver == "exec_op" {
-		status, value, absent := applyExecOp(ctx, y.execArgs(op, vars), op)
-		return status, value, absent, nil
+		status, value, absent, detail := applyExecOpWithDetail(ctx, y.execArgs(op, vars), op)
+		return status, value, absent, nil, detail
 	}
 	if y.cfg.Workload.Driver == "resp_kv" {
 		infoSubstrs := append(
@@ -552,7 +585,7 @@ func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *
 			expandStringList(y.cfg.Workload.Put.InfoOnErrorContains, vars)...,
 		)
 		status, got, absent := applyRESPOp(ctx, target, op, key, value, y.cfg.Workload.timeout, infoSubstrs)
-		return status, got, absent, nil
+		return status, got, absent, nil, ""
 	}
 	spec := y.cfg.Workload.Put
 	switch op {
@@ -578,7 +611,7 @@ func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *
 	for k, v := range spec.Headers {
 		headers[k] = expandWorkload(v, vars)
 	}
-	return applyHTTPCall(ctx, client, httpCall{
+	status, got, absent, version := applyHTTPCall(ctx, client, httpCall{
 		Method:              method,
 		URL:                 expandWorkload(spec.URL, vars),
 		Body:                expandWorkload(spec.Body, vars),
@@ -589,6 +622,7 @@ func (y *YAMLAdapter) doOp(ctx context.Context, base map[string]string, client *
 		ErrorFrom:           expandStringList(spec.ErrorFrom, vars),
 		InfoOnErrorContains: expandStringList(spec.InfoOnErrorContains, vars),
 	}, op)
+	return status, got, absent, version, ""
 }
 
 func expandStringList(in []string, vars map[string]string) []string {
@@ -991,12 +1025,78 @@ func jsonScalar(v any) (string, bool) {
 	}
 }
 
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	if l.max > 0 && l.buf.Len() < l.max {
+		rem := l.max - l.buf.Len()
+		if len(p) > rem {
+			_, _ = l.buf.Write(p[:rem])
+		} else {
+			_, _ = l.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}
+
+func (l *limitedBuffer) String() string { return l.buf.String() }
+
+func trimExecDetail(raw string) string {
+	s := strings.Join(strings.Fields(raw), " ")
+	if len(s) > execDetailMaxBytes {
+		return s[:execDetailMaxBytes]
+	}
+	return s
+}
+
+func withEnvVar(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			if !replaced {
+				out = append(out, prefix+value)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, kv)
+	}
+	if !replaced {
+		out = append(out, prefix+value)
+	}
+	return out
+}
+
+// isMutatingExecOp reports whether op can mutate server state. Non-mutating
+// reads (get, read_all) normalize both parent timeouts and explicit
+// ExecOpInfoExitCode to StatusFail so failed reads never bloat indeterminate
+// write search spaces.
+func isMutatingExecOp(op string) bool {
+	switch op {
+	case history.OpGet, history.OpReadAll:
+		return false
+	default:
+		return true
+	}
+}
+
 func applyExecOp(ctx context.Context, args []string, op string) (status, value string, absent bool) {
+	status, value, absent, _ = applyExecOpWithDetail(ctx, args, op)
+	return status, value, absent
+}
+
+func applyExecOpWithDetail(ctx context.Context, args []string, op string) (status, value string, absent bool, detail string) {
 	if len(args) == 0 || args[0] == "" {
-		return history.StatusFail, "", false
+		return history.StatusFail, "", false, ""
 	}
 	args = anchorArgv(args)
 	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
+	cmd.Env = withEnvVar(os.Environ(), EnvInfoExitCode, strconv.Itoa(ExecOpInfoExitCode))
 	// The shell is not the whole command. A cancelled op has to signal the
 	// process group so a child such as nats does not outlive /bin/sh.
 	// Cancel runs before Wait, while the pid is still this process.
@@ -1008,26 +1108,38 @@ func applyExecOp(ctx context.Context, args []string, op string) (status, value s
 		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	}
 	var stdout bytes.Buffer
+	stderr := limitedBuffer{max: execStderrCaptureLimit}
 	cmd.Stdout = &stdout
-	cmd.Stderr = io.Discard
+	cmd.Stderr = &stderr
 	err := cmd.Run()
-	if ctx.Err() != nil {
-		return history.StatusInfo, "", false
-	}
-	if err != nil {
-		return history.StatusFail, "", false
-	}
-	if op == history.OpGet {
-		v := strings.TrimRight(stdout.String(), "\r\n")
-		if v == "" {
-			return history.StatusOK, "", true
+	if err == nil {
+		if op == history.OpGet {
+			v := strings.TrimRight(stdout.String(), "\r\n")
+			if v == "" {
+				return history.StatusOK, "", true, ""
+			}
+			return history.StatusOK, v, false, ""
 		}
-		return history.StatusOK, v, false
+		if op == history.OpReadAll {
+			return history.StatusOK, stdout.String(), false, ""
+		}
+		return history.StatusOK, "", false, ""
 	}
-	if op == history.OpReadAll {
-		return history.StatusOK, stdout.String(), false
+	detail = trimExecDetail(stderr.String())
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || ctx.Err() != nil {
+		if isMutatingExecOp(op) {
+			return history.StatusInfo, "", false, detail
+		}
+		return history.StatusFail, "", false, detail
 	}
-	return history.StatusOK, "", false
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == ExecOpInfoExitCode {
+		if isMutatingExecOp(op) {
+			return history.StatusInfo, "", false, detail
+		}
+		return history.StatusFail, "", false, detail
+	}
+	return history.StatusFail, "", false, detail
 }
 
 // applyRESPOp sends one RESP2 SET or GET command over TCP and classifies the reply.
@@ -1198,14 +1310,14 @@ func (y *YAMLAdapter) readBack(t *BaseTrial, log *history.Log, targets []string)
 		for _, target := range targets {
 			ctx, cancel := context.WithTimeout(t.Context(), y.cfg.Workload.timeout)
 			call := log.Now()
-			status, got, absent, version := y.doOp(ctx, base, client, history.OpGet, key, "", "", target, 0, 0)
+			status, got, absent, version, detail := y.doOpDetail(ctx, base, client, history.OpGet, key, "", "", target, 0, 0)
 			cancel()
 			ret := log.Now()
 			val := got
 			if absent || status != history.StatusOK {
 				val = ""
 			}
-			log.Append(history.OpRecord{
+			rec := history.OpRecord{
 				Process:  0,
 				Op:       history.OpGet,
 				Key:      key,
@@ -1215,7 +1327,11 @@ func (y *YAMLAdapter) readBack(t *BaseTrial, log *history.Log, targets []string)
 				ReturnNS: ret,
 				Status:   status,
 				Version:  version,
-			})
+			}
+			if status != history.StatusOK && detail != "" {
+				rec.Error = detail
+			}
+			log.Append(rec)
 			obs = append(obs, history.Observation{Key: key, Value: val, Absent: absent, Status: status})
 		}
 	}

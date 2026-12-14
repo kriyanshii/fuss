@@ -467,3 +467,53 @@ func TestTornWritePartialWriteAtErrorAccounting(t *testing.T) {
 		}
 	})
 }
+
+func TestParseIOMode(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want IOMode
+	}{
+		{"", IOModeWriteThrough},
+		{"   ", IOModeWriteThrough},
+		{"write_through", IOModeWriteThrough},
+		{" write_through ", IOModeWriteThrough},
+		{"direct", IOModeDirect},
+		{" direct ", IOModeDirect},
+	} {
+		got, err := ParseIOMode(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("ParseIOMode(%q) = %q, %v; want %q, nil", tc.raw, got, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"writeback", "cached", "DIRECT", "WriteThrough", "none"} {
+		if got, err := ParseIOMode(bad); err == nil {
+			t.Fatalf("ParseIOMode(%q) = %q, nil; want error", bad, got)
+		}
+		if _, err := MountWithOptions(t.TempDir(), t.TempDir(), MountOptions{IOMode: IOMode(bad)}); err == nil {
+			t.Fatalf("MountWithOptions(%q) succeeded; want error", bad)
+		}
+		if _, err := MountFrozenWithOptions(t.TempDir(), t.TempDir(), MountOptions{IOMode: IOMode(bad)}); err == nil {
+			t.Fatalf("MountFrozenWithOptions(%q) succeeded; want error", bad)
+		}
+	}
+}
+
+func TestFencedOpsCounterResetsPerCut(t *testing.T) {
+	var c pageCache
+	c.recordFenced()
+	c.recordFenced()
+	if got := c.fencedTotal.Load(); got != 2 {
+		t.Fatalf("fencedTotal = %d; want 2", got)
+	}
+	st1 := c.powerCut(nil, CutOptions{}, nil)
+	if st1.FencedOps != 2 {
+		t.Fatalf("first cut FencedOps = %d; want 2", st1.FencedOps)
+	}
+	st2 := c.powerCut(nil, CutOptions{}, nil)
+	if st2 != (DropStats{}) {
+		t.Fatalf("second cut = %+v; want zero DropStats", st2)
+	}
+	if got := c.fencedTotal.Load(); got != 2 {
+		t.Fatalf("fencedTotal after cuts = %d; want 2", got)
+	}
+}

@@ -523,16 +523,23 @@ func (n *cacheNode) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHan
 		}
 		return nil, 0, syscall.ENOTSUP
 	}
+	// Never allow kernel directory caching so rolled-back entries are never served stale.
+	opts &^= fuse.FOPEN_CACHE_DIR | fuse.FOPEN_KEEP_CACHE
 	return &cacheDir{dir, n, cache.generation}, opts, 0
 }
 func (dir *cacheDir) Fsyncdir(ctx context.Context, flags uint32) syscall.Errno {
 	if dir.node.mount.cache.cutFence.Load() {
+		dir.node.mount.cache.recordFenced()
 		return syscall.EIO
 	}
 	cache := &dir.node.mount.cache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if cache.cutFence.Load() || cache.frozen || cache.closed || cache.generation != dir.generation {
+	if cache.cutFence.Load() || cache.frozen {
+		cache.recordFenced()
+		return syscall.EIO
+	}
+	if cache.closed || cache.generation != dir.generation {
 		return syscall.EIO
 	}
 	if ctx.Err() != nil {
@@ -546,12 +553,14 @@ func (dir *cacheDir) Fsyncdir(ctx context.Context, flags uint32) syscall.Errno {
 
 func (n *cacheNode) created(ctx context.Context, name string, fresh bool, makeNode func() (*fs.Inode, syscall.Errno)) (*fs.Inode, syscall.Errno) {
 	if n.mount.cache.cutFence.Load() {
+		n.mount.cache.recordFenced()
 		return nil, syscall.EIO
 	}
 	cache := &n.mount.cache
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
 	if cache.cutFence.Load() || cache.frozen {
+		cache.recordFenced()
 		return nil, syscall.EIO
 	}
 	if cache.closed || ctx.Err() != nil {

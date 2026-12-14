@@ -50,20 +50,25 @@ removes it. When a tear happens, the event reports `torn_files` and
 `dropped_dir_ops`. `torn_bytes` is the prefix that was persisted.
 `dropped_bytes` is the discarded tail and any fully dropped files.
 
-Crashfs uses Linux FUSE cached write-through I/O. Shared mappings use the
-kernel page cache. Ordinary writes reach the FUSE server synchronously, where
-the existing volatile extent model applies. Entry, attribute and negative
+Crashfs defaults to Linux FUSE cached write-through I/O (`topology.crash_fs_io_mode: write_through`).
+Shared mappings use the kernel page cache. Ordinary writes reach the FUSE server synchronously
+(`CAP_WRITEBACK_CACHE` is disabled), where the existing volatile extent model applies.
+`FOPEN_KEEP_CACHE` and `FOPEN_CACHE_DIR` are never set, and entry, attribute, and negative
 lookup timeouts are zero. The kernel handles local POSIX and flock locks.
 This supports bbolt and SQLite WAL on the same mount as their other files.
+Set `topology.crash_fs_io_mode: direct` to opt back into v1.0.0 `FOPEN_DIRECT_IO` uncached I/O
+(for targets that require uncached read interception and do not use `MAP_SHARED`).
 
 Each power cut has five phases across the target set:
 
-1. Freeze the target mounts in node order. New mutating requests receive EIO.
+1. Freeze the target mounts in node order. New mutating requests receive `EIO` and increment
+   `fenced_ops_dropped` (teardown and read-only handlers such as `Flush`, `Release`, `Lookup`,
+   and `Getattr` never fail with `EIO` or block on the cache lock while frozen).
 2. Kill and drain the target process groups, releasing descriptors and mappings.
 3. Unmount the old FUSE sessions to discard their kernel cache and dentries.
 4. Roll back file extents and directory operations offline. Apply the recorded
    per-node torn-write seed when enabled.
-5. Mount fresh sessions at the original paths before restarting eligible nodes.
+5. Mount fresh sessions (preserving `io_mode`) at the original paths before restarting eligible nodes.
 
 A busy mount is retried briefly. Failure to drain, unmount, roll back or
 remount leaves the affected node stopped and marks the cut incomplete.
@@ -74,7 +79,8 @@ mapping and do not increment file or byte counters. Linux may submit mapped
 pages before an explicit sync, for example under memory pressure. Such
 writes enter the same volatile extent model as pwrite. Ordinary writes to
 bbolt and SQLite database and WAL files are accounted for there. The event
-fields are `dropped_files`, `dropped_bytes`, and `dropped_dir_ops`;
+fields are `dropped_files`, `dropped_bytes`, `dropped_dir_ops`, and `removed_inodes`;
+`fenced_ops_dropped` is included when mutating requests hit the freeze fence, and
 `torn_files` and `torn_bytes` report any persisted prefix.
 
 Mounts are torn down after node process groups stop, including on trial

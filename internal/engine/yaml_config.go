@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kriyanshii/fuss/internal/crashfs"
 	"gopkg.in/yaml.v3"
 )
 
@@ -41,6 +42,7 @@ type yamlTarget struct {
 type yamlTopology struct {
 	Nodes          int             `yaml:"nodes"`
 	CrashFS        bool            `yaml:"crash_fs"`
+	CrashFSIOMode  string          `yaml:"crash_fs_io_mode"` // "write_through" (default) or "direct"
 	DataDir        string          `yaml:"data_dir"`
 	Ports          yamlTopoPorts   `yaml:"ports"`
 	Peers          yamlTopoPeers   `yaml:"peers"`
@@ -651,6 +653,16 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	}
 	if cfg.Topology.CrashFS && cfg.Topology.Nodes <= 0 {
 		return nil, fmt.Errorf("target-config %s: topology.crash_fs requires topology.nodes", path)
+	}
+	if strings.TrimSpace(cfg.Topology.CrashFSIOMode) != "" && !cfg.Topology.CrashFS {
+		return nil, fmt.Errorf("target-config %s: topology.crash_fs_io_mode requires topology.crash_fs: true", path)
+	}
+	if cfg.Topology.CrashFS {
+		ioMode, err := crashfs.ParseIOMode(cfg.Topology.CrashFSIOMode)
+		if err != nil {
+			return nil, fmt.Errorf("target-config %s: topology.crash_fs_io_mode: %w", path, err)
+		}
+		cfg.Topology.CrashFSIOMode = string(ioMode)
 	}
 	if err := validateNemesis(path, &cfg); err != nil {
 		return nil, err

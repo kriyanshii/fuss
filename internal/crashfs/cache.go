@@ -3,15 +3,48 @@ package crashfs
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"math/rand"
 	"os"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// IOMode selects how crashfs configures kernel caching on open files.
+type IOMode string
+
+const (
+	// IOModeWriteThrough is the default cached write-through mode. Shared
+	// mappings use the Linux page cache while regular writes still reach
+	// crashfs synchronously (FUSE writeback cache stays disabled).
+	IOModeWriteThrough IOMode = "write_through"
+	// IOModeDirect opts into FOPEN_DIRECT_IO to preserve v1.0.0 uncached I/O
+	// semantics (incompatible with MAP_SHARED on kernels that disallow it).
+	IOModeDirect IOMode = "direct"
+)
+
+// ParseIOMode validates and normalizes a crashfs io_mode value.
+// Empty input defaults to IOModeWriteThrough.
+func ParseIOMode(raw string) (IOMode, error) {
+	switch strings.TrimSpace(raw) {
+	case "", string(IOModeWriteThrough):
+		return IOModeWriteThrough, nil
+	case string(IOModeDirect):
+		return IOModeDirect, nil
+	default:
+		return "", fmt.Errorf("invalid crashfs io_mode %q (want %q or %q)", raw, IOModeWriteThrough, IOModeDirect)
+	}
+}
+
+// MountOptions configures a crashfs mount.
+type MountOptions struct {
+	IOMode IOMode
+}
 
 // ErrPowerCutUnsupported identifies hosts without the prerequisites for crashfs.
 var ErrPowerCutUnsupported = errors.New("crashfs power cuts unsupported")
@@ -29,6 +62,7 @@ type DropStats struct {
 	TornFiles     int
 	TornBytes     int64
 	RemovedInodes int
+	FencedOps     int64
 	Err           error
 }
 
@@ -66,15 +100,22 @@ type dirtyFile struct {
 // Hold mu for each operation, including backing I/O. Drop advances the
 // generation so queued mutations from pre-cut handles cannot resurrect data.
 type pageCache struct {
-	mu         sync.Mutex
-	generation uint64
-	nextOrder  uint64
-	dirty      map[fileID]*dirtyFile
-	openCount  map[fileID]int
-	hidden     map[fileID]uint64
-	cutFence   atomic.Bool // rejects new FUSE requests without waiting on backing I/O
-	frozen     bool
-	closed     bool
+	mu             sync.Mutex
+	generation     uint64
+	nextOrder      uint64
+	dirty          map[fileID]*dirtyFile
+	openCount      map[fileID]int
+	hidden         map[fileID]uint64
+	cutFence       atomic.Bool  // rejects new FUSE requests without waiting on backing I/O
+	fencedTotal    atomic.Int64 // cumulative mutating FUSE ops rejected while frozen
+	fencedSinceCut atomic.Int64 // mutating FUSE ops rejected since the previous cut
+	frozen         bool
+	closed         bool
+}
+
+func (c *pageCache) recordFenced() {
+	c.fencedTotal.Add(1)
+	c.fencedSinceCut.Add(1)
 }
 
 func (c *pageCache) addHandle(id fileID) {
@@ -296,6 +337,7 @@ func (c *pageCache) powerCut(nlink func(*os.File) (uint64, error), opts CutOptio
 	}
 	c.dirty = nil
 	c.generation++
+	stats.FencedOps = c.fencedSinceCut.Swap(0)
 	return stats
 }
 

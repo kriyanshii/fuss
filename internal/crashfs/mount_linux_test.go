@@ -313,8 +313,11 @@ func TestMountedCrashFS(t *testing.T) {
 			t.Fatalf("unlink while frozen = %v; want EIO", err)
 		}
 
-		if got := mount.DropDirty(); got != (DropStats{}) {
-			t.Fatalf("drop while frozen = %+v; want zero", got)
+		if got := mount.DropDirty(); got != (DropStats{FencedOps: 7}) {
+			t.Fatalf("drop while frozen = %+v; want {FencedOps:7}", got)
+		}
+		if got := mount.FencedOpsDropped(); got != 7 {
+			t.Fatalf("FencedOpsDropped = %d; want 7", got)
 		}
 		mount.Unfreeze()
 		closeFile(t, f)
@@ -397,11 +400,15 @@ func TestCancelledContextReturnsEINTRUnfrozenAndEIOFrozen(t *testing.T) {
 	if len(m.cache.dirty) != 1 {
 		t.Fatalf("unfrozen Fsync(cancelled) flushed dirty cache: %d files", len(m.cache.dirty))
 	}
-	if errno := file.Flush(ctx); errno != syscall.EINTR {
-		t.Fatalf("unfrozen Flush(cancelled) = %v; want EINTR", errno)
+	if errno := file.Flush(ctx); errno != 0 {
+		t.Fatalf("unfrozen Flush(cancelled) = %v; want 0", errno)
+	}
+	if got := m.FencedOpsDropped(); got != 0 {
+		t.Fatalf("unfrozen FencedOpsDropped = %d; want 0", got)
 	}
 
-	// Frozen via Freeze() (cutFence + frozen): EIO must outrank ctx.Err().
+	// Frozen via Freeze() (cutFence + frozen): EIO must outrank ctx.Err() for
+	// mutating ops, while Flush still returns 0 so teardown never hangs.
 	m.Freeze()
 	if errno := dir.Fsyncdir(ctx, 0); errno != syscall.EIO {
 		t.Fatalf("frozen Fsyncdir(cancelled) = %v; want EIO", errno)
@@ -412,8 +419,11 @@ func TestCancelledContextReturnsEINTRUnfrozenAndEIOFrozen(t *testing.T) {
 	if errno := file.Fsync(ctx, 0); errno != syscall.EIO {
 		t.Fatalf("frozen Fsync(cancelled) = %v; want EIO", errno)
 	}
-	if errno := file.Flush(ctx); errno != syscall.EIO {
-		t.Fatalf("frozen Flush(cancelled) = %v; want EIO", errno)
+	if errno := file.Flush(ctx); errno != 0 {
+		t.Fatalf("frozen Flush(cancelled) = %v; want 0", errno)
+	}
+	if got := m.FencedOpsDropped(); got != 3 {
+		t.Fatalf("frozen FencedOpsDropped = %d; want 3", got)
 	}
 
 	// Also verify the under-mutex frozen flag outranks ctx.Err() even if
@@ -428,6 +438,9 @@ func TestCancelledContextReturnsEINTRUnfrozenAndEIOFrozen(t *testing.T) {
 	}
 	if errno := file.Fsync(ctx, 0); errno != syscall.EIO {
 		t.Fatalf("mu-frozen Fsync(cancelled) = %v; want EIO", errno)
+	}
+	if got := m.FencedOpsDropped(); got != 6 {
+		t.Fatalf("mu-frozen FencedOpsDropped = %d; want 6", got)
 	}
 
 	// Clean up dirty handle before TempDir removal.
@@ -500,4 +513,87 @@ func TestMountedCrashFSCloseBusyMount(t *testing.T) {
 	}
 	assertMounted(t, dir, false)
 	closeFile(t, f)
+}
+
+func TestMountedCrashFSIOModeMatrix(t *testing.T) {
+	device, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
+	if err != nil {
+		t.Skipf("/dev/fuse unavailable: %v", err)
+	}
+	device.Close()
+
+	for _, mode := range []IOMode{IOModeWriteThrough, IOModeDirect} {
+		t.Run(string(mode), func(t *testing.T) {
+			backingDir, mountDir := t.TempDir(), t.TempDir()
+			mount, err := MountWithOptions(backingDir, mountDir, MountOptions{IOMode: mode})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := mount.Close(); err != nil {
+					t.Error(err)
+				}
+			})
+			if mount.IOMode() != mode {
+				t.Fatalf("IOMode = %q; want %q", mount.IOMode(), mode)
+			}
+			wantDirect := mode == IOModeDirect
+			if gotDirect := mount.openFlags() != 0; gotDirect != wantDirect {
+				t.Fatalf("openFlags = %#x; want direct=%t", mount.openFlags(), wantDirect)
+			}
+
+			path := filepath.Join(mountDir, "data")
+			backing := filepath.Join(backingDir, "data")
+
+			// 1. Durable write persists across cut; sub-page overwrite & truncate roll back.
+			f := openFile(t, path, os.O_CREATE|os.O_RDWR, 0o600)
+			writeString(t, f, "0123456789abcdef")
+			if err := f.Sync(); err != nil {
+				t.Fatal(err)
+			}
+			syncDir(t, mountDir)
+			// Sub-page partial write at non-aligned offset.
+			if _, err := f.WriteAt([]byte("XYZ"), 5); err != nil {
+				t.Fatal(err)
+			}
+			checkFile(t, path, "01234XYZ89abcdef")
+			checkFile(t, backing, "0123456789abcdef")
+			// Volatile shrink + grow via Truncate.
+			if err := f.Truncate(4); err != nil {
+				t.Fatal(err)
+			}
+			checkFile(t, path, "0123")
+			closeFile(t, f)
+
+			// 2. Unsynced create rolls back via dir journal.
+			volatile := filepath.Join(mountDir, "volatile")
+			vf := openFile(t, volatile, os.O_CREATE|os.O_RDWR, 0o600)
+			writeString(t, vf, "ephemeral")
+			closeFile(t, vf)
+
+			st := mount.PowerCut(CutOptions{})
+			if st.Err != nil || st.Files < 1 || st.DirOps != 1 {
+				t.Fatalf("cut stats = %+v", st)
+			}
+			checkFile(t, path, "0123456789abcdef")
+			if _, err := os.Stat(volatile); !os.IsNotExist(err) {
+				t.Fatalf("unsynced file survived cut: %v", err)
+			}
+
+			// 3. Torn writes persist a sector prefix and drop the tail.
+			tf := openFile(t, path, os.O_WRONLY|os.O_TRUNC, 0)
+			payload := make([]byte, 3*4096)
+			for i := range payload {
+				payload[i] = byte('A' + (i/4096)%3)
+			}
+			if _, err := tf.Write(payload); err != nil {
+				t.Fatal(err)
+			}
+			closeFile(t, tf)
+			torn := mount.PowerCut(CutOptions{TornWrites: true, SectorSize: 4096, Seed: 11})
+			if torn.Err != nil || torn.TornFiles != 1 || torn.TornBytes <= 0 || torn.Bytes <= 0 {
+				t.Fatalf("torn cut = %+v", torn)
+			}
+		})
+	}
 }

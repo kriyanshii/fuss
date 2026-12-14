@@ -23,6 +23,7 @@ type FS struct {
 	cache     pageCache
 	journal   dirJournal
 	mountDir  string
+	ioMode    IOMode
 	served    chan struct{}
 	detached  bool
 	closeMu   sync.Mutex
@@ -55,19 +56,37 @@ func mountHelpers() []string {
 	return helpers
 }
 
-// Mount exposes an existing backing directory at a separate, empty directory.
+// Mount exposes an existing backing directory at a separate, empty directory
+// using the default cached write-through I/O mode.
 func Mount(backingDir, mountDir string) (*FS, error) {
-	return mount(backingDir, mountDir, false)
+	return MountWithOptions(backingDir, mountDir, MountOptions{})
+}
+
+// MountWithOptions exposes an existing backing directory at a separate, empty
+// directory with explicit crashfs mount options.
+func MountWithOptions(backingDir, mountDir string, opts MountOptions) (*FS, error) {
+	return mount(backingDir, mountDir, false, opts)
 }
 
 // MountFrozen keeps writers fenced until every node in a correlated cut is remounted.
-func MountFrozen(backingDir, mountDir string) (*FS, error) { return mount(backingDir, mountDir, true) }
+func MountFrozen(backingDir, mountDir string) (*FS, error) {
+	return MountFrozenWithOptions(backingDir, mountDir, MountOptions{})
+}
 
-func mount(backingDir, mountDir string, frozen bool) (*FS, error) {
+// MountFrozenWithOptions mounts in the frozen state using explicit crashfs options.
+func MountFrozenWithOptions(backingDir, mountDir string, opts MountOptions) (*FS, error) {
+	return mount(backingDir, mountDir, true, opts)
+}
+
+func mount(backingDir, mountDir string, frozen bool, mountOpts MountOptions) (*FS, error) {
+	ioMode, err := ParseIOMode(string(mountOpts.IOMode))
+	if err != nil {
+		return nil, err
+	}
 	if err := CheckSupport(); err != nil {
 		return nil, err
 	}
-	backingDir, err := resolvedDir(backingDir)
+	backingDir, err = resolvedDir(backingDir)
 	if err != nil {
 		return nil, fmt.Errorf("crashfs backing directory: %w", err)
 	}
@@ -91,7 +110,7 @@ func mount(backingDir, mountDir string, frozen bool) (*FS, error) {
 		return nil, fmt.Errorf("crashfs mount directory must be empty and unmounted: %s", mountDir)
 	}
 
-	m := &FS{mountDir: mountDir}
+	m := &FS{mountDir: mountDir, ioMode: ioMode}
 	if frozen {
 		m.cache.cutFence.Store(true)
 		m.cache.freeze()
@@ -116,8 +135,10 @@ func mount(backingDir, mountDir string, frozen bool) (*FS, error) {
 			DisableReadDirPlus: true,
 			// Reads already materialize the overlay in memory. Avoid retaining
 			// splice pipe pages across kernel read cancellation and teardown.
-			DisableSplice:        true,
-			DisabledCapabilities: fuse.CAP_WRITEBACK_CACHE | fuse.CAP_PASSTHROUGH | fuse.CAP_POSIX_LOCKS | fuse.CAP_FLOCK_LOCKS,
+			DisableSplice:            true,
+			EnableLocks:              false,
+			ExplicitDataCacheControl: false,
+			DisabledCapabilities:     fuse.CAP_WRITEBACK_CACHE | fuse.CAP_PASSTHROUGH | fuse.CAP_POSIX_LOCKS | fuse.CAP_FLOCK_LOCKS,
 		},
 	}
 	server, err := fuse.NewServer(fs.NewNodeFS(root.RootNode, opts), mountDir, &opts.MountOptions)
@@ -153,6 +174,30 @@ func resolvedDir(path string) (string, error) {
 		return "", fmt.Errorf("%s is not a directory", path)
 	}
 	return path, nil
+}
+
+// IOMode returns the active crashfs I/O mode for this mount.
+func (m *FS) IOMode() IOMode {
+	if m == nil || m.ioMode == "" {
+		return IOModeWriteThrough
+	}
+	return m.ioMode
+}
+
+func (m *FS) openFlags() uint32 {
+	if m != nil && m.ioMode == IOModeDirect {
+		return fuse.FOPEN_DIRECT_IO
+	}
+	return 0
+}
+
+// FencedOpsDropped returns the total number of mutating FUSE requests rejected
+// with EIO while the power-cut freeze fence was active on this mount.
+func (m *FS) FencedOpsDropped() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.cache.fencedTotal.Load()
 }
 
 // Freeze closes the request admission gate, including writes from kernel writeback.

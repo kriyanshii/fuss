@@ -11,10 +11,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/hanwen/go-fuse/v2/fuse"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -49,6 +51,99 @@ func TestBoltWriterHelper(t *testing.T) {
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	if err := db.Sync(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBoltReaderHelper(t *testing.T) {
+	path := os.Getenv("FUSS_TEST_BOLT_READER")
+	if path == "" {
+		return
+	}
+	db, err := bolt.Open(path, 0600, &bolt.Options{Timeout: 2 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	wantKey := os.Getenv("FUSS_TEST_BOLT_WANT_KEY")
+	wantVal := os.Getenv("FUSS_TEST_BOLT_WANT_VAL")
+	absentKey := os.Getenv("FUSS_TEST_BOLT_ABSENT_KEY")
+	if err := db.View(func(tx *bolt.Tx) error {
+		for err := range tx.Check() {
+			return fmt.Errorf("bbolt check: %w", err)
+		}
+		b := tx.Bucket([]byte("kv"))
+		if b == nil {
+			return fmt.Errorf("missing kv bucket")
+		}
+		if wantKey != "" {
+			if got := string(b.Get([]byte(wantKey))); got != wantVal {
+				return fmt.Errorf("%s = %q; want %q", wantKey, got, wantVal)
+			}
+		}
+		if absentKey != "" {
+			if got := b.Get([]byte(absentKey)); got != nil {
+				return fmt.Errorf("%s unexpectedly present: %q", absentKey, got)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func verifyBoltInSubprocess(t *testing.T, ctx context.Context, file, wantKey, wantVal, absentKey string) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBoltReaderHelper$")
+	cmd.Env = append(os.Environ(),
+		"FUSS_TEST_BOLT_READER="+file,
+		"FUSS_TEST_BOLT_WANT_KEY="+wantKey,
+		"FUSS_TEST_BOLT_WANT_VAL="+wantVal,
+		"FUSS_TEST_BOLT_ABSENT_KEY="+absentKey,
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bbolt reader subprocess failed: %v\n%s", err, out)
+	}
+}
+
+func TestBoltTornWriterHelper(t *testing.T) {
+	path := os.Getenv("FUSS_TEST_BOLT_TORN_WRITER")
+	if path == "" {
+		return
+	}
+	db, err := bolt.Open(path, 0600, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Update(func(tx *bolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists([]byte("kv"))
+		if err != nil {
+			return err
+		}
+		return b.Put([]byte("committed"), []byte("v1"))
+	}); err != nil {
+		t.Fatal(err)
+	}
+	fmt.Println("READY")
+	// Continuously write durable (NoSync: false) multi-sector transactions so the
+	// parent can freeze strictly mid-tx.write() (before bbolt's data fdatasync)
+	// and apply torn_writes without violating bbolt's own sync barrier.
+	blob := bytes.Repeat([]byte("z"), 4096)
+	for seq := 1; ; seq++ {
+		err := db.Update(func(tx *bolt.Tx) error {
+			b := tx.Bucket([]byte("kv"))
+			for i := 0; i < 8; i++ {
+				if err := b.Put([]byte(fmt.Sprintf("tx-%04d-%02d", seq, i)), blob); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			// Freeze returned EIO; wait until parent sends SIGKILL.
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			return
+		}
 	}
 }
 
@@ -143,20 +238,87 @@ func TestBboltSharedMetaAfterCut(t *testing.T) {
 		t.Fatal("pending transaction did not reach FUSE")
 	}
 	reopenAfterCut(t, back, path)
-	db, err := bolt.Open(file, 0600, &bolt.Options{Timeout: 2 * time.Second})
+	verifyBoltInSubprocess(t, ctx, file, "synced", "value", "pending")
+}
+
+func TestCrashFS_WriteThrough_BBoltTornMetaWrite(t *testing.T) {
+	back, path, m := mmapFixture(t)
+	file := filepath.Join(path, "raft.db")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBoltTornWriterHelper$")
+	cmd.Env = append(os.Environ(), "FUSS_TEST_BOLT_TORN_WRITER="+file)
+	cmd.Stderr = os.Stderr
+	in, err := cmd.StdinPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
-	if err := db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket([]byte("kv"))
-		if b == nil || string(b.Get([]byte("synced"))) != "value" || b.Get([]byte("pending")) != nil {
-			return fmt.Errorf("recovered wrong transactions")
-		}
-		return nil
-	}); err != nil {
+	defer in.Close()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
 		t.Fatal(err)
 	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if line != "READY\n" || err != nil {
+		t.Fatalf("writer readiness %q: %v", line, err)
+	}
+	syncDir(t, path)
+
+	// Wait until bbolt has dirtied at least two 4 KiB sectors in-flight, then
+	// freeze atomically while holding cache.mu so Fsync cannot clear them first.
+	deadline := time.Now().Add(5 * time.Second)
+	froze := false
+	for time.Now().Before(deadline) {
+		m.cache.mu.Lock()
+		for _, d := range m.cache.dirty {
+			if len(occupiedSectors(d, 4096)) >= 2 {
+				m.Freeze()
+				froze = true
+				break
+			}
+		}
+		m.cache.mu.Unlock()
+		if froze {
+			break
+		}
+		time.Sleep(500 * time.Microsecond)
+	}
+	if !froze {
+		t.Fatal("bbolt writer never dirtied >=2 sectors before deadline")
+	}
+
+	start := time.Now()
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("writer exited without SIGKILL")
+	}
+	if err := m.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("kill and unmount took %s", d)
+	}
+	assertMounted(t, path, false)
+	stats := m.Rollback(CutOptions{TornWrites: true, SectorSize: 4096, Seed: 7})
+	if stats.Err != nil {
+		t.Fatal(stats.Err)
+	}
+	if stats.TornFiles == 0 || stats.TornBytes == 0 || stats.Bytes == 0 {
+		t.Fatalf("expected non-vacuous torn write on bbolt file, got %+v", stats)
+	}
+	reopenAfterCut(t, back, path)
+	verifyBoltInSubprocess(t, ctx, file, "committed", "v1", "")
 }
 
 func TestSQLiteWALAfterCut(t *testing.T) {
@@ -190,7 +352,7 @@ sys.stdin.read()
 			result, err := exec.CommandContext(ctx, "python3", "-c", `
 import sqlite3, sys
 db=sqlite3.connect(sys.argv[1])
-assert db.execute("pragma quick_check").fetchall()==[("ok",)]
+assert db.execute("pragma integrity_check").fetchall()==[("ok",)]
 assert db.execute("select k,v from kv order by k").fetchall()==[(1,"checkpoint"),(2,"wal")]
 `, file).CombinedOutput()
 			if err != nil {
@@ -223,6 +385,141 @@ sys.stdin.read()
 	}
 }
 
+func TestCrashFS_WriteThrough_SQLiteWALActiveKillFencesOps(t *testing.T) {
+	back, path, m := mmapFixture(t)
+	file := filepath.Join(path, "active.db")
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "python3", "-c", `
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute("pragma journal_mode=wal").fetchone() == ("wal",)
+db.execute("pragma synchronous=full")
+db.execute("create table kv(k integer primary key, v text)")
+for i in range(1, 21):
+    db.execute("insert into kv values(?, ?)", (i, f"durable-{i}"))
+    db.commit()
+print("READY", flush=True)
+# Switch to synchronous=off and write continuously so active WAL + MAP_SHARED
+# -shm writes hit the power-cut fence before SIGKILL.
+db.execute("pragma synchronous=off")
+i = 21
+while True:
+    try:
+        db.execute("insert into kv values(?, ?)", (i, "x" * 1024))
+        db.commit()
+    except sqlite3.Error:
+        pass
+    i += 1
+`, file)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cmd.ProcessState == nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}()
+	line, err := bufio.NewReader(out).ReadString('\n')
+	if line != "READY\n" || err != nil {
+		t.Fatalf("writer readiness %q: %v", line, err)
+	}
+	syncDir(t, path)
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	m.Freeze()
+	// Give the active writer loop a brief window to hit the freeze fence.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for m.FencedOpsDropped() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err == nil {
+		t.Fatal("writer exited without SIGKILL")
+	}
+	if err := m.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Fatalf("freeze, kill, and unmount took %s", d)
+	}
+	assertMounted(t, path, false)
+	stats := m.Rollback(CutOptions{})
+	if stats.Err != nil {
+		t.Fatal(stats.Err)
+	}
+	if m.FencedOpsDropped() == 0 || stats.FencedOps != m.FencedOpsDropped() {
+		t.Fatalf("expected fenced ops during active SQLite WAL kill: total=%d stats=%+v", m.FencedOpsDropped(), stats)
+	}
+
+	reopenAfterCut(t, back, path)
+	result, err := exec.CommandContext(ctx, "python3", "-c", `
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+assert db.execute("pragma integrity_check").fetchall() == [("ok",)]
+rows = db.execute("select k, v from kv order by k").fetchall()
+want = [(i, f"durable-{i}") for i in range(1, 21)]
+assert rows == want, f"got {len(rows)} rows: {rows[:5]}..{rows[-5:]}"
+`, file).CombinedOutput()
+	if err != nil {
+		t.Fatalf("SQLite active-kill recovery: %v %s", err, result)
+	}
+}
+
+func TestCrashFS_DirectMode_DirectIOFlagBehavior(t *testing.T) {
+	if _, err := os.Stat("/dev/fuse"); os.IsNotExist(err) {
+		t.Skip("no /dev/fuse")
+	}
+	back, path := t.TempDir(), t.TempDir()
+	m, err := MountWithOptions(back, path, MountOptions{IOMode: IOModeDirect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := m.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	if m.IOMode() != IOModeDirect || m.openFlags() != fuse.FOPEN_DIRECT_IO {
+		t.Fatalf("direct mode = %q openFlags = %#x", m.IOMode(), m.openFlags())
+	}
+	// Verify FOPEN_DIRECT_IO bypasses the kernel page cache on an open handle:
+	// reading after updating the clean backing file must observe the new bytes.
+	file := filepath.Join(path, "direct.txt")
+	backingFile := filepath.Join(back, "direct.txt")
+	f := openFile(t, file, os.O_CREATE|os.O_RDWR, 0o600)
+	writeString(t, f, "aaaa")
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	syncDir(t, path)
+	buf := make([]byte, 4)
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "aaaa" {
+		t.Fatalf("initial read = %q, %v", buf, err)
+	}
+	if err := os.WriteFile(backingFile, []byte("bbbb"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "bbbb" {
+		t.Fatalf("direct-IO read after backing update = %q, %v; want bbbb (uncached)", buf, err)
+	}
+	closeFile(t, f)
+
+	// Confirm clean invalid-mode error wording.
+	if _, err := MountWithOptions(back, t.TempDir(), MountOptions{IOMode: "bogus"}); err == nil || !strings.Contains(err.Error(), "invalid crashfs io_mode") {
+		t.Fatalf("MountWithOptions(bogus) = %v", err)
+	}
+}
+
 // The extent and namespace tests also exercise logical rollback with open
 // handles. Production cuts require an unmounted filesystem through Rollback.
 func (m *FS) PowerCut(opts CutOptions) DropStats { return m.rollback(opts) }
@@ -245,13 +542,22 @@ func TestFrozenRequestsBypassCacheLock(t *testing.T) {
 		_, _, _, create := n.Create(ctx, "x", 0, 0, nil)
 		_, mkdir := n.Mkdir(ctx, "d", 0700, nil)
 		_, copyRange := n.CopyFileRange(ctx, nil, 0, nil, nil, 0, 4096, 0)
-		for _, errno := range []syscall.Errno{write, create, mkdir, copyRange, f.Fsync(ctx, 0), dir.Fsyncdir(ctx, 0), f.Flush(ctx),
+		if flush := f.Flush(ctx); flush != 0 {
+			done <- fmt.Errorf("frozen Flush returned %v; want 0", flush)
+			return
+		}
+		mutating := []syscall.Errno{write, create, mkdir, copyRange, f.Fsync(ctx, 0), dir.Fsyncdir(ctx, 0),
 			n.Unlink(ctx, "x"), n.Rmdir(ctx, "d"), n.Rename(ctx, "x", n, "y", 0), n.Setattr(ctx, nil, nil, nil),
-			f.Allocate(ctx, 0, 4096, 0), n.Removexattr(ctx, "user.x"), n.Setxattr(ctx, "user.x", nil, 0)} {
+			f.Allocate(ctx, 0, 4096, 0), n.Removexattr(ctx, "user.x"), n.Setxattr(ctx, "user.x", nil, 0)}
+		for _, errno := range mutating {
 			if errno != syscall.EIO {
 				done <- fmt.Errorf("frozen mutation returned %v", errno)
 				return
 			}
+		}
+		if got := m.FencedOpsDropped(); got != int64(len(mutating)) {
+			done <- fmt.Errorf("FencedOpsDropped = %d; want %d", got, len(mutating))
+			return
 		}
 		done <- nil
 	}()

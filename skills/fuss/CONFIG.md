@@ -423,6 +423,13 @@ After a power cut a fresh mount at the same path exposes the recovered data.
 See [crashfs](../../internal/crashfs/README.md) for durability and accounting.
 Example: `crash_fs: true`
 
+**`topology.crash_fs_io_mode`** (string, default: `"write_through"` when `crash_fs: true`).
+Selects the FUSE I/O mode for `crash_fs`: `"write_through"` (default; cached reads and
+`MAP_SHARED` `mmap` with synchronous write-through `FUSE_WRITE` and `CAP_WRITEBACK_CACHE`
+disabled) or `"direct"` (opt-in v1.0.0 `FOPEN_DIRECT_IO` mode; uncached reads/writes,
+incompatible with `MAP_SHARED`). Rejected if set when `topology.crash_fs` is `false` or
+given any other value. Example: `crash_fs_io_mode: direct`
+
 **`topology.ports.base`** (int, default: `0`). When `0`, each node gets a
 free `127.0.0.1` port. When greater than zero, node `i` uses `base + i`.
 Example: `ports: { base: 0 }`

@@ -1324,6 +1324,9 @@ func cutOptions(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction) cra
 
 func formatPowerCutDetail(total crashfs.DropStats, restartStatus string, opts crashfs.CutOptions, firstErr error) string {
 	detail := fmt.Sprintf("dropped_files=%d dropped_bytes=%d dropped_dir_ops=%d removed_inodes=%d", total.Files, total.Bytes, total.DirOps, total.RemovedInodes)
+	if total.FencedOps > 0 {
+		detail += fmt.Sprintf(" fenced_ops_dropped=%d", total.FencedOps)
+	}
 	if opts.TornWrites {
 		if total.TornFiles > 0 || total.TornBytes > 0 {
 			detail += fmt.Sprintf(" torn_files=%d torn_bytes=%d", total.TornFiles, total.TornBytes)
@@ -1410,6 +1413,7 @@ func (y *YAMLAdapter) powerCutNodesFor(t *BaseTrial, rt *topologyRuntime, indice
 		total.TornFiles += st.TornFiles
 		total.TornBytes += st.TornBytes
 		total.RemovedInodes += st.RemovedInodes
+		total.FencedOps += st.FencedOps
 		if st.Err != nil {
 			errs[i] = fmt.Errorf("node %d rollback: %w", indices[i], st.Err)
 		}

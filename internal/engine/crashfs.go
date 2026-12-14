@@ -42,10 +42,11 @@ func makeTopologyMountDir(trialDir, mountDir string) error {
 type topologyMount struct {
 	*crashfs.FS
 	backing, path string
+	ioMode        crashfs.IOMode
 }
 
 func (m *topologyMount) Remount() error {
-	next, err := crashfs.MountFrozen(m.backing, m.path)
+	next, err := crashfs.MountFrozenWithOptions(m.backing, m.path, crashfs.MountOptions{IOMode: m.ioMode})
 	if err == nil {
 		m.FS = next
 	}

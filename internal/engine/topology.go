@@ -817,11 +817,12 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			if err := os.Mkdir(backing, 0o755); err != nil {
 				return nil, err
 			}
-			mount, err := crashfs.Mount(backing, dir)
+			ioMode := crashfs.IOMode(topo.CrashFSIOMode)
+			mount, err := crashfs.MountWithOptions(backing, dir, crashfs.MountOptions{IOMode: ioMode})
 			if err != nil {
 				return nil, fmt.Errorf("topology node %d: %w", i, err)
 			}
-			rt.crashMounts[i] = &topologyMount{FS: mount, backing: backing, path: dir}
+			rt.crashMounts[i] = &topologyMount{FS: mount, backing: backing, path: dir, ioMode: ioMode}
 			rt.backingDirs[i] = backing
 		}
 	}

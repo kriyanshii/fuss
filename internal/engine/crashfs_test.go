@@ -1099,3 +1099,65 @@ func TestPowerCutFiveStepLifecycleAndMountErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestCrashFSIOModeConfigValidation(t *testing.T) {
+	base := `
+name: io-mode
+topology:
+  nodes: 1
+  crash_fs: %t
+%s  start: ["/bin/sleep", "1"]
+`
+	y, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(base, true, "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if y.cfg.Topology.CrashFSIOMode != string(crashfs.IOModeWriteThrough) {
+		t.Fatalf("default crash_fs_io_mode = %q; want %q", y.cfg.Topology.CrashFSIOMode, crashfs.IOModeWriteThrough)
+	}
+	for _, mode := range []string{"write_through", "direct"} {
+		y, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(base, true, "  crash_fs_io_mode: "+mode+"\n")))
+		if err != nil {
+			t.Fatalf("mode %s: %v", mode, err)
+		}
+		if y.cfg.Topology.CrashFSIOMode != mode {
+			t.Fatalf("parsed crash_fs_io_mode = %q; want %q", y.cfg.Topology.CrashFSIOMode, mode)
+		}
+	}
+	for _, tc := range []struct {
+		name    string
+		crashFS bool
+		line    string
+		wantErr string
+	}{
+		{"invalid mode", true, "  crash_fs_io_mode: writeback\n", "invalid crashfs io_mode"},
+		{"requires crash_fs", false, "  crash_fs_io_mode: direct\n", "crash_fs_io_mode requires topology.crash_fs: true"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(base, tc.crashFS, tc.line)))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %v; want substring %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestPowerCutFencedOpsReporting(t *testing.T) {
+	plain := formatPowerCutDetail(crashfs.DropStats{Files: 1, Bytes: 8}, "restarted", crashfs.CutOptions{}, nil)
+	if strings.Contains(plain, "fenced_ops_dropped") {
+		t.Fatalf("zero fenced ops unexpectedly printed: %q", plain)
+	}
+	fenced := formatPowerCutDetail(crashfs.DropStats{Files: 0, Bytes: 0, FencedOps: 4}, "restarted", crashfs.CutOptions{}, nil)
+	if !strings.Contains(fenced, "fenced_ops_dropped=4") {
+		t.Fatalf("fenced detail = %q; want fenced_ops_dropped=4", fenced)
+	}
+	ev := NemesisEvent{TimestampNS: 10, Action: "power_cut", Targets: []string{"node_0"}, Details: fenced}
+	if faultActionFired([]NemesisEvent{ev}, "power_cut") {
+		t.Fatal("fenced_ops_dropped alone must not satisfy fault_action_fired")
+	}
+	var summary strings.Builder
+	formatNemesisSummary(&summary, []NemesisEvent{ev})
+	if !strings.Contains(summary.String(), "fenced_ops_dropped=4") {
+		t.Fatalf("summary missing fenced_ops_dropped:\n%s", summary.String())
+	}
+}

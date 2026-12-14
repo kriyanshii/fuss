@@ -9,7 +9,6 @@ import (
 	"os"
 	"slices"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,10 +27,10 @@ const (
 	IOModeDirect IOMode = "direct"
 )
 
-// ParseIOMode validates and normalizes a crashfs io_mode value.
-// Empty input defaults to IOModeWriteThrough.
+// ParseIOMode validates a crashfs io_mode value.
+// Empty input defaults to IOModeWriteThrough; whitespace-padded values are rejected.
 func ParseIOMode(raw string) (IOMode, error) {
-	switch strings.TrimSpace(raw) {
+	switch raw {
 	case "", string(IOModeWriteThrough):
 		return IOModeWriteThrough, nil
 	case string(IOModeDirect):

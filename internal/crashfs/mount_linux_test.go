@@ -439,8 +439,23 @@ func TestCancelledContextReturnsEINTRUnfrozenAndEIOFrozen(t *testing.T) {
 	if errno := file.Fsync(ctx, 0); errno != syscall.EIO {
 		t.Fatalf("mu-frozen Fsync(cancelled) = %v; want EIO", errno)
 	}
-	if got := m.FencedOpsDropped(); got != 6 {
-		t.Fatalf("mu-frozen FencedOpsDropped = %d; want 6", got)
+	if errno := node.Setxattr(ctx, "user.x", []byte("v"), 0); errno != syscall.EIO {
+		t.Fatalf("mu-frozen Setxattr(cancelled) = %v; want EIO", errno)
+	}
+	if errno := node.Removexattr(ctx, "user.x"); errno != syscall.EIO {
+		t.Fatalf("mu-frozen Removexattr(cancelled) = %v; want EIO", errno)
+	}
+	if got := m.FencedOpsDropped(); got != 8 {
+		t.Fatalf("mu-frozen FencedOpsDropped = %d; want 8", got)
+	}
+	// Closed mount: Setxattr/Removexattr must return EINTR without mutating backing state.
+	m.cache.unfreeze()
+	m.cache.closed = true
+	if errno := node.Setxattr(context.Background(), "user.x", []byte("v"), 0); errno != syscall.EINTR {
+		t.Fatalf("closed Setxattr = %v; want EINTR", errno)
+	}
+	if errno := node.Removexattr(context.Background(), "user.x"); errno != syscall.EINTR {
+		t.Fatalf("closed Removexattr = %v; want EINTR", errno)
 	}
 
 	// Clean up dirty handle before TempDir removal.

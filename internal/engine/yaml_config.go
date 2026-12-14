@@ -654,7 +654,7 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	if cfg.Topology.CrashFS && cfg.Topology.Nodes <= 0 {
 		return nil, fmt.Errorf("target-config %s: topology.crash_fs requires topology.nodes", path)
 	}
-	if strings.TrimSpace(cfg.Topology.CrashFSIOMode) != "" && !cfg.Topology.CrashFS {
+	if cfg.Topology.CrashFSIOMode != "" && !cfg.Topology.CrashFS {
 		return nil, fmt.Errorf("target-config %s: topology.crash_fs_io_mode requires topology.crash_fs: true", path)
 	}
 	if cfg.Topology.CrashFS {

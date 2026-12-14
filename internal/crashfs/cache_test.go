@@ -474,18 +474,15 @@ func TestParseIOMode(t *testing.T) {
 		want IOMode
 	}{
 		{"", IOModeWriteThrough},
-		{"   ", IOModeWriteThrough},
 		{"write_through", IOModeWriteThrough},
-		{" write_through ", IOModeWriteThrough},
 		{"direct", IOModeDirect},
-		{" direct ", IOModeDirect},
 	} {
 		got, err := ParseIOMode(tc.raw)
 		if err != nil || got != tc.want {
 			t.Fatalf("ParseIOMode(%q) = %q, %v; want %q, nil", tc.raw, got, err, tc.want)
 		}
 	}
-	for _, bad := range []string{"writeback", "cached", "DIRECT", "WriteThrough", "none"} {
+	for _, bad := range []string{"   ", " write_through ", " direct ", "writeback", "cached", "DIRECT", "WriteThrough", "none"} {
 		if got, err := ParseIOMode(bad); err == nil {
 			t.Fatalf("ParseIOMode(%q) = %q, nil; want error", bad, got)
 		}

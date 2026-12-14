@@ -1131,7 +1131,11 @@ topology:
 		wantErr string
 	}{
 		{"invalid mode", true, "  crash_fs_io_mode: writeback\n", "invalid crashfs io_mode"},
+		{"uppercase mode", true, "  crash_fs_io_mode: DIRECT\n", "invalid crashfs io_mode"},
+		{"whitespace padded mode", true, "  crash_fs_io_mode: \" direct \"\n", "invalid crashfs io_mode"},
+		{"whitespace only with crash_fs", true, "  crash_fs_io_mode: \"   \"\n", "invalid crashfs io_mode"},
 		{"requires crash_fs", false, "  crash_fs_io_mode: direct\n", "crash_fs_io_mode requires topology.crash_fs: true"},
+		{"whitespace only requires crash_fs", false, "  crash_fs_io_mode: \"   \"\n", "crash_fs_io_mode requires topology.crash_fs: true"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := LoadYAMLTarget(writeYAML(t, fmt.Sprintf(base, tc.crashFS, tc.line)))

@@ -497,7 +497,6 @@ type loopDir interface {
 	fs.FileReaddirenter
 	fs.FileReleasedirer
 	fs.FileSeekdirer
-	fs.FileIoctler
 }
 type cacheDir struct {
 	loopDir

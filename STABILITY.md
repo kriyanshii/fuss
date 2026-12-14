@@ -71,3 +71,7 @@ Exit classification precedence for `exec_op`:
 
 - Trimmed, whitespace-collapsed `stderr` (bounded to 512 bytes) from non-`ok` `exec_op` calls is recorded in the optional `error` field of `history.jsonl` (and carried into `triage.json` `op_excerpt`). Exit `120` is a normal workload `info` outcome, never a harness error.
 - **Backwards compatibility:** Adapters that do not opt in to exit `120` continue to work identically—exiting `0` for `ok`, any other non-zero exit for `fail`, or blocking until `workload.timeout` to record `info` on mutating ops.
+
+## `topology.crash_fs_io_mode` (additive, v1.1.0)
+
+`topology.crash_fs_io_mode` selects the FUSE I/O mode for `crash_fs` mounts: `"write_through"` (default when omitted; cached reads and `MAP_SHARED` `mmap` with synchronous write-through `FUSE_WRITE` and `CAP_WRITEBACK_CACHE` disabled) or `"direct"` (opt-in v1.0.0 `FOPEN_DIRECT_IO` mode). Any other value—including whitespace-padded values—or setting `crash_fs_io_mode` when `topology.crash_fs` is `false` is a setup error (exit `2`). Existing v1.0.0 scenarios that omit `crash_fs_io_mode` default to `"write_through"` and remain valid unchanged.

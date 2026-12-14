@@ -11,7 +11,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -66,6 +68,7 @@ func TestBoltReaderHelper(t *testing.T) {
 	defer db.Close()
 	wantKey := os.Getenv("FUSS_TEST_BOLT_WANT_KEY")
 	wantVal := os.Getenv("FUSS_TEST_BOLT_WANT_VAL")
+	wantPresentKey := os.Getenv("FUSS_TEST_BOLT_PRESENT_KEY")
 	absentKey := os.Getenv("FUSS_TEST_BOLT_ABSENT_KEY")
 	if err := db.View(func(tx *bolt.Tx) error {
 		for err := range tx.Check() {
@@ -80,6 +83,11 @@ func TestBoltReaderHelper(t *testing.T) {
 				return fmt.Errorf("%s = %q; want %q", wantKey, got, wantVal)
 			}
 		}
+		if wantPresentKey != "" {
+			if got := b.Get([]byte(wantPresentKey)); len(got) == 0 {
+				return fmt.Errorf("acknowledged key %s missing after recovery", wantPresentKey)
+			}
+		}
 		if absentKey != "" {
 			if got := b.Get([]byte(absentKey)); got != nil {
 				return fmt.Errorf("%s unexpectedly present: %q", absentKey, got)
@@ -91,13 +99,14 @@ func TestBoltReaderHelper(t *testing.T) {
 	}
 }
 
-func verifyBoltInSubprocess(t *testing.T, ctx context.Context, file, wantKey, wantVal, absentKey string) {
+func verifyBoltInSubprocess(t *testing.T, ctx context.Context, file, wantKey, wantVal, wantPresentKey, absentKey string) {
 	t.Helper()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBoltReaderHelper$")
 	cmd.Env = append(os.Environ(),
 		"FUSS_TEST_BOLT_READER="+file,
 		"FUSS_TEST_BOLT_WANT_KEY="+wantKey,
 		"FUSS_TEST_BOLT_WANT_VAL="+wantVal,
+		"FUSS_TEST_BOLT_PRESENT_KEY="+wantPresentKey,
 		"FUSS_TEST_BOLT_ABSENT_KEY="+absentKey,
 	)
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -128,6 +137,8 @@ func TestBoltTornWriterHelper(t *testing.T) {
 	// Continuously write durable (NoSync: false) multi-sector transactions so the
 	// parent can freeze strictly mid-tx.write() (before bbolt's data fdatasync)
 	// and apply torn_writes without violating bbolt's own sync barrier.
+	// Each completed txn prints "ACK <seq>" before starting seq+1 so the parent
+	// knows the exact last durable seq and the exact in-flight torn seq+1.
 	blob := bytes.Repeat([]byte("z"), 4096)
 	for seq := 1; ; seq++ {
 		err := db.Update(func(tx *bolt.Tx) error {
@@ -144,6 +155,7 @@ func TestBoltTornWriterHelper(t *testing.T) {
 			_, _ = io.Copy(io.Discard, os.Stdin)
 			return
 		}
+		fmt.Printf("ACK %d\n", seq)
 	}
 }
 
@@ -238,87 +250,116 @@ func TestBboltSharedMetaAfterCut(t *testing.T) {
 		t.Fatal("pending transaction did not reach FUSE")
 	}
 	reopenAfterCut(t, back, path)
-	verifyBoltInSubprocess(t, ctx, file, "synced", "value", "pending")
+	verifyBoltInSubprocess(t, ctx, file, "synced", "value", "", "pending")
 }
 
-func TestCrashFS_WriteThrough_BBoltTornMetaWrite(t *testing.T) {
-	back, path, m := mmapFixture(t)
-	file := filepath.Join(path, "raft.db")
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBoltTornWriterHelper$")
-	cmd.Env = append(os.Environ(), "FUSS_TEST_BOLT_TORN_WRITER="+file)
-	cmd.Stderr = os.Stderr
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer in.Close()
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if cmd.ProcessState == nil {
-			_ = cmd.Process.Kill()
-			_ = cmd.Wait()
-		}
-	}()
-	line, err := bufio.NewReader(out).ReadString('\n')
-	if line != "READY\n" || err != nil {
-		t.Fatalf("writer readiness %q: %v", line, err)
-	}
-	syncDir(t, path)
-
-	// Wait until bbolt has dirtied at least two 4 KiB sectors in-flight, then
-	// freeze atomically while holding cache.mu so Fsync cannot clear them first.
-	deadline := time.Now().Add(5 * time.Second)
-	froze := false
-	for time.Now().Before(deadline) {
-		m.cache.mu.Lock()
-		for _, d := range m.cache.dirty {
-			if len(occupiedSectors(d, 4096)) >= 2 {
-				m.Freeze()
-				froze = true
-				break
+// TestCrashFS_WriteThrough_BBoltTornWrite verifies that bbolt recovers cleanly
+// when a durable (NoSync: false) transaction is torn mid-tx.write() across
+// copy-on-write data/freelist sectors: the last acknowledged transaction
+// survives, the torn in-flight transaction is absent, and tx.Check() passes.
+func TestCrashFS_WriteThrough_BBoltTornWrite(t *testing.T) {
+	for _, sector := range []int{4096, 512} {
+		t.Run(fmt.Sprintf("sector=%d", sector), func(t *testing.T) {
+			back, path, m := mmapFixture(t)
+			file := filepath.Join(path, "raft.db")
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestBoltTornWriterHelper$")
+			cmd.Env = append(os.Environ(), "FUSS_TEST_BOLT_TORN_WRITER="+file)
+			cmd.Stderr = os.Stderr
+			in, err := cmd.StdinPipe()
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
-		m.cache.mu.Unlock()
-		if froze {
-			break
-		}
-		time.Sleep(500 * time.Microsecond)
-	}
-	if !froze {
-		t.Fatal("bbolt writer never dirtied >=2 sectors before deadline")
-	}
+			defer in.Close()
+			out, err := cmd.StdoutPipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				if cmd.ProcessState == nil {
+					_ = cmd.Process.Kill()
+					_ = cmd.Wait()
+				}
+			}()
+			scanner := bufio.NewScanner(out)
+			if !scanner.Scan() || scanner.Text() != "READY" {
+				t.Fatalf("writer readiness %q: %v", scanner.Text(), scanner.Err())
+			}
+			syncDir(t, path)
 
-	start := time.Now()
-	if err := cmd.Process.Kill(); err != nil {
-		t.Fatal(err)
+			var lastAck atomic.Int64
+			ackDone := make(chan struct{})
+			go func() {
+				defer close(ackDone)
+				for scanner.Scan() {
+					if rest, ok := strings.CutPrefix(scanner.Text(), "ACK "); ok {
+						if n, err := strconv.ParseInt(rest, 10, 64); err == nil {
+							lastAck.Store(n)
+						}
+					}
+				}
+			}()
+
+			// Wait until bbolt has dirtied at least two 4 KiB pages in-flight
+			// during tx.write() (never a single-page meta write), then freeze
+			// atomically while holding cache.mu so Fsync cannot clear them first.
+			deadline := time.Now().Add(5 * time.Second)
+			froze := false
+			for time.Now().Before(deadline) {
+				m.cache.mu.Lock()
+				for _, d := range m.cache.dirty {
+					if len(occupiedSectors(d, 4096)) >= 2 {
+						m.Freeze()
+						froze = true
+						break
+					}
+				}
+				m.cache.mu.Unlock()
+				if froze {
+					break
+				}
+				time.Sleep(500 * time.Microsecond)
+			}
+			if !froze {
+				t.Fatal("bbolt writer never dirtied >=2 pages before deadline")
+			}
+
+			start := time.Now()
+			if err := cmd.Process.Kill(); err != nil {
+				t.Fatal(err)
+			}
+			if err := cmd.Wait(); err == nil {
+				t.Fatal("writer exited without SIGKILL")
+			}
+			<-ackDone
+			if err := m.Unmount(); err != nil {
+				t.Fatal(err)
+			}
+			if d := time.Since(start); d > 2*time.Second {
+				t.Fatalf("kill and unmount took %s", d)
+			}
+			assertMounted(t, path, false)
+			stats := m.Rollback(CutOptions{TornWrites: true, SectorSize: sector, Seed: 7})
+			if stats.Err != nil {
+				t.Fatal(stats.Err)
+			}
+			if stats.TornFiles == 0 || stats.TornBytes == 0 || stats.Bytes == 0 {
+				t.Fatalf("expected non-vacuous torn write on bbolt file, got %+v", stats)
+			}
+			acked := lastAck.Load()
+			presentKey := ""
+			if acked > 0 {
+				presentKey = fmt.Sprintf("tx-%04d-00", acked)
+			}
+			absentKey := fmt.Sprintf("tx-%04d-00", acked+1)
+			reopenAfterCut(t, back, path)
+			verifyBoltInSubprocess(t, ctx, file, "committed", "v1", presentKey, absentKey)
+		})
 	}
-	if err := cmd.Wait(); err == nil {
-		t.Fatal("writer exited without SIGKILL")
-	}
-	if err := m.Unmount(); err != nil {
-		t.Fatal(err)
-	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("kill and unmount took %s", d)
-	}
-	assertMounted(t, path, false)
-	stats := m.Rollback(CutOptions{TornWrites: true, SectorSize: 4096, Seed: 7})
-	if stats.Err != nil {
-		t.Fatal(stats.Err)
-	}
-	if stats.TornFiles == 0 || stats.TornBytes == 0 || stats.Bytes == 0 {
-		t.Fatalf("expected non-vacuous torn write on bbolt file, got %+v", stats)
-	}
-	reopenAfterCut(t, back, path)
-	verifyBoltInSubprocess(t, ctx, file, "committed", "v1", "")
 }
 
 func TestSQLiteWALAfterCut(t *testing.T) {
@@ -399,11 +440,13 @@ db.execute("create table kv(k integer primary key, v text)")
 for i in range(1, 21):
     db.execute("insert into kv values(?, ?)", (i, f"durable-{i}"))
     db.commit()
-print("READY", flush=True)
-# Switch to synchronous=off and write continuously so active WAL + MAP_SHARED
-# -shm writes hit the power-cut fence before SIGKILL.
+# Switch to synchronous=off and commit row 21 BEFORE signalling READY so
+# un-fsynced WAL bytes are guaranteed present in crashfs before Freeze().
 db.execute("pragma synchronous=off")
-i = 21
+db.execute("insert into kv values(?, ?)", (21, "x" * 1024))
+db.commit()
+print("READY", flush=True)
+i = 22
 while True:
     try:
         db.execute("insert into kv values(?, ?)", (i, "x" * 1024))
@@ -431,15 +474,14 @@ while True:
 		t.Fatalf("writer readiness %q: %v", line, err)
 	}
 	syncDir(t, path)
-	time.Sleep(50 * time.Millisecond)
 
-	start := time.Now()
 	m.Freeze()
-	// Give the active writer loop a brief window to hit the freeze fence.
-	deadline := time.Now().Add(500 * time.Millisecond)
+	// Give the active writer loop up to 2s to hit the freeze fence.
+	deadline := time.Now().Add(2 * time.Second)
 	for m.FencedOpsDropped() == 0 && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
+	start := time.Now()
 	if err := cmd.Process.Kill(); err != nil {
 		t.Fatal(err)
 	}
@@ -450,12 +492,15 @@ while True:
 		t.Fatal(err)
 	}
 	if d := time.Since(start); d > 2*time.Second {
-		t.Fatalf("freeze, kill, and unmount took %s", d)
+		t.Fatalf("kill and unmount took %s", d)
 	}
 	assertMounted(t, path, false)
 	stats := m.Rollback(CutOptions{})
 	if stats.Err != nil {
 		t.Fatal(stats.Err)
+	}
+	if stats.Bytes == 0 {
+		t.Fatalf("expected non-vacuous un-fsynced WAL rollback bytes, got %+v", stats)
 	}
 	if m.FencedOpsDropped() == 0 || stats.FencedOps != m.FencedOpsDropped() {
 		t.Fatalf("expected fenced ops during active SQLite WAL kill: total=%d stats=%+v", m.FencedOpsDropped(), stats)
@@ -479,43 +524,63 @@ func TestCrashFS_DirectMode_DirectIOFlagBehavior(t *testing.T) {
 	if _, err := os.Stat("/dev/fuse"); os.IsNotExist(err) {
 		t.Skip("no /dev/fuse")
 	}
-	back, path := t.TempDir(), t.TempDir()
-	m, err := MountWithOptions(back, path, MountOptions{IOMode: IOModeDirect})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := m.Close(); err != nil {
-			t.Error(err)
+	// Verify FOPEN_DIRECT_IO bypasses the kernel page cache on an open handle
+	// even when backing file size and mtime remain identical, whereas
+	// write_through continues serving the cached page until reopen/remount.
+	checkOpenReadAfterBackingOverwrite := func(t *testing.T, mode IOMode, wantAfter string) {
+		t.Helper()
+		bdir, mdir := t.TempDir(), t.TempDir()
+		mnt, err := MountWithOptions(bdir, mdir, MountOptions{IOMode: mode})
+		if err != nil {
+			t.Fatal(err)
 		}
-	})
-	if m.IOMode() != IOModeDirect || m.openFlags() != fuse.FOPEN_DIRECT_IO {
-		t.Fatalf("direct mode = %q openFlags = %#x", m.IOMode(), m.openFlags())
+		t.Cleanup(func() {
+			if err := mnt.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		wantFlag := uint32(0)
+		if mode == IOModeDirect {
+			wantFlag = fuse.FOPEN_DIRECT_IO
+		}
+		if mnt.IOMode() != mode || mnt.openFlags() != wantFlag {
+			t.Fatalf("mode = %q openFlags = %#x; want %q %#x", mnt.IOMode(), mnt.openFlags(), mode, wantFlag)
+		}
+		file := filepath.Join(mdir, "direct.txt")
+		backingFile := filepath.Join(bdir, "direct.txt")
+		f := openFile(t, file, os.O_CREATE|os.O_RDWR, 0o600)
+		writeString(t, f, "aaaa")
+		if err := f.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		syncDir(t, mdir)
+		buf := make([]byte, 4)
+		if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "aaaa" {
+			t.Fatalf("%s initial read = %q, %v", mode, buf, err)
+		}
+		st, err := os.Stat(backingFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(backingFile, []byte("bbbb"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Restore identical atime/mtime so kernel FUSE attribute checks see no
+		// size or timestamp change; only FOPEN_DIRECT_IO bypasses page cache.
+		if err := os.Chtimes(backingFile, st.ModTime(), st.ModTime()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != wantAfter {
+			t.Fatalf("%s read after same-mtime backing update = %q, %v; want %q", mode, buf, err, wantAfter)
+		}
+		closeFile(t, f)
 	}
-	// Verify FOPEN_DIRECT_IO bypasses the kernel page cache on an open handle:
-	// reading after updating the clean backing file must observe the new bytes.
-	file := filepath.Join(path, "direct.txt")
-	backingFile := filepath.Join(back, "direct.txt")
-	f := openFile(t, file, os.O_CREATE|os.O_RDWR, 0o600)
-	writeString(t, f, "aaaa")
-	if err := f.Sync(); err != nil {
-		t.Fatal(err)
-	}
-	syncDir(t, path)
-	buf := make([]byte, 4)
-	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "aaaa" {
-		t.Fatalf("initial read = %q, %v", buf, err)
-	}
-	if err := os.WriteFile(backingFile, []byte("bbbb"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := f.ReadAt(buf, 0); err != nil || string(buf) != "bbbb" {
-		t.Fatalf("direct-IO read after backing update = %q, %v; want bbbb (uncached)", buf, err)
-	}
-	closeFile(t, f)
+
+	checkOpenReadAfterBackingOverwrite(t, IOModeDirect, "bbbb")
+	checkOpenReadAfterBackingOverwrite(t, IOModeWriteThrough, "aaaa")
 
 	// Confirm clean invalid-mode error wording.
-	if _, err := MountWithOptions(back, t.TempDir(), MountOptions{IOMode: "bogus"}); err == nil || !strings.Contains(err.Error(), "invalid crashfs io_mode") {
+	if _, err := MountWithOptions(t.TempDir(), t.TempDir(), MountOptions{IOMode: "bogus"}); err == nil || !strings.Contains(err.Error(), "invalid crashfs io_mode") {
 		t.Fatalf("MountWithOptions(bogus) = %v", err)
 	}
 }

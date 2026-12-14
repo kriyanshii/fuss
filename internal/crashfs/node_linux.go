@@ -693,7 +693,14 @@ func (n *cacheNode) Setxattr(ctx context.Context, attr string, data []byte, flag
 		n.mount.cache.recordFenced()
 		return syscall.EIO
 	}
-	if ctx.Err() != nil {
+	c := &n.mount.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cutFence.Load() || c.frozen {
+		c.recordFenced()
+		return syscall.EIO
+	}
+	if c.closed || ctx.Err() != nil {
 		return syscall.EINTR
 	}
 	return n.LoopbackNode.Setxattr(ctx, attr, data, flags)
@@ -704,7 +711,14 @@ func (n *cacheNode) Removexattr(ctx context.Context, attr string) syscall.Errno 
 		n.mount.cache.recordFenced()
 		return syscall.EIO
 	}
-	if ctx.Err() != nil {
+	c := &n.mount.cache
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cutFence.Load() || c.frozen {
+		c.recordFenced()
+		return syscall.EIO
+	}
+	if c.closed || ctx.Err() != nil {
 		return syscall.EINTR
 	}
 	return n.LoopbackNode.Removexattr(ctx, attr)

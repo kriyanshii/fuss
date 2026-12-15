@@ -1,0 +1,95 @@
+# OpenBao cross-cluster snapshot restore + follower restart convergence check
+# (openbao/openbao#4694).
+#
+# Generate a fresh foreign snapshot within 24 hours before running:
+#   ./examples/openbao/make-foreign-snapshot.sh /tmp/openbao-foreign-cluster.snap
+#
+# Pairs run_command (`bao operator raft snapshot restore -force`) with
+# `kill_node` on node_1 and `all_nodes_ready: true`. If a restarted follower
+# loads Cluster A's TLS keyring from disk while {node_0, node_2} retain
+# Cluster B's in-memory keyring, {node_0, node_2} keep serving quorum traffic
+# (satisfying eventually_available), while `all_nodes_ready: true` catches the
+# stranded follower (`FAIL`, reason `all_nodes_ready`, naming `node_1`).
+#
+# Note: porcupine and set checks are intentionally omitted here because
+# `snapshot restore -force` legitimately replaces Cluster B's KV state with
+# Cluster A's snapshot, rolling back pre-restore writes by design.
+# Not run in CI.
+name: openbao-snapshot-restore-rejoin
+binary:
+  default: bao
+  extra: ["./examples/openbao/bao"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [cluster]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: cluster
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/openbao/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_cluster}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "${client_addr_0}"
+    - "${client_addr_1}"
+    - "${client_addr_2}"
+    - forward
+    - "${dir}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/openbao/ready.sh
+      - "${client_port}"
+      - "${i}"
+    contains: initialized
+    timeout: 45s
+  stop_grace: 2s
+nemesis:
+  warmup: 5s
+  duration: 20s
+  interval: 5s
+  quiet_period: 12s
+  actions:
+    - type: run_command
+      name: restore-foreign-snapshot
+      target: node_0
+      cmd:
+        - /bin/bash
+        - examples/openbao/restore-foreign-snapshot.sh
+        - /tmp/openbao-foreign-cluster.snap
+      timeout: 15s
+      on_error: fail_trial
+      weight: 2
+    - type: kill_node
+      target: node_1
+      restart_delay: 1s
+      weight: 3
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 20
+  keyspace: 8
+  timeout: 3s
+  targets: "${client_addrs}"
+  exec:
+    command: ["/bin/sh", "examples/openbao/kv-op.sh", "${op}", "${target}", "${key}", "${value}", "${old}"]
+    cas: ["/bin/sh", "examples/openbao/kv-op.sh", "cas", "${target}", "${key}", "${value}", "${old}"]
+properties:
+  eventually:
+    - eventually_available: {min_ok: 5}
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired: {action: run_command}
+    - fault_action_fired: {action: kill_node}
+    - fault_during_inflight: {}

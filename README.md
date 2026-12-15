@@ -2,93 +2,207 @@
 
 # fuss
 
-Test a real distributed system against a documented guarantee. Define the cluster, fault, and check in one scenario file, then replay the run.
+fuss is Jepsen-style linearizability and crash-consistency testing for unmodified binaries.
 
-fuss is zero-root fault injection for unmodified binaries: a userspace TCP partition proxy, Porcupine linearizability testing in Go, and a GitHub Actions CI composite action. No root, no iptables, and no JVM.
+Define the cluster, the fault, and the check in one scenario file, then replay that seed.
 
-How a checker can report a pass that the history does not support: [Three ways chaos tests lie](https://kriyanshii.github.io/blog/three-ways-chaos-tests-lie/).
+It runs in seconds in GitHub Actions, with no root, no VMs, and no Clojure.
 
-Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md).
+Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fuss verdict `NONLINEARIZABLE`. The red mark is Porcupine's first illegal linearization point.
 
-The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](STABILITY.md).
+![hraftd seed 1 Porcupine trace, first illegal linearization point](docs/hraftd-seed1-porcupine.png)
 
-### v0.9.0
+## 15-second quickstart
 
-- **`run_command` nemesis:** Runs a target's own command during the fault window and, when `heal_cmd` is set, the paired restore after `duration`. `on_error` is `record` (default) or `fail_trial`. Shrink and replay keep an inject and its heal as one unit.
-- **`fuss shrink -attempts` (default `3`):** Sequential replays of each candidate schedule. `-attempts=1` is the fast deterministic check. Exit `0` when the shrunk bundle is written, `1` when the baseline verdict is not reproduced, `2` for invalid flags and setup/I/O errors (for example `-attempts` less than 1, or the bundle cannot be loaded). `SIGINT`/`SIGTERM` cancel shrink with cleanup and exit `130`/`143`, matching live multi-seed runs. The top-level flag for `-shrink-bundle` and `-auto-shrink` is `-shrink-attempts` (default `3`).
-- **Cold-triage addresses:** `evidence.topology` records `client_proxy_addr` and `peer_proxy_addr`. `op_excerpt[].node_id` names the node for an operation target.
-- **`power_cut` removal telemetry:** each cut's detail includes `removed_inodes`, counting unsynced directory removals, unlinks, and overwrite renames still in the crashfs journal.
-- **rqlite membership:** [`examples/rqlite/rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) demotes a voter with `POST /demote` and restores it with `POST /promote`. `fault_action_fired` for `run_command` requires a successful inject (`exit_code` 0, not timed out). Five seeds from seed 1, `examples/rqlite/rqlited` v10.8.1, local v0.9.1 re-run: exit 0 in 221.82s. Seeds 1–5 `PASS`. Summary `acks` 3936 (`788`, `727`, `847`, `788`, `786`). `porcupine`, `set`, `eventually_available`, and `fault_action_fired_run_command` each hit 5.
+How a checker can report a pass that the history does not support: [Three ways chaos tests lie](https://kriyanshii.github.io/blog/three-ways-chaos-tests-lie/). Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md). The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](STABILITY.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
-### v0.7.0
+Install needs Go 1.27.2 or newer. Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
 
-- **Parallel multi-seed runner (`-jobs N`, default `1`):** Runs up to `N` seeds concurrently with identical per-seed RNG derivation and deterministic seed-ordered output. Ephemeral topology ports (`base: 0`, `client_base: 0`) are reserved per trial and released after teardown, fixed-port configs serialize automatically, and `SIGINT`/`SIGTERM` cleanly tears down all active topologies and FUSE mounts (exiting `128 + sig`).
-- **Automatic shrinking (`-auto-shrink`, default `false`):** Delta-debugs the first correctness failure in seed order (capped to one failing seed under `-jobs > 1`), saves the minimized bundle under `<trial-dir>/minimized/`, and prints a `-replay-bundle` reproducer command in the summary without masking the original failure verdict or exit code.
-- **Default process-group teardown (`Setpgid: true`):** Every Unix topology node starts in its own process group (`-pgid` `SIGTERM` with `SIGKILL` fallback and process-group drain) so shell wrappers and backgrounded child processes cannot leak as orphans, backed by per-trial leftover process auditing.
-- Builds on v0.6.0: rootless Linux `power_cut` durability testing (`topology.crash_fs: true`, `scope: single|majority|all`), native `resp_kv` and `min_ok`, `-shrink-bundle <dir>`, `vcas`, `bank` (`history.CheckBank`), and zero-Go GitHub Actions (`kriyanshii/fuss@v0.7.0`).
+```bash
+go install github.com/kriyanshii/fuss@v1.1.0
+```
 
-## Zero-root, CI-native fault injection
+```bash
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN ghcr.io/kriyanshii/fuss:v1.1.0 -self-check
+```
+
+The image is multi-arch (`linux/amd64`, `linux/arm64`) and bundles `fuss` with `fuse3`/`fusermount3` and `bash`, `curl`, `jq`, and `procps`. `--device /dev/fuse --cap-add SYS_ADMIN` is required only for `crashfs` `power_cut` scenarios, and lets macOS users run Linux `crashfs` power-cut tests inside Docker without native Linux FUSE.
+
+```bash
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN -v "$PWD:/work" ghcr.io/kriyanshii/fuss:v1.1.0 -target-config /work/target.yaml -n 5 -junit-xml /work/report.xml
+```
+
+## Scenario
+
+Three nodes, one fault, and Porcupine linearizability. `check.porcupine` is the linearizability check: a legal history passes, and an illegal one is `NONLINEARIZABLE`. Every field is in [skills/fuss/CONFIG.md](skills/fuss/CONFIG.md). A longer layout is in [docs/quickstart.md](docs/quickstart.md).
+
+```yaml
+name: mykv
+binary: {default: mykv}
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports: {base: 0}
+  proxy_mode: per_node_owned
+  peers: {via_proxy: true}
+  start: ["${binary}", "--data-dir=${data_dir}", "--listen-client=127.0.0.1:${client_port}"]
+  ready: {file: "${data_dir}/ready", timeout: 10s}
+nemesis: {duration: 8s, interval: 2s, quiet_period: 2s, actions: [{type: isolate_node, target: random, mode: blackhole}]}
+workload:
+  driver: http_kv
+  timeout: 500ms
+  targets: "${client_addrs}"
+  put: {method: PUT, url: "http://${target}/kv/${key}", body: "${value}"}
+  get: {method: GET, url: "http://${target}/kv/${key}"}
+check:
+  porcupine: {timeout: 8s}
+```
+
+```bash
+fuss -target-config my.yaml -target /path/to/your-binary -seed 1 -n 1 -json
+```
+
+## Jepsen, Antithesis, and fuss
 
 fuss tests unmodified distributed system binaries under reproducible network and process faults on a laptop or in standard CI, without root, iptables, Docker-in-Docker, or a JVM/Clojure setup.
 
 It does not replace a full-stack deterministic hypervisor like [Antithesis](https://antithesis.com/) (target goroutines, clocks, and disk I/O remain non-deterministic), nor does it replace multi-host [Jepsen](https://github.com/jepsen-io/jepsen) clusters. Instead, fuss gives you a single static Go binary for seeded, reproducible black-box fault injection with built-in [Porcupine](https://github.com/anishathalye/porcupine) linearizability checking and failure bundles.
 
-### What fuss provides
+| | Jepsen | Antithesis | fuss |
+| --- | --- | --- | --- |
+| Setup overhead | Multi-host cluster and a Clojure/JVM toolchain | Full-stack deterministic hypervisor | One static Go binary and one YAML file |
+| Root / VM requirements | Separate hosts | A hypervisor around the target | No root, no iptables, no VMs, no Docker-in-Docker |
+| Deterministic replay / shrinking | Multi-host histories in `history.edn` | Deterministic threads, clocks, and disk I/O | `--seed`, `-replay-bundle`, and `fuss shrink` replay and shrink the fault schedule. Target goroutines, clocks, and disk I/O stay non-deterministic |
+| CI speed | Multi-host jobs | Hypervisor jobs | GitHub Actions on a standard runner. `-self-check` is one command. `-jobs` runs seeds in parallel |
+
+## Trophy case
+
+The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. Seeds, ack counts, and the rest of the matrix, including netsy, Oxia, and t4, are in [docs/benchmarks.md](docs/benchmarks.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
+
+| Target | What it showed |
+| --- | --- |
+| [OpenBao v2.7.3](https://github.com/openbao/openbao) (`0439ef58`, unpatched on `main` `ea93649`), [openbao#4690](https://github.com/openbao/openbao/issues/4690) | Missing parent-directory `fsync` in Integrated Storage drops new Raft directories on `power_cut` (`dropped_files=0`, `dropped_dir_ops=5`/node) and triggers 10/10 split-brain under declarative `initialize`. Scenario: [`openbao-powercut-all.yaml`](examples/openbao/openbao-powercut-all.yaml). |
+| [IceFireDB 1.0.0-rc.1](https://github.com/IceFireDB/IceFireDB) (`55ef6acf`), [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082), fixed in [PR #1083](https://github.com/IceFireDB/IceFireDB/pull/1083) | Missing parent-directory `fsync` on Raft storage init (`NONLINEARIZABLE`, `dropped_dir_ops=9`). Fixed in `fb09fa23` by [@BlockCraftsman](https://github.com/BlockCraftsman): 10/10 `-replay-bundle` `PASS`, 5/5 single-node (`1,384` acks), 5/5 three-node power cuts (`510` acks). |
+| [dagucloud/dagu#3295](https://github.com/dagucloud/dagu/pull/3295) | Admission rollback and leftover run-lock handling. The PR adds a rollback guard on acknowledged admissions, skips the run lock when an admission is already acknowledged, and updates retry messaging for leftover locks. |
+| [nats-server](https://github.com/nats-io/nats-server) [v2.15.3](https://github.com/nats-io/nats-server) | [nats-server#7564](https://github.com/nats-io/nats-server/issues/7564): `power_cut` `scope: all` reproduced the known 2-minute `sync_interval` (3/3 `NONLINEARIZABLE`). [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557): default `AllowDirect` histories went `NONLINEARIZABLE` on seeds 3 and 5. |
+
+## CLI
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `-target-config` | | Path to a YAML scenario. |
+| `-target` | | Target binary. Overrides `binary.default`. |
+| `-adapter` | | `fake`, or `examples/<name>/<name>.yaml` when that file exists. |
+| `-seed` | `1` | First seed. The same seed replays the same run. |
+| `-n` | `1` | Number of seeds, starting at `-seed`. |
+| `-jobs` | `1` | Concurrent seeds. Ephemeral ports are reserved per trial. |
+| `-json` | off | One JSON line per trial, control, and summary. |
+| `-junit-xml` | | JUnit XML for GitHub Actions, GitLab, or Jenkins. Stdout and `-json` stay the same. The file is still written when fuss exits 1. |
+| `-self-check` | on | With no target, run the zombie and stranded controls. |
+| `-save-bundle` | | Record one seed. `-n` must be 1. |
+| `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
+| `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
+| `-shrink-bundle` | | Delta-debug the nemesis schedule. Default output is `<dir>-shrunk`. |
+| `-shrink-out` | | Directory for `-shrink-bundle` output. |
+| `-shrink-attempts` | `3` | Replays of each candidate for `-shrink-bundle` and `-auto-shrink`. |
+| `-auto-shrink` | off | Shrink the first correctness failure in seed order. |
+| `-export-edn` | | Write `history.edn` for one seed (`-n` must be 1). |
+
+`fuss shrink <bundle-dir>` is the same shrink with `-attempts` (default `3`) and `-out`. Exit `0` writes the shrunk bundle, `1` means the baseline verdict did not reproduce, and `2` is a setup error. `SIGINT`/`SIGTERM` exit `130`/`143` after cleanup. Exit codes for trials are in [STABILITY.md](STABILITY.md).
+
+```bash
+# Run 5 seeded trials in parallel, save failing bundles, and auto-shrink the first correctness failure
+./fuss -target-config examples/hraftd/hraftd.yaml -n 5 -seed 1 -jobs 4 -auto-shrink -save-failed-bundle ./runs/hraftd
+
+# Inspect any failing seed's Porcupine timeline
+open ./runs/hraftd/seed-1/porcupine.html
+
+# Replay a saved or minimized bundle.
+# Exit 0 means the replay matched the saved verdict. A fix that now
+# returns PASS against a saved NONLINEARIZABLE bundle exits 1:
+# "verdict PASS (), bundle NONLINEARIZABLE".
+./fuss -replay-bundle ./runs/hraftd/seed-1
+
+# Shrink a failure bundle to the smallest nemesis schedule that still fails.
+# The source bundle is left unchanged. Output defaults to <bundle-dir>-shrunk.
+# fuss shrink -attempts defaults to 3. -attempts=1 is one replay per candidate.
+# Exit 0 writes the shrunk bundle, 1 means the baseline verdict did not reproduce,
+# 2 is a setup error (-attempts less than 1, or the bundle cannot be loaded).
+# SIGINT/SIGTERM exit 130/143 after cleanup (same as live multi-seed runs).
+# -shrink-attempts is the top-level flag for -shrink-bundle and -auto-shrink.
+./fuss shrink ./runs/hraftd/seed-1
+./fuss shrink ./runs/hraftd/seed-1 -attempts=1 -out ./runs/hraftd/seed-1-min
+./fuss -shrink-bundle ./runs/hraftd/seed-1 -shrink-attempts=1
+```
+
+```bash
+./fuss -target-config yours.yaml -n 10 -seed 1 -json -junit-xml junit.xml
+```
+
+```bash
+go build -o fuss .
+
+# Test the fake adapter (no external binary needed)
+./fuss -adapter=fake -n=5
+
+# Harness controls (zombie and stranded) with no target binary
+./fuss -self-check
+
+# Three-node repkv (correct, then the lost-write bug)
+./fuss -target-config=examples/repkv/repkv.yaml -n=10 -seed=1 -json
+./fuss -target-config=examples/repkv/repkv-bug.yaml -n=10 -seed=1 -json
+
+# Replay the saved repkv failure
+./examples/repkv/replay.sh
+
+# Test rqlite (YAML fixture; needs rqlited v10.7.4, see examples/rqlite)
+./fuss -target-config=examples/rqlite/rqlite.yaml -n=1 -seed=1 -json
+
+# Test etcd (YAML fixture; needs etcd v3.7.4, see examples/etcd)
+./fuss -target-config=examples/etcd/etcd.yaml -n=1 -seed=1 -json
+
+# Run tests
+go test ./...
+```
+
+Add `-json` for one JSON line per trial, control and summary (seed, mode, where the fault landed, verdict, evidence, trial dir) instead of the human output. Without it, the output is unchanged.
+
+Without `-target`, a YAML scenario uses `binary.default` or `binary.extra` and stops with an error if that binary is not found. It prints the binary it resolved to stderr at startup (`fuss: <target> = … (from …)`), so a run never silently uses the wrong one. With no `-target-config` and no `-adapter`, `-self-check` (the default) runs the zombie and stranded controls on the built-in fake adapter and does not look up a target binary.
+
+To run the loop through an agent, see `skills/fuss/SKILL.md` and `skills/fuss/INSTALL.md` (Claude Code: `/fuss <target and what to test>`).
+
+## crashfs
+
+Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesystem (`/dev/fuse` + `fusermount3`/`fusermount`, no `sudo`) at each node's `${data_dir}`. See [internal/crashfs/README.md](internal/crashfs/README.md) for full semantics.
+
+| Action | Effect |
+| --- | --- |
+| `power_cut` | Freezes the targeted mount(s), kills and drains each targeted node's process group, discards unsynced regular-file writes and truncations (bytes not persisted via `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`), unfreezes, and restarts the node(s) after `restart_delay`. Opt-in `torn_writes: true` instead persists a seeded prefix of unsynced dirty sectors (`sector_size`, default 4096) and reports `torn_files` and `torn_bytes` when they are non-zero. |
+
+- **`scope`** selects blast radius: `single` (default, one node via `target`), `majority` (`floor(N/2)+1` running nodes simultaneously), or `all` (all running nodes simultaneously, simulating a rack/cluster power outage).
+- **Caveats (stated plainly):**
+  - Unsynced directory entries roll back on a cut. Sync the parent directory after creating, replacing or removing a name. See the [crashfs model](internal/crashfs/README.md).
+  - Cached write-through FUSE supports shared mappings and local file locks. A power cut drains the affected process groups, unmounts each old session, rolls back offline, and remounts before restart. See [crashfs](internal/crashfs/README.md) for mmap accounting.
+
+## Limits
+
+Disk I/O errors (`EIO` injection), silent disk corruption, and writeback reordering are outside Fuss's fault model. Torn writes are opt-in on `power_cut` (`torn_writes: true`) for POSIX `write`/`fsync` WAL and block-file engines. Network faults are limited to the TCP traffic routed through its proxies.
+
+Target goroutines, clocks, and disk I/O stay non-deterministic. fuss is a seeded fault schedule and a checker, which is the boundary with a full-stack deterministic hypervisor. Architecture notes and non-goals are in [docs/roadmap.md](docs/roadmap.md).
+
+- The rqlite fault is a symmetric isolate of `node_0` after that node has reported itself leader. rqlite still advertises one Raft address per node; `per_node_owned` tags the source process, so node 0's outbound heartbeats are refused and nodes 1 and 2 keep talking. There is no pause.
+- The etcd fault is a symmetric isolate of whichever member acknowledged the write. Fuss reads that name from `${dir}/leader_node` when the trigger fires. The member id in the result is the id etcd assigned at startup.
+- A `PASS` means the configured checks passed for the faults exercised in that trial.
+- See [Found in the wild](docs/benchmarks.md#found-in-the-wild) for upstream issues surfaced or reproduced with Fuss.
+
+## What fuss provides
 
 - **Zero-root L4 chaos proxy** (`proxy/`): Routes peer-to-peer and client-to-node (`client_via_proxy: true`) TCP traffic in userspace using PID-attributed sockets (`per_node_owned`). Supports reset (close + refuse), blackhole (discard bytes so peers hit read deadlines, closing dirty sockets on Heal()), and degraded (seeded one-way latency, jitter, and chunk drops) with independent direction (`both`, `inbound`, `outbound`) and byte flow (`both`, `a_to_b`, `b_to_a`).
 - **Composable YAML nemesis:** Runs a seeded schedule (warmup → weighted `isolate_node`, `isolate_client`, `partition_halves`, `cut_link`, `kill_node` + restart, `power_cut` on Linux rootless FUSE, `pause_node`, `heal_all` → mandatory `heal_all` + `quiet_period` + ready re-probe) while concurrent `http_kv`, `resp_kv` (native Redis/RESP2), or `exec_op` workers hammer the cluster.
 - **Unified histories and [Porcupine](https://github.com/anishathalye/porcupine) traces:** Records client operations (`ok`, `fail`, and open-ended `info` timeouts) in `history.jsonl` and Jepsen-compatible `history.edn` on the same monotonic `scheduleStart` clock as `nemesis_events.json`. Any `NONLINEARIZABLE` or checker-timeout run automatically emits `porcupine.html`.
 - **Property telemetry (ALWAYS / EVENTUALLY / SOMETIMES)** enforces safety (`porcupine`, `set`, `bank`) and post-recovery liveness (`eventually_available` with consecutive streak `n` and/or total successes `min_ok`, and opt-in `all_nodes_ready: true`, which requires every node in `topology.nodes` to pass `topology.ready` with `FUSS_NODE_ID` set before the recovery deadline; a node that is still unready fails the trial and names that node). A run reports `UNMET_SOMETIMES` when a required observation falls short of `min_hits`.
 - **CI-ready failure bundles:** `-save-failed-bundle <dir>` captures `history.jsonl`, `history.edn`, `nemesis_events.json`, `porcupine.html`, `target.log`, `scenario.yaml`, `bundle.json`, and `triage.json` under `<dir>/seed-<seed>/` for any non-PASS trial, ready for `-replay-bundle`. `triage.json` is also written for a failing `-save-bundle` and for shrink output. Its `replay_command` is `fuss -replay-bundle .`, run from that bundle directory. The schema is in `skills/fuss/CONFIG.md`. `-save-bundle` still records one seed, so `-n` must be 1.
-
-### Verified runs on real systems
-
-| Target | Scenario | Faults exercised | Fuss verdict | What it showed |
-| --- | --- | --- | --- | --- |
-| [etcd v3.7.4](https://github.com/etcd-io/etcd) | `etcd-serializable.yaml` | blackhole and reset (`client_via_proxy`) | `NONLINEARIZABLE` (`porcupine.html`) | Documented stale reads on a partitioned minority under a serializable range |
-| [etcd v3.7.4](https://github.com/etcd-io/etcd) | `etcd-linearizable.yaml` | blackhole and reset (`client_via_proxy`) | `PASS` | Linearizable reads block or time out (`info`) rather than returning stale data |
-| [etcd v3.7.4](https://github.com/etcd-io/etcd) | [`etcd-power-cut.yaml`](examples/etcd/etcd-power-cut.yaml) (`scope: all`, `-n 3`, Linux FUSE) | simultaneous 3-node `power_cut` (`--wal-dir` on `crashfs`) | 3/3 `PASS` | `1,083` / `1,073` / `1,091` `acks`; `dropped_files=3`, `dropped_bytes=0` per cluster cut (`fsync`ed WAL preserved every acknowledged write) |
-| [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | [`nats-kv-power-cut.yaml`](examples/nats-kv/nats-kv-power-cut.yaml) (`scope: all`, `-n 3`, Linux FUSE) | simultaneous 3-node `power_cut` (`allow_direct: false`, default 2m `sync_interval`) | 3/3 `NONLINEARIZABLE` | Reproduces NATS's known default 2-minute `sync_interval` behavior (Jepsen / [nats-server#7564](https://github.com/nats-io/nats-server/issues/7564)), not a new bug. `88` `acks` before cut 1; cut 1 dropped 37 dirty files / 37.8–41.6 KB (47.5–51.2 KB total per seed), losing acknowledged writes across the cluster outage (`porcupine` 0/3, `set` 0/3; single-node `power_cut` passed 3/3 via surviving 2-node quorum) |
-| [otoolep/hraftd](https://github.com/otoolep/hraftd) | `hraftd.yaml` (`-n 5`) | blackhole, `partition_halves`, `kill_node` | 3× `NONLINEARIZABLE`, 2× `UNKNOWN` (`nodes_not_ready`) | Uncoordinated local GET stale reads, and a follower `-join` restart that is not ready when node 0 is down |
-| [rqlite v10.7.4](https://github.com/rqlite/rqlite) | `rqlite-http.yaml` | `kill_node` (`fault_during_inflight` hit) | `PASS` | The seed recovered and the HTTP history stayed linearizable |
-| [rqlite v10.7.4](https://github.com/rqlite/rqlite) | `rqlite-stress.yaml` (`-n 50`) | blackhole `isolate_node`, degraded isolate, `partition_halves`, `pause_node`, `kill_node` | 49 `PASS`; seed 9 `UNAVAILABLE` | `acks` 18531. `porcupine` 50/50, `set` 50/50, `eventually_available` 49/50. `fault_during_inflight` 50/50, `isolate_node` 49/50, `pause_node` 43/50, `kill_node` 40/50 |
-| [rqlite v10.8.1](https://github.com/rqlite/rqlite) | [`rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) (`-n 5`) | `run_command` `POST /demote` then `POST /promote` | 5/5 `PASS` | `acks` 3936 in 221.82s. Seeds 1–5: `788`, `727`, `847`, `788`, `786`. `porcupine` 5/5, `set` 5/5, `eventually_available` 5/5, `fault_action_fired_run_command` 5/5 |
-| [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv.yaml` (`-n 5`) | `isolate_node` blackhole, `partition_halves` reset, `kill_node` | seeds 1, 2, 4 `PASS`; seeds 3, 5 `NONLINEARIZABLE` | Default `AllowDirect`. `porcupine` hits 3, `passed` false. Repro for [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557) |
-| [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv-no-direct.yaml` (`-n 5`) | same | seeds 1, 3, 4, 5 `PASS`; seed 2 `UNAVAILABLE` | `allow_direct: false`. `porcupine` hits 5, `passed` true. `eventually_available` hits 4, `passed` false |
-| [nats-server v2.15.3](https://github.com/nats-io/nats-server) JetStream KV | `nats-kv-no-direct-isolate.yaml` (`-n 10`) | `isolate_node` blackhole only | 5 `PASS`, 3 `UNAVAILABLE`, 2 `NONLINEARIZABLE` | `acks` 3025. `porcupine` hits 8, `passed` false. `set` 10/10. Same `#6557` isolate |
-| [oxia v0.18.0](https://github.com/oxia-db/oxia) | `oxia.yaml` | `cut_link`, `isolate_node`, `kill_node`, `pause_node` | seed 4 (`warn`) `NONLINEARIZABLE`; seeds 1–10 at `info` `PASS`; seed 20 (`info`) `NONLINEARIZABLE` | Stale `get` from an unfenced old leader after the new term's leader had committed a newer `put`. Warn seed 4: `acks` 288. Info seeds 11–30: 17 `PASS`, seed 20 `NONLINEARIZABLE`, seeds 18 and 29 `UNAVAILABLE` |
-| [Nomad v2.1.1](https://github.com/hashicorp/nomad) | [`nomad-vars`](examples/nomad-vars/nomad-vars.yaml) (`-n 10`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 10/10 `PASS` | 4,049 `acks`, `porcupine` 10/10, `set` 10/10 |
-| [Dgraph HA](https://github.com/dgraph-io/dgraph) | [`dgraph-ha`](examples/dgraph/dgraph-ha.yaml) (`-n 10`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 10/10 `PASS` | 2,577 `acks`, `porcupine` 10/10, `set` 10/10 |
-| [OpenBao v2.7.3](https://github.com/openbao/openbao) | [`openbao-forward`](examples/openbao/openbao-forward.yaml) (`-n 30`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 23 `PASS`, 7 `UNAVAILABLE`, 0 `NONLINEARIZABLE`, 0 `LOST WRITE` | 6,160 `acks`, `porcupine` 29/30 (seed 11 timed out), `set` 30/30 |
-| [openraft raft-kv-rocksdb v0.10.2](https://github.com/databendlabs/openraft) | `openraft-rocksdb.yaml` (`-n 10`) | `cut_link`, `isolate_node`, `kill_node` | 10 `PASS` | `porcupine` 10/10, `set` 10/10. Writes use `POST /write`. Reads use `POST /linearizable_read` |
-| [SeaweedFS](https://github.com/seaweedfs/seaweedfs) `weed` 4.55 | `seaweedfs.yaml` (`-n 5`) | `isolate_client` on the filer, `kill_node` and `pause_node` on the other masters and volumes | seeds 1, 3, 4, 5 `PASS`; seed 2 `UNKNOWN` | One filer on node 0, volume replication `001`. `set` hits 5, `passed` true. `porcupine` hits 4, `passed` false |
-| [cache-cat](https://github.com/nasuiyile/cache-cat) | [`cache-cat.yaml`](examples/cache-cat/cache-cat.yaml) (`-n 10`) | `pause_node`, `kill_node`, `heal_all` | 10/10 `PASS` | 1,245 `acks`, `porcupine` 10/10, `set` 10/10, `eventually_available` (`min_ok: 5`) 10/10 |
-| [Minikv v2.0.2](https://github.com/whispem/minikv) | [`minikv.yaml`](examples/minikv/minikv.yaml) (`-n 10`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 10/10 `PASS` | 2,214 `acks`, `porcupine` 10/10, `set` 10/10 |
-| [Uhaha kvdb](https://github.com/tidwall/uhaha) | [`uhaha.yaml`](examples/uhaha/uhaha.yaml) (`-n 10`) | `cut_link`, `isolate_node`, `kill_node`, `pause_node`, `heal_all` | 10/10 `porcupine` & `set` | 745 `acks`, `porcupine` 10/10, `set` 10/10 |
-
-These results cover the listed scenarios, seeds, and faults. The etcd serializable result reproduces documented stale reads. The NATS and Oxia runs reproduce previously reported behavior. [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557), [nats-server#7564](https://github.com/nats-io/nats-server/issues/7564), [oxia#1458](https://github.com/oxia-db/oxia/issues/1458), [oxia#1909](https://github.com/oxia-db/oxia/issues/1909)
-
-The hraftd counts come from a five-seed sweep. In the `rqlite-http.yaml` trial, `kill_node` fired and `isolate_node` was not drawn. The NATS five-seed runs used the quiet recheck with `${port_monitor}`. The Oxia warn run covered seeds 1–10. The info runs covered seed 4 alone, then seeds 1–10 and 11–30. OpenBao seed 11 returned `UNAVAILABLE` and its linearizability check remained undecided. SeaweedFS saved a Porcupine trace for seed 2's `UNKNOWN` verdict.
-
-## Trophy Case
-
-The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. [netsy#12](https://github.com/netsy-dev/netsy/issues/12) was filed before bundle replay existed and has no recorded replay count, so it stays in this table without one. A later finding that does not replay 10 of 10 stays out.
-
-| Target | Scenario | What it showed |
-| --- | --- | --- |
-| [netsy](https://github.com/netsy-dev/netsy) revision `91a4e41`, [netsy#12](https://github.com/netsy-dev/netsy/issues/12) | [`netsy-partition-kill.yaml`](examples/netsy/netsy-partition-kill.yaml) | `isolate_node` blackhole and `kill_node` with a 25s restart delay. `WaitForFirstElection` overwrote the Elector's `PeerAdvertiseAddr` with its HTTPS election address, so follower peer gRPC heartbeats failed with HTTP 404. |
-| [IceFireDB 1.0.0-rc.1](https://github.com/IceFireDB/IceFireDB) (`55ef6acf`), [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) — fixed in [PR #1083](https://github.com/IceFireDB/IceFireDB/pull/1083) | [`icefiredb-p1-single.yaml`](examples/icefiredb/icefiredb-p1-single.yaml), [`icefiredb-powercut-all.yaml`](examples/icefiredb/icefiredb-powercut-all.yaml) | Missing parent-directory `fsync` on Raft storage initialization dropped unsynced directory entries under `crashfs` power cuts (`NONLINEARIZABLE`, `dropped_dir_ops=9` on `55ef6acf`, wiping the Raft store back to `index=0 servers=[]`). Fixed in merged [PR #1083](https://github.com/IceFireDB/IceFireDB/pull/1083) (`fb09fa23`) by [@BlockCraftsman](https://github.com/BlockCraftsman); verified 10/10 `-replay-bundle` `PASS` against the baseline failure bundle, 5/5 `PASS` single-node (`1,384` acks), and 5/5 `PASS` 3-node correlated all-node power cuts (`510` acks). |
-| [OpenBao v2.7.3](https://github.com/openbao/openbao) (`0439ef58`, unpatched on `main` `ea93649`), [openbao#4690](https://github.com/openbao/openbao/issues/4690) (filed) | [`openbao-powercut-all.yaml`](examples/openbao/openbao-powercut-all.yaml) | Missing parent-directory `fsync` in Integrated Storage (`internal/physical/raft`) drops newly created Raft directories and `bbolt` entries on power cut (`dropped_files=0`, `dropped_dir_ops=5`/node), resetting `bao operator init` clusters to `HTTP 501` / `initialized: false` and triggering 10/10 split-brain (`cluster_id` fork, `HTTP 404 {"errors":[]}`) under declarative `initialize`. Filed upstream. |
-
-## Other upstream reports
-
-[t4 v1.7.0](https://github.com/t4db/t4) leader disk loss is not in the Trophy Case. Replay diverged at 6/10. The write-up is [notes/t4-leader-wipe-findings.md](notes/t4-leader-wipe-findings.md), filed as [t4#484](https://github.com/t4db/t4/issues/484).
-
-## Found in the wild
-
-- **[dagucloud/dagu#3295](https://github.com/dagucloud/dagu/pull/3295)**: Crash testing with `fuss` surfaced admission rollback and leftover run-lock handling issues under failure. Addressed in PR #3295 with a rollback guard on acknowledged admissions, skipping the run lock when an admission is already acknowledged, and updated retry messaging for leftover locks.
-- **[nats-server#7564](https://github.com/nats-io/nats-server/issues/7564)** (reproduction): `power_cut` (`scope: all`, Linux FUSE as `nobody`) reproduced NATS's known default 2-minute `sync_interval` behavior (3/3 `NONLINEARIZABLE` on `nats-server` v2.15.3), contrasting with `etcd` v3.7.4 (`--wal-dir`, 3/3 `PASS`, 0 B dropped).
-- **[oxia-db/oxia#1909](https://github.com/oxia-db/oxia/issues/1909)** (reproduction): Internal gRPC `blackhole` partitions (`cut_link`, `isolate_node`, `kill_node`, `pause_node` in [oxia.yaml](examples/oxia/oxia.yaml)) produced `NONLINEARIZABLE` on `oxia` v0.18.0 (seed 4 at `warn`, seed 20 at `info`), where an unfenced old leader served a stale `get` (`v3-88`) 35 ms after a newer `put` (`v3-91`) returned `ok` on the new term leader (related to [oxia#1458](https://github.com/oxia-db/oxia/issues/1458); see [deposed-leader stale reads](docs/deposed-leader-stale-reads.md)).
 
 ## Faults Fuss can inject
 
@@ -145,23 +259,6 @@ The rqlite scenario loops `FUSS_OTHER_CLIENT_ADDRS` and follows a follower `301`
 
 [`rqlite-partition.yaml`](examples/rqlite/rqlite-partition.yaml) isolates a node. [`rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) uses the same cluster and workload and demotes one voter, then promotes it. Five seeds from seed 1 against `examples/rqlite/rqlited` v10.8.1 (local v0.9.1 re-run): exit 0, 221.82s, 5 `PASS`, summary `acks` 3936.
 
-### Durability faults (Linux, rootless FUSE)
-
-Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesystem (`/dev/fuse` + `fusermount3`/`fusermount`, no `sudo`) at each node's `${data_dir}`. See [internal/crashfs/README.md](internal/crashfs/README.md) for full semantics.
-
-| Action | Effect |
-| --- | --- |
-| `power_cut` | Freezes the targeted mount(s), kills and drains each targeted node's process group, discards unsynced regular-file writes and truncations (bytes not persisted via `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`), unfreezes, and restarts the node(s) after `restart_delay`. Opt-in `torn_writes: true` instead persists a seeded prefix of unsynced dirty sectors (`sector_size`, default 4096) and reports `torn_files` and `torn_bytes` when they are non-zero. |
-
-- **`scope`** selects blast radius: `single` (default, one node via `target`), `majority` (`floor(N/2)+1` running nodes simultaneously), or `all` (all running nodes simultaneously, simulating a rack/cluster power outage).
-- **Caveats (stated plainly):**
-  - Unsynced directory entries roll back on a cut. Sync the parent directory after creating, replacing or removing a name. See the [crashfs model](internal/crashfs/README.md).
-  - Cached write-through FUSE supports shared mappings and local file locks. A power cut drains the affected process groups, unmounts each old session, rolls back offline, and remounts before restart. See [crashfs](internal/crashfs/README.md) for mmap accounting.
-
-### Not supported yet
-
-Disk I/O errors (`EIO` injection), silent disk corruption, and writeback reordering are outside Fuss's fault model. Torn writes are opt-in on `power_cut` (`torn_writes: true`) for POSIX `write`/`fsync` WAL and block-file engines. Network faults are limited to the TCP traffic routed through its proxies.
-
 ## Which promise, which scenario
 
 Pick a scenario that exercises the documented promise on the fault you care about. The last column shows what the check reports when it detects the indicated failure.
@@ -181,37 +278,6 @@ Pick a scenario that exercises the documented promise on the fault you care abou
 
 Each seed gets a verdict for its configured check. `UNKNOWN` means the trial could not establish the result.
 See the [verdict reference](docs/verdicts.md) for meanings, reason codes, precedence, and `UNMET_SOMETIMES`.
-
-## Quick example
-
-```bash
-# Run 5 seeded trials in parallel, save failing bundles, and auto-shrink the first correctness failure
-./fuss -target-config examples/hraftd/hraftd.yaml -n 5 -seed 1 -jobs 4 -auto-shrink -save-failed-bundle ./runs/hraftd
-
-# Inspect any failing seed's Porcupine timeline
-open ./runs/hraftd/seed-1/porcupine.html
-
-# Replay a saved or minimized bundle.
-# Exit 0 means the replay matched the saved verdict. A fix that now
-# returns PASS against a saved NONLINEARIZABLE bundle exits 1:
-# "verdict PASS (), bundle NONLINEARIZABLE".
-./fuss -replay-bundle ./runs/hraftd/seed-1
-
-# Shrink a failure bundle to the smallest nemesis schedule that still fails.
-# The source bundle is left unchanged. Output defaults to <bundle-dir>-shrunk.
-# fuss shrink -attempts defaults to 3. -attempts=1 is one replay per candidate.
-# Exit 0 writes the shrunk bundle, 1 means the baseline verdict did not reproduce,
-# 2 is a setup error (-attempts less than 1, or the bundle cannot be loaded).
-# SIGINT/SIGTERM exit 130/143 after cleanup (same as live multi-seed runs).
-# -shrink-attempts is the top-level flag for -shrink-bundle and -auto-shrink.
-./fuss shrink ./runs/hraftd/seed-1
-./fuss shrink ./runs/hraftd/seed-1 -attempts=1 -out ./runs/hraftd/seed-1-min
-./fuss -shrink-bundle ./runs/hraftd/seed-1 -shrink-attempts=1
-```
-
-Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fuss verdict `NONLINEARIZABLE`. The red mark is Porcupine's first illegal linearization point.
-
-![hraftd seed 1 Porcupine trace, first illegal linearization point](docs/hraftd-seed1-porcupine.png)
 
 ## Three nodes
 
@@ -290,12 +356,6 @@ The bundle stores the scenario, the Fuss revision, the target version and checks
 - rqlite v10.7.4, seed 1: PASS after a strong read from `node_2`, with the cut applied (`links_cut=4`).
 - etcd v3.7.4, seeds 1 to 4: PASS after cutting the elected leader and reading the value from a survivor.
 
-Limits, stated plainly:
-- The rqlite fault is a symmetric isolate of `node_0` after that node has reported itself leader. rqlite still advertises one Raft address per node; `per_node_owned` tags the source process, so node 0's outbound heartbeats are refused and nodes 1 and 2 keep talking. There is no pause.
-- The etcd fault is a symmetric isolate of whichever member acknowledged the write. Fuss reads that name from `${dir}/leader_node` when the trigger fires. The member id in the result is the id etcd assigned at startup.
-- A `PASS` means the configured checks passed for the faults exercised in that trial.
-- See [Found in the wild](#found-in-the-wild) for upstream issues surfaced or reproduced with Fuss.
-
 Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill runs this same loop. People pick the promise and approve the check. Verdicts come from Fuss. See [Why the AI never judges](#why-the-ai-never-judges).
 
 ## Five minutes
@@ -303,10 +363,8 @@ Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill r
 Install needs Go 1.27.2 or newer.
 
 ```bash
-go install github.com/kriyanshii/fuss@v1.0.0
+go install github.com/kriyanshii/fuss@v1.1.0
 ```
-
-Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
 
 ```bash
 git clone https://github.com/kriyanshii/fuss.git
@@ -347,10 +405,10 @@ Do not write into the target's data dir. Fuss does not. The demo server is
 
 ## In CI
 
-Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v1.0.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
+Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v1.1.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
 
 ```yaml
-    - uses: kriyanshii/fuss@v1.0.0
+    - uses: kriyanshii/fuss@v1.1.0
       with:
         config: path/to/your.yaml
         target: ./your-binary
@@ -381,69 +439,6 @@ comes from Fuss's own check, printed in its `-json` output:
 
 People pick which promise to test and approve each check. The model helps
 with the work around them; the code decides.
-
-## Running
-
-```bash
-# Build
-go build -o fuss .
-
-# Test the fake adapter (no external binary needed)
-./fuss -adapter=fake -n=5
-
-# Harness controls (zombie and stranded) with no target binary
-./fuss -self-check
-
-# Three-node repkv (correct, then the lost-write bug)
-./fuss -target-config=examples/repkv/repkv.yaml -n=10 -seed=1 -json
-./fuss -target-config=examples/repkv/repkv-bug.yaml -n=10 -seed=1 -json
-
-# Replay the saved repkv failure
-./examples/repkv/replay.sh
-
-# Test rqlite (YAML fixture; needs rqlited v10.7.4, see examples/rqlite)
-./fuss -target-config=examples/rqlite/rqlite.yaml -n=1 -seed=1 -json
-
-# Test etcd (YAML fixture; needs etcd v3.7.4, see examples/etcd)
-./fuss -target-config=examples/etcd/etcd.yaml -n=1 -seed=1 -json
-
-# Run tests
-go test ./...
-```
-
-Add `-json` for one JSON line per trial, control and summary (seed, mode,
-where the fault landed, verdict, evidence, trial dir) instead of the human
-output. Without it, the output is unchanged.
-
-`-junit-xml <path>` (v1.1.0) writes a JUnit XML report for GitHub Actions, GitLab, or Jenkins. Stdout and `-json` stay the same. The file is still written when fuss exits 1.
-
-```bash
-./fuss -target-config yours.yaml -n 10 -seed 1 -json -junit-xml junit.xml
-```
-
-### Docker (Linux FUSE / macOS)
-
-The published multi-arch (`linux/amd64`, `linux/arm64`) image bundles `fuss` with `fuse3`/`fusermount3` and shell utilities (`bash`, `curl`, `jq`, `procps`):
-
-```bash
-# Quick harness self-check
-docker run --rm --device /dev/fuse --cap-add SYS_ADMIN ghcr.io/kriyanshii/fuss:v1.1.0 -self-check
-
-# Run a scenario with a bind-mounted workspace/binary and JUnit XML output
-docker run --rm --device /dev/fuse --cap-add SYS_ADMIN -v "$PWD:/work" ghcr.io/kriyanshii/fuss:v1.1.0 -target-config /work/target.yaml -n 5 -junit-xml /work/report.xml
-```
-
-`--device /dev/fuse --cap-add SYS_ADMIN` is required only for `crashfs` `power_cut` scenarios, and lets macOS users run Linux `crashfs` power-cut tests inside Docker without native Linux FUSE.
-
-To run the loop through an agent, see `skills/fuss/SKILL.md` and
-`skills/fuss/INSTALL.md` (Claude Code: `/fuss <target and what to test>`).
-
-Without `-target`, a YAML scenario uses `binary.default` or `binary.extra`
-and stops with an error if that binary is not found. It prints the binary it
-resolved to stderr at startup (`fuss: <target> = … (from …)`), so a run never
-silently uses the wrong one. With no `-target-config` and no `-adapter`,
-`-self-check` (the default) runs the zombie and stranded controls on the
-built-in fake adapter and does not look up a target binary.
 
 ## Testing your own program
 

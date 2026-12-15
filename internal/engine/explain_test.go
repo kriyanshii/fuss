@@ -3,10 +3,10 @@ package engine
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -275,7 +275,7 @@ func TestExplainEventuallyAndPass(t *testing.T) {
 	if pass.Explanation != wantPass {
 		t.Fatalf("pass:\n%s", pass.Explanation)
 	}
-	if pass.ReplayCommand != "fuss -replay-bundle "+strconv.Quote(spaced) {
+	if pass.ReplayCommand != "fuss -replay-bundle "+shellSingleQuote(spaced) {
 		t.Fatalf("quoted replay %q", pass.ReplayCommand)
 	}
 }
@@ -409,4 +409,303 @@ func mustFormat(t *testing.T, format func(io.Writer) error) string {
 		t.Fatal(err)
 	}
 	return buf.String()
+}
+
+func TestExplainFaultAttribution(t *testing.T) {
+	const (
+		putCall = int64(5_000_000_000)
+		putRet  = int64(6_000_000_000)
+		getCall = int64(8_000_000_000)
+		getRet  = int64(9_000_000_000)
+	)
+	ops := []history.OpRecord{
+		{Process: 1, Op: history.OpPut, Key: "k", Value: "v1", Target: "127.0.0.1:1", CallNS: putCall, ReturnNS: putRet, Status: history.StatusOK},
+		{Process: 1, Op: history.OpGet, Key: "k", Value: "v0", Target: "127.0.0.1:1", CallNS: getCall, ReturnNS: getRet, Status: history.StatusOK},
+	}
+	summary := fmt.Sprintf("NONLINEARIZABLE key=k\nfirst illegal: process=1 op=get key=k value=v0 target=127.0.0.1:1 (node_0) call_ns=%d return_ns=%d status=ok\n", getCall, getRet)
+	explain := func(t *testing.T, events []NemesisEvent) *BundleExplanation {
+		t.Helper()
+		dir := saveExplainBundle(t, 1, "blame", replayFacts{
+			Verdict:        "NONLINEARIZABLE",
+			CheckReason:    "nonlinearizable",
+			HasHistory:     true,
+			History:        ops,
+			HasNemesis:     true,
+			Nemesis:        events,
+			FailureSummary: summary,
+			Topology:       []TopologyNode{{ID: "node_0", ClientAddr: "127.0.0.1:1"}},
+		})
+		exp, err := ExplainBundle(dir, ExplainOptions{NoLogs: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return exp
+	}
+
+	t.Run("healed before put", func(t *testing.T) {
+		exp := explain(t, []NemesisEvent{
+			{TimestampNS: 1_000_000_000, Action: "kill_node", Targets: []string{"node_0"}},
+			{TimestampNS: 2_000_000_000, Action: "heal_all"},
+		})
+		if !strings.Contains(exp.Explanation, "No fault was active") {
+			t.Fatalf("explanation:\n%s", exp.Explanation)
+		}
+		if strings.Contains(exp.Explanation, "kill_node") || strings.Contains(mustText(t, exp), "kill_node") {
+			t.Fatalf("healed-before-put fault was blamed:\n%s", mustText(t, exp))
+		}
+	})
+
+	t.Run("failed fault", func(t *testing.T) {
+		exp := explain(t, []NemesisEvent{
+			{TimestampNS: 7_000_000_000, Action: "kill_node", Targets: []string{"node_9"}, Details: "error=not running"},
+		})
+		if !strings.Contains(exp.Explanation, "No fault was active") {
+			t.Fatalf("explanation:\n%s", exp.Explanation)
+		}
+		if strings.Contains(exp.Explanation, "After ") || strings.Contains(mustText(t, exp), "node_9") || strings.Contains(mustText(t, exp), "kill_node") {
+			t.Fatalf("failed fault was blamed:\n%s", mustText(t, exp))
+		}
+	})
+
+	t.Run("post-call fault", func(t *testing.T) {
+		exp := explain(t, []NemesisEvent{
+			{TimestampNS: 8_500_000_000, Action: "kill_node", Targets: []string{"node_0"}},
+		})
+		if !strings.Contains(exp.Explanation, "No fault was active") || strings.Contains(exp.Explanation, "After kill_node") || strings.Contains(exp.Explanation, "Following kill_node") {
+			t.Fatalf("post-call fault was blamed:\n%s", exp.Explanation)
+		}
+	})
+
+	t.Run("healed between put and get", func(t *testing.T) {
+		exp := explain(t, []NemesisEvent{
+			{TimestampNS: 6_500_000_000, Action: "kill_node", Targets: []string{"node_0"}},
+			{TimestampNS: 7_000_000_000, Action: "heal_all"},
+		})
+		want := "Following kill_node on node_0 at 6.50s (healed at 7.00s), a confirmed get on key k returned v0 from node_0 at 9.00s even though v1 had already been acknowledged at 6.00s."
+		if exp.Explanation != want {
+			t.Fatalf("explanation:\n%s\nwant:\n%s", exp.Explanation, want)
+		}
+	})
+}
+
+func TestExplainSetDoesNotInventCausalFault(t *testing.T) {
+	dir := saveExplainBundle(t, 2, "set-unlocated", replayFacts{
+		Verdict:     "LOST WRITE",
+		CheckReason: "lost_write",
+		HasHistory:  true,
+		History: []history.OpRecord{
+			{Process: 1, Op: history.OpPut, Key: "k1", Value: "v3-25", CallNS: 2_000_000_000, ReturnNS: 2_200_000_000, Status: history.StatusOK},
+		},
+		HasNemesis: true,
+		Nemesis: []NemesisEvent{
+			{TimestampNS: 1_000_000_000, Action: "kill_node", Targets: []string{"node_9"}, Details: "error=not running"},
+			{TimestampNS: 9_000_000_000, Action: "kill_node", Targets: []string{"node_3"}},
+		},
+		FailureSummary: "LOST WRITE: key k1: acknowledged \"v3-25\" missing, read \"v0\"\n",
+	})
+	exp, err := ExplainBundle(dir, ExplainOptions{NoLogs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(exp.Explanation, "After ") || strings.Contains(exp.Explanation, "node_9") || strings.Contains(exp.Explanation, "node_3") {
+		t.Fatalf("invented a cause:\n%s", exp.Explanation)
+	}
+	if !strings.Contains(exp.Explanation, "no fault is named as the cause") {
+		t.Fatalf("explanation:\n%s", exp.Explanation)
+	}
+	text := mustText(t, exp)
+	if strings.Contains(text, "node_9") {
+		t.Fatalf("failed fault referenced:\n%s", text)
+	}
+	if !strings.Contains(text, "kill_node node_3") {
+		t.Fatalf("executed fault missing from timeline:\n%s", text)
+	}
+}
+
+func TestExplainIllegalValueCannotHijackTimestamps(t *testing.T) {
+	const (
+		earlyRet = int64(50_000_000)
+		getCall  = int64(100_000_000)
+		lateRet  = int64(150_000_000)
+		getRet   = int64(200_000_000)
+	)
+	junk := "v0 target=x call_ns=500000000000 return_ns=600000000000 status=ok"
+	ops := []history.OpRecord{
+		{Process: 2, Op: history.OpPut, Key: "k", Value: "v-early", Target: "127.0.0.1:1", CallNS: 10_000_000, ReturnNS: earlyRet, Status: history.StatusOK},
+		{Process: 3, Op: history.OpPut, Key: "k", Value: "v-late", Target: "127.0.0.1:1", CallNS: 120_000_000, ReturnNS: lateRet, Status: history.StatusOK},
+		{Process: 1, Op: history.OpGet, Key: "k", Value: "v0", Target: "127.0.0.1:1", CallNS: getCall, ReturnNS: getRet, Status: history.StatusOK},
+	}
+	summary := fmt.Sprintf("NONLINEARIZABLE key=k\nfirst illegal: process=1 op=get key=k value=%s target=127.0.0.1:1 (node_0) call_ns=%d return_ns=%d status=ok version=4\n", junk, getCall, getRet)
+	dir := saveExplainBundle(t, 1, "hijack", replayFacts{
+		Verdict:        "NONLINEARIZABLE",
+		CheckReason:    "nonlinearizable",
+		HasHistory:     true,
+		History:        ops,
+		FailureSummary: summary,
+		Topology:       []TopologyNode{{ID: "node_0", ClientAddr: "127.0.0.1:1"}},
+	})
+	exp, err := ExplainBundle(dir, ExplainOptions{NoLogs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(exp.Explanation, "v-early") || !strings.Contains(exp.Explanation, "at 0.20s") {
+		t.Fatalf("explanation:\n%s", exp.Explanation)
+	}
+	if strings.Contains(exp.Explanation, "v-late") || strings.Contains(exp.Explanation, "500000000000") {
+		t.Fatalf("embedded call_ns hijacked the read:\n%s", exp.Explanation)
+	}
+
+	// The trailing timestamps do not match any history row. Do not invent
+	// a happens-before claim from the parsed call_ns.
+	missing := saveExplainBundle(t, 1, "unmatched", replayFacts{
+		Verdict:     "NONLINEARIZABLE",
+		CheckReason: "nonlinearizable",
+		HasHistory:  true,
+		History: []history.OpRecord{
+			{Process: 2, Op: history.OpPut, Key: "k", Value: "v-should-not-blame", CallNS: 10_000_000, ReturnNS: lateRet, Status: history.StatusOK},
+		},
+		FailureSummary: summary,
+	})
+	exp, err = ExplainBundle(missing, ExplainOptions{NoLogs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(exp.Explanation, "already been acknowledged") || strings.Contains(exp.Explanation, "v-should-not-blame") {
+		t.Fatalf("synthesized happens-before:\n%s", exp.Explanation)
+	}
+	if !strings.Contains(exp.Explanation, "no fault is named as the cause") {
+		t.Fatalf("explanation:\n%s", exp.Explanation)
+	}
+}
+
+func TestExplainLogSignalsAndHugeLine(t *testing.T) {
+	ranks := []string{
+		"panic: boom",
+		"nats: invalid subject",
+		"2024-01-01T00:00:00Z [ERROR] core: sealed",
+		"initialized: false",
+		"HTTP 501",
+		"rpc error: code = Unavailable",
+		"fatal: disk",
+		"corrupt: block",
+		"unrecognized name",
+		"remote error: eof",
+		"level=error msg=x",
+	}
+	prev := -1
+	for _, line := range ranks {
+		got := logSignalRank(line)
+		if got < 0 || got <= prev {
+			t.Fatalf("%q rank %d, previous %d", line, got, prev)
+		}
+		prev = got
+	}
+	for _, line := range []string{"uncorrupted block", "non-fatal warning", "pre-corrupt check", "corruption check passed", "listening on port"} {
+		if got := logSignalRank(line); got >= 0 {
+			t.Fatalf("%q rank %d, want no match", line, got)
+		}
+	}
+	if logSignalRank("level=error msg=x") != explainRankLevelError {
+		t.Fatal("level=error rank drifted")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "node_0.log")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(bytes.Repeat([]byte("A"), explainLogLineMax+8)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString("\npanic: survived\n[ERROR] openbao down\nHTTP 501\nrpc error: code = Unavailable\nuncorrupted\nnon-fatal: ignore\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var blob strings.Builder
+	for _, hit := range scanLogSignals(path) {
+		blob.WriteString(hit.line)
+		blob.WriteByte('\n')
+	}
+	body := blob.String()
+	for _, want := range []string{"panic: survived", "[ERROR] openbao down", "HTTP 501", "rpc error: code = Unavailable"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "uncorrupted") || strings.Contains(body, "non-fatal") || strings.Contains(body, "AAAA") {
+		t.Fatalf("kept a rejected line:\n%s", body)
+	}
+
+	bundle := saveExplainBundle(t, 1, "logs", replayFacts{
+		Verdict:        "FAIL",
+		CheckReason:    "all_nodes_ready",
+		FailureSummary: "all_nodes_ready: 1/1 nodes not ready: node_0 (down)\n",
+	})
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(bundle, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("node_0.log", "uncorrupted\nnon-fatal: skip\nlevel=error msg=noisy\n")
+	write("node_1.log", "panic: from-node-1\n")
+	write("node_2.log", "[ERROR] openbao\ninitialized: false\n")
+	exp, err := ExplainBundle(bundle, ExplainOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clues strings.Builder
+	for _, c := range exp.LogClues {
+		clues.WriteString(c.Line)
+		clues.WriteByte('\n')
+	}
+	got := clues.String()
+	if !strings.Contains(got, "panic: from-node-1") || !strings.Contains(got, "[ERROR] openbao") {
+		t.Fatalf("clues:\n%s", got)
+	}
+	if strings.Contains(got, "level=error") || strings.Contains(got, "uncorrupted") || strings.Contains(got, "non-fatal") {
+		t.Fatalf("level=error or harmless line displaced a higher rank:\n%s", got)
+	}
+}
+
+func TestExplainReplayPOSIXQuotes(t *testing.T) {
+	base := saveExplainBundle(t, 1, "quote", replayFacts{
+		Verdict:    "PASS",
+		HasHistory: true,
+		History:    []history.OpRecord{{Op: history.OpPut, Key: "k", Value: "v", Status: history.StatusOK}},
+	})
+	parent := filepath.Dir(base)
+	cases := []string{
+		"my bundle",
+		"cost$HOME",
+		"a`id`b",
+		"it's",
+	}
+	for _, name := range cases {
+		t.Run(name, func(t *testing.T) {
+			dest := filepath.Join(parent, name)
+			if err := os.Rename(base, dest); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := os.Rename(dest, base); err != nil && !os.IsNotExist(err) {
+					t.Error(err)
+				}
+			})
+			exp, err := ExplainBundle(dest, ExplainOptions{NoLogs: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "fuss -replay-bundle " + shellSingleQuote(dest)
+			if exp.ReplayCommand != want {
+				t.Fatalf("replay %q, want %q", exp.ReplayCommand, want)
+			}
+			if strings.Contains(exp.ReplayCommand, "\"") {
+				t.Fatalf("used Go quotes: %s", exp.ReplayCommand)
+			}
+		})
+	}
 }

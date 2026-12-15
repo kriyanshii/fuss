@@ -18,10 +18,32 @@ import (
 )
 
 const (
-	explainDefaultMaxOps = 4
-	explainMaxLogClues   = 3
-	explainMaxPerNode    = 2
-	explainLogLineRunes  = 240
+	explainDefaultMaxOps  = 4
+	explainMaxLogClues    = 3
+	explainMaxPerNode     = 2
+	explainLogLineRunes   = 240
+	explainLogLineMax     = 1024 * 1024
+	explainRankLevelError = 10
+)
+
+// faultBlame is how explain attributes a nemesis event to one read.
+// active: an executed fault was still unhealed at the read's call.
+// postHeal: an executed fault started at or after the last acknowledged
+// write's call and a heal_all cleared it at or before the read's call.
+// none: no fault was active, including faults healed before that write.
+// unlocated: the failing read is not in history.jsonl, so no single fault
+// is named as the cause.
+type faultBlame struct {
+	kind  string
+	fault NemesisEvent
+	heal  NemesisEvent
+}
+
+const (
+	blameActive    = "active"
+	blamePostHeal  = "post_heal"
+	blameNone      = "none"
+	blameUnlocated = "unlocated"
 )
 
 // ExplainOptions controls ExplainBundle. The zero value scans logs and keeps
@@ -68,12 +90,14 @@ type BundleExplanation struct {
 }
 
 var (
-	illegalRE   = regexp.MustCompile(`first illegal:\s*process=(\d+)\s+op=(\S+)\s+key=(\S*)\s+value=(.*?)\s+target=(.*?)\s+call_ns=(\d+)\s+return_ns=(\d+)\s+status=(\S+)`)
 	nlKeyRE     = regexp.MustCompile(`NONLINEARIZABLE key=(\S+)`)
 	setReasonRE = regexp.MustCompile(`key (\S+): acknowledged ("(?:[^"\\]|\\.)*") missing(?:, read ("(?:[^"\\]|\\.)*"))?`)
 	nodeAnnotRE = regexp.MustCompile(`\s+\((node_\d+)\)\s*$`)
 	nodeRefRE   = regexp.MustCompile(`node_\d+`)
-	fatalRE     = regexp.MustCompile(`(?i)(?:^|[^a-z])fatal(?:[^a-z]|$)`)
+	// Hyphen is not a boundary before the word, so non-fatal does not match.
+	// The line is already lowercased.
+	fatalRE   = regexp.MustCompile(`(?:^|[^a-z-])fatal(?:[^a-z]|$)`)
+	corruptRE = regexp.MustCompile(`(?:^|[^a-z-])corrupt(?:[^a-z]|$)`)
 )
 
 // ExplainBundle reads a directory written by -save-bundle or
@@ -201,16 +225,45 @@ func readExplainSummary(dir string) (string, error) {
 }
 
 func replayCommand(dir string) string {
-	if dir == "" || strings.ContainsAny(dir, " \t\n'\"\\$&;|<>*?[](){}") {
-		return "fuss -replay-bundle " + strconv.Quote(dir)
+	if dir == "" || !replayPathSafe(dir) {
+		return "fuss -replay-bundle " + shellSingleQuote(dir)
 	}
 	return "fuss -replay-bundle " + dir
+}
+
+// replayPathSafe is true when every character is in [A-Za-z0-9._/@:+-].
+func replayPathSafe(dir string) bool {
+	if dir == "" {
+		return false
+	}
+	for _, r := range dir {
+		if !replayRuneSafe(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func replayRuneSafe(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	case r == '.' || r == '_' || r == '/' || r == '@' || r == ':' || r == '+' || r == '-':
+		return true
+	default:
+		return false
+	}
+}
+
+// shellSingleQuote wraps s in POSIX single quotes. An embedded ' becomes '\”.
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func fillNonlinearizable(exp *BundleExplanation, summary string, ops []history.OpRecord, events []NemesisEvent, index map[string]string, maxOps int) string {
 	ill, ann, ok := parseIllegal(summary, ops)
 	if !ok {
-		exp.Explanation = explainUnparsedNonlinearizable(summary, latestFaultBefore(events, math.MaxInt64))
+		exp.Explanation = explainUnparsedNonlinearizable(summary)
 		exp.Timeline = faultTimeline(events, firstNonEmptyLine(summary))
 		return ann
 	}
@@ -227,15 +280,16 @@ func fillNonlinearizable(exp *BundleExplanation, summary string, ops []history.O
 	}
 	writes := precedingWrites(ops, key, ill, maxOps)
 	var prev *history.OpRecord
+	lastCall := int64(0)
+	hasLast := false
 	if len(writes) > 0 {
 		last := writes[len(writes)-1]
 		prev = &last
+		lastCall = last.CallNS
+		hasLast = true
 	}
-	fault := latestFaultBefore(events, ill.CallNS)
-	if fault == nil {
-		fault = latestFaultBefore(events, ill.ReturnNS)
-	}
-	exp.Explanation = explainNonlinearizable(key, ill, node, prev, fault)
+	blame := attributeFault(events, ill.CallNS, lastCall, hasLast)
+	exp.Explanation = explainNonlinearizable(key, ill, node, prev, blame)
 	exp.Timeline = safetyTimeline(writes, ill, "illegal", events, index, node)
 	return node
 }
@@ -262,9 +316,14 @@ func fillSet(exp *BundleExplanation, summary string, ops []history.OpRecord, eve
 			writes = append(writes, *ack)
 			writes = trimWrites(writes, maxOps)
 		}
-		faultAt := bad.CallNS
-		fault := latestFaultBefore(events, faultAt)
-		exp.Explanation = explainSet(key, ackVal, readVal, absent, ack, badNode, fault)
+		lastCall := int64(0)
+		hasLast := false
+		if len(writes) > 0 {
+			lastCall = writes[len(writes)-1].CallNS
+			hasLast = true
+		}
+		blame := attributeFault(events, bad.CallNS, lastCall, hasLast)
+		exp.Explanation = explainSet(key, ackVal, readVal, absent, ack, badNode, blame)
 		exp.Timeline = safetyTimeline(writes, *bad, "lost", events, index, badNode)
 		return badNode
 	}
@@ -274,8 +333,7 @@ func fillSet(exp *BundleExplanation, summary string, ops []history.OpRecord, eve
 		writes = append(writes, *ack)
 		writes = trimWrites(writes, maxOps)
 	}
-	fault := latestFaultBefore(events, math.MaxInt64)
-	exp.Explanation = explainSet(key, ackVal, readVal, absent, ack, "", fault)
+	exp.Explanation = explainSet(key, ackVal, readVal, absent, ack, "", faultBlame{kind: blameUnlocated})
 	exp.Timeline = untunedSetTimeline(writes, events, index, setResultSummary(key, ackVal, readVal, absent))
 	return ""
 }
@@ -321,12 +379,15 @@ func fillGeneric(exp *BundleExplanation, summary string, events []NemesisEvent) 
 	}
 }
 
-func explainNonlinearizable(key string, ill history.OpRecord, node string, prev *history.OpRecord, fault *NemesisEvent) string {
+func explainNonlinearizable(key string, ill history.OpRecord, node string, prev *history.OpRecord, blame faultBlame) string {
 	var b strings.Builder
-	if fault != nil {
-		fmt.Fprintf(&b, "After %s, a ", faultClause(*fault))
-	} else {
-		b.WriteString("A ")
+	switch blame.kind {
+	case blameActive:
+		fmt.Fprintf(&b, "After %s, a ", faultClause(blame.fault))
+	case blamePostHeal:
+		fmt.Fprintf(&b, "Following %s, a ", postHealClause(blame.fault, blame.heal))
+	default:
+		b.WriteString("No fault was active. A ")
 	}
 	if ill.Status == history.StatusOK {
 		b.WriteString("confirmed ")
@@ -353,22 +414,19 @@ func explainNonlinearizable(key string, ill history.OpRecord, node string, prev 
 	return b.String()
 }
 
-func explainUnparsedNonlinearizable(summary string, fault *NemesisEvent) string {
+func explainUnparsedNonlinearizable(summary string) string {
 	line := firstNonEmptyLine(summary)
 	if line == "" {
 		line = "The history was not linearizable, and the bundle did not name the first illegal operation."
 	}
 	line = ensurePeriod(line)
-	if fault != nil {
-		return fmt.Sprintf("After %s, the history was not linearizable. %s", faultClause(*fault), line)
-	}
 	if strings.Contains(line, "not linearizable") {
-		return line
+		return line + " The illegal operation could not be matched to history.jsonl, so no fault is named as the cause."
 	}
-	return "The history was not linearizable. " + line
+	return "The history was not linearizable. " + line + " The illegal operation could not be matched to history.jsonl, so no fault is named as the cause."
 }
 
-func explainSet(key, ackVal, readVal string, absent bool, ack *history.OpRecord, node string, fault *NemesisEvent) string {
+func explainSet(key, ackVal, readVal string, absent bool, ack *history.OpRecord, node string, blame faultBlame) string {
 	readBit := fmt.Sprintf("a read of key %s did not show the acknowledged value", shownValue(key))
 	switch {
 	case absent:
@@ -388,10 +446,16 @@ func explainSet(key, ackVal, readVal string, absent bool, ack *history.OpRecord,
 	} else if ackVal != "" {
 		ackBit = fmt.Sprintf(" even though %s had already been acknowledged", shownValue(ackVal))
 	}
-	if fault != nil {
-		return fmt.Sprintf("After %s, %s%s.", faultClause(*fault), readBit, ackBit)
+	switch blame.kind {
+	case blameActive:
+		return fmt.Sprintf("After %s, %s%s.", faultClause(blame.fault), readBit, ackBit)
+	case blamePostHeal:
+		return fmt.Sprintf("Following %s, %s%s.", postHealClause(blame.fault, blame.heal), readBit, ackBit)
+	case blameUnlocated:
+		return capitalize(readBit) + ackBit + ". The failing read is not in the history, so no fault is named as the cause."
+	default:
+		return "No fault was active. " + capitalize(readBit) + ackBit + "."
 	}
-	return capitalize(readBit) + ackBit + "."
 }
 
 func explainLiveness(kind, summary string, faults []NemesisEvent) string {
@@ -456,31 +520,111 @@ func livenessDetail(kind, summary string) string {
 	}
 }
 
+// parseIllegal reads the first illegal line from the right, on the fixed
+// field markers. A value that itself contains target= or call_ns= cannot
+// move the real timestamps. If that operation is not in history.jsonl, the
+// parse fails closed: the captured call_ns is not used to build a
+// happens-before claim.
 func parseIllegal(summary string, ops []history.OpRecord) (history.OpRecord, string, bool) {
-	m := illegalRE.FindStringSubmatch(summary)
-	if m == nil {
+	line := ""
+	for _, ln := range strings.Split(summary, "\n") {
+		ln = strings.TrimSpace(ln)
+		if strings.Contains(ln, "first illegal:") {
+			line = ln
+			break
+		}
+	}
+	if line == "" {
 		return history.OpRecord{}, "", false
 	}
-	process, err1 := strconv.Atoi(m[1])
-	callNS, err2 := strconv.ParseInt(m[6], 10, 64)
-	returnNS, err3 := strconv.ParseInt(m[7], 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil {
+	_, rest, found := strings.Cut(line, "first illegal:")
+	if !found {
 		return history.OpRecord{}, "", false
 	}
-	addr, ann := splitNodeAnnot(m[5])
-	if found, ok := findOp(ops, process, m[2], m[3], callNS, returnNS); ok {
-		return found, ann, true
+	rest = stripTrailingVersion(strings.TrimSpace(rest))
+	var status, retS, callS, target, key, op, procS string
+	var ok bool
+	if rest, status, ok = splitRight(rest, " status="); !ok {
+		return history.OpRecord{}, "", false
 	}
-	return history.OpRecord{
-		Process:  process,
-		Op:       m[2],
-		Key:      m[3],
-		Value:    m[4],
-		Target:   addr,
-		CallNS:   callNS,
-		ReturnNS: returnNS,
-		Status:   m[8],
-	}, ann, true
+	if rest, retS, ok = splitRight(rest, " return_ns="); !ok {
+		return history.OpRecord{}, "", false
+	}
+	if rest, callS, ok = splitRight(rest, " call_ns="); !ok {
+		return history.OpRecord{}, "", false
+	}
+	if rest, target, ok = splitRight(rest, " target="); !ok {
+		return history.OpRecord{}, "", false
+	}
+	if rest, _, ok = splitRight(rest, " value="); !ok {
+		return history.OpRecord{}, "", false
+	}
+	if rest, key, ok = splitRight(rest, " key="); !ok {
+		return history.OpRecord{}, "", false
+	}
+	if rest, op, ok = splitRight(rest, " op="); !ok {
+		return history.OpRecord{}, "", false
+	}
+	if _, procS, ok = splitRight(rest, "process="); !ok {
+		return history.OpRecord{}, "", false
+	}
+	process, err1 := strconv.Atoi(strings.TrimSpace(procS))
+	callNS, err2 := strconv.ParseInt(strings.TrimSpace(callS), 10, 64)
+	returnNS, err3 := strconv.ParseInt(strings.TrimSpace(retS), 10, 64)
+	if err1 != nil || err2 != nil || err3 != nil || strings.TrimSpace(status) == "" {
+		return history.OpRecord{}, "", false
+	}
+	_, ann := splitNodeAnnot(strings.TrimSpace(target))
+	if foundOp, ok := findOp(ops, process, strings.TrimSpace(op), key, callNS, returnNS); ok {
+		return foundOp, ann, true
+	}
+	return history.OpRecord{}, ann, false
+}
+
+func splitRight(s, marker string) (left, right string, ok bool) {
+	i := strings.LastIndex(s, marker)
+	if i < 0 {
+		return s, "", false
+	}
+	return s[:i], s[i+len(marker):], true
+}
+
+// stripTrailingVersion removes a trailing " version=N" or
+// " expected_version=N" that formatOpFields appends after status.
+func stripTrailingVersion(s string) string {
+	s = strings.TrimRight(s, " \t\r")
+	for {
+		cut := false
+		for _, name := range []string{"version=", "expected_version="} {
+			marker := " " + name
+			i := strings.LastIndex(s, marker)
+			if i < 0 {
+				continue
+			}
+			tail := s[i+len(marker):]
+			if tail == "" || i+len(marker)+len(tail) != len(s) || !allDigits(tail) {
+				continue
+			}
+			s = strings.TrimRight(s[:i], " \t")
+			cut = true
+			break
+		}
+		if !cut {
+			return s
+		}
+	}
+}
+
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func parseSetReason(summary string) (key, ackVal, readVal string, absent, ok bool) {
@@ -634,7 +778,10 @@ func isEventuallyFailure(b *replayBundle, summary string) bool {
 }
 
 func isInjectedFault(ev NemesisEvent) bool {
-	return ev.Action != "" && ev.Action != "heal_all"
+	if ev.Action == "" || ev.Action == "heal_all" {
+		return false
+	}
+	return nemesisActionExecuted(ev)
 }
 
 func injectedFaults(events []NemesisEvent) []NemesisEvent {
@@ -650,39 +797,107 @@ func injectedFaults(events []NemesisEvent) []NemesisEvent {
 	return out
 }
 
-func latestFaultBefore(events []NemesisEvent, ns int64) *NemesisEvent {
-	var best *NemesisEvent
-	for i := range events {
-		ev := events[i]
-		if !isInjectedFault(ev) || ev.TimestampNS > ns {
+// attributeFault reports the fault that was active when a read was invoked.
+// Failed and no-op events (nemesisActionExecuted is false) are ignored.
+// An executed heal_all clears the active set. A fault at or after callNS
+// is not active. There is no fallback to the read's return time or to the
+// last event in the file.
+func attributeFault(events []NemesisEvent, callNS, lastPutCall int64, hasLastPut bool) faultBlame {
+	sorted := append([]NemesisEvent(nil), events...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].TimestampNS < sorted[j].TimestampNS
+	})
+	var active []NemesisEvent
+	var post faultBlame
+	havePost := false
+	for _, ev := range sorted {
+		if ev.TimestampNS > callNS {
+			break
+		}
+		if ev.Action == "heal_all" {
+			if !nemesisActionExecuted(ev) {
+				continue
+			}
+			if hasLastPut {
+				var best *NemesisEvent
+				for i := range active {
+					f := active[i]
+					if f.TimestampNS >= lastPutCall && f.TimestampNS <= ev.TimestampNS {
+						if best == nil || f.TimestampNS >= best.TimestampNS {
+							cp := f
+							best = &cp
+						}
+					}
+				}
+				if best != nil {
+					post = faultBlame{kind: blamePostHeal, fault: *best, heal: ev}
+					havePost = true
+				}
+			}
+			active = nil
 			continue
 		}
-		if best == nil || ev.TimestampNS >= best.TimestampNS {
-			cp := ev
-			best = &cp
+		if !isInjectedFault(ev) {
+			continue
 		}
+		active = append(active, ev)
 	}
-	return best
+	if len(active) > 0 {
+		return faultBlame{kind: blameActive, fault: active[len(active)-1]}
+	}
+	if havePost {
+		return post
+	}
+	return faultBlame{kind: blameNone}
 }
 
 func nemesisWindow(events []NemesisEvent, start, end int64) (in []NemesisEvent, prior *NemesisEvent) {
 	if end < start {
 		start, end = end, start
 	}
-	for i := range events {
-		ev := events[i]
-		if ev.TimestampNS >= start && ev.TimestampNS <= end {
+	sorted := append([]NemesisEvent(nil), events...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].TimestampNS < sorted[j].TimestampNS
+	})
+	var active []NemesisEvent
+	for _, ev := range sorted {
+		if ev.TimestampNS > end {
+			break
+		}
+		executedHeal := ev.Action == "heal_all" && nemesisActionExecuted(ev)
+		if ev.TimestampNS < start {
+			if executedHeal {
+				active = nil
+				continue
+			}
+			if isInjectedFault(ev) {
+				active = append(active, ev)
+			}
+			continue
+		}
+		if executedHeal {
+			active = nil
 			in = append(in, ev)
 			continue
 		}
-		if ev.TimestampNS < start && isInjectedFault(ev) {
-			if prior == nil || ev.TimestampNS >= prior.TimestampNS {
-				cp := ev
-				prior = &cp
-			}
+		if isInjectedFault(ev) {
+			in = append(in, ev)
 		}
 	}
+	if len(active) > 0 {
+		cp := active[len(active)-1]
+		prior = &cp
+	}
 	return in, prior
+}
+
+func postHealClause(ev, heal NemesisEvent) string {
+	when := explainSecs(ev.TimestampNS)
+	healed := explainSecs(heal.TimestampNS)
+	if len(ev.Targets) == 0 {
+		return fmt.Sprintf("%s at %s (healed at %s)", ev.Action, when, healed)
+	}
+	return fmt.Sprintf("%s on %s at %s (healed at %s)", ev.Action, joinEnglish(ev.Targets), when, healed)
 }
 
 func safetyTimeline(writes []history.OpRecord, ill history.OpRecord, kind string, events []NemesisEvent, index map[string]string, illNode string) []ExplainEvent {
@@ -1060,20 +1275,29 @@ func collectLogClues(dir string, preferred []string) []ExplainLogClue {
 	})
 	perNode := map[string]int{}
 	out := make([]ExplainLogClue, 0, explainMaxLogClues)
-	for _, c := range clues {
-		key := c.node
-		if key == "" {
-			key = c.file
+	// Higher-ranked signatures fill the slots first. level=error is only
+	// used for whatever remains after every log has been considered.
+	take := func(levelError bool) {
+		for _, c := range clues {
+			if (c.rank == explainRankLevelError) != levelError {
+				continue
+			}
+			key := c.node
+			if key == "" {
+				key = c.file
+			}
+			if perNode[key] >= explainMaxPerNode {
+				continue
+			}
+			if len(out) >= explainMaxLogClues {
+				return
+			}
+			perNode[key]++
+			out = append(out, ExplainLogClue{Node: c.node, File: c.file, Line: c.line})
 		}
-		if perNode[key] >= explainMaxPerNode {
-			continue
-		}
-		if len(out) >= explainMaxLogClues {
-			break
-		}
-		perNode[key]++
-		out = append(out, ExplainLogClue{Node: c.node, File: c.file, Line: c.line})
 	}
+	take(false)
+	take(true)
 	return out
 }
 
@@ -1083,32 +1307,33 @@ func scanLogSignals(path string) []explainSig {
 		return nil
 	}
 	defer f.Close()
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	r := bufio.NewReaderSize(f, 64*1024)
 	var hits []explainSig
 	perRank := map[int]int{}
 	seen := map[string]struct{}{}
 	idx := 0
-	for sc.Scan() {
-		idx++
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
+	for {
+		raw, tooLong, readErr := readLogLine(r, explainLogLineMax)
+		if tooLong {
+			idx++
+		} else if readErr == nil || (readErr == io.EOF && raw != "") {
+			idx++
+			line := strings.TrimSpace(raw)
+			if line != "" {
+				rank := logSignalRank(line)
+				if rank >= 0 {
+					line = truncateLine(line, explainLogLineRunes)
+					if _, ok := seen[line]; !ok && perRank[rank] < explainMaxPerNode {
+						seen[line] = struct{}{}
+						perRank[rank]++
+						hits = append(hits, explainSig{rank: rank, idx: idx, line: line})
+					}
+				}
+			}
 		}
-		rank := logSignalRank(line)
-		if rank < 0 {
-			continue
+		if readErr != nil {
+			break
 		}
-		line = truncateLine(line, explainLogLineRunes)
-		if _, ok := seen[line]; ok {
-			continue
-		}
-		if perRank[rank] >= explainMaxPerNode {
-			continue
-		}
-		seen[line] = struct{}{}
-		perRank[rank]++
-		hits = append(hits, explainSig{rank: rank, idx: idx, line: line})
 	}
 	sort.SliceStable(hits, func(i, j int) bool {
 		if hits[i].rank != hits[j].rank {
@@ -1116,10 +1341,43 @@ func scanLogSignals(path string) []explainSig {
 		}
 		return hits[i].idx < hits[j].idx
 	})
-	if len(hits) > explainMaxPerNode {
-		hits = hits[:explainMaxPerNode]
-	}
 	return hits
+}
+
+// readLogLine reads one line, including a final line with no newline.
+// A line longer than max bytes is discarded and reading continues.
+func readLogLine(r *bufio.Reader, max int) (line string, tooLong bool, err error) {
+	var buf []byte
+	for {
+		frag, readErr := r.ReadSlice('\n')
+		if !tooLong {
+			if len(buf)+len(frag) > max {
+				tooLong = true
+				buf = nil
+			} else {
+				buf = append(buf, frag...)
+			}
+		}
+		if readErr == bufio.ErrBufferFull {
+			continue
+		}
+		if readErr == io.EOF {
+			if tooLong {
+				return "", true, io.EOF
+			}
+			if len(buf) == 0 {
+				return "", false, io.EOF
+			}
+			return strings.TrimRight(string(buf), "\r\n"), false, io.EOF
+		}
+		if readErr != nil {
+			return "", false, readErr
+		}
+		if tooLong {
+			return "", true, nil
+		}
+		return strings.TrimRight(string(buf), "\r\n"), false, nil
+	}
 }
 
 func logSignalRank(line string) int {
@@ -1127,18 +1385,26 @@ func logSignalRank(line string) int {
 	switch {
 	case strings.Contains(l, "panic:"):
 		return 0
-	case fatalRE.MatchString(l):
-		return 1
-	case strings.Contains(l, "corrupt"):
-		return 2
-	case strings.Contains(l, "unrecognized name"):
-		return 3
 	case strings.Contains(l, "invalid subject"):
+		return 1
+	case strings.Contains(l, "[error]"):
+		return 2
+	case strings.Contains(l, "initialized: false"):
+		return 3
+	case strings.Contains(l, "http 501"):
 		return 4
-	case strings.Contains(l, "remote error:"):
+	case strings.Contains(l, "rpc error:"):
 		return 5
-	case strings.Contains(l, "level=error"):
+	case fatalRE.MatchString(l):
 		return 6
+	case corruptRE.MatchString(l):
+		return 7
+	case strings.Contains(l, "unrecognized name"):
+		return 8
+	case strings.Contains(l, "remote error:"):
+		return 9
+	case strings.Contains(l, "level=error"):
+		return explainRankLevelError
 	default:
 		return -1
 	}

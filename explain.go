@@ -25,7 +25,10 @@ func runExplain(args []string) int {
 		fmt.Fprintf(fs.Output(), "usage: fuss explain [--format text|md|json] [--max-ops N] [--no-logs] <bundle-dir>\n")
 		fs.PrintDefaults()
 	}
-	if err := fs.Parse(args); err != nil {
+	// The standard flag parser stops at the first positional argument.
+	// Reorder so --format, --max-ops, --no-logs, and -h/--help may follow
+	// the bundle directory, matching fuss shrink. "--" ends flag parsing.
+	if err := fs.Parse(reorderExplainArgs(args)); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
@@ -72,4 +75,33 @@ func runExplain(args []string) int {
 		return 2
 	}
 	return 0
+}
+
+// reorderExplainArgs lets explain flags follow the bundle directory.
+// "--" ends flag parsing; everything after it stays positional.
+func reorderExplainArgs(args []string) []string {
+	var flags, pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
+		if len(a) > 1 && strings.HasPrefix(a, "-") {
+			flags = append(flags, a)
+			name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
+			if (name == "format" || name == "max-ops") && !hasValue {
+				i++
+				if i < len(args) {
+					flags = append(flags, args[i])
+				}
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) > 0 {
+		return append(append(flags, "--"), pos...)
+	}
+	return flags
 }

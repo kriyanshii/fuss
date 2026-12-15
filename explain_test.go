@@ -163,6 +163,41 @@ func TestExplainCLIErrors(t *testing.T) {
 	}
 }
 
+func TestExplainFlagsAfterBundleDir(t *testing.T) {
+	dir := writeCLIBundle(t, cliBundle{verdict: "PASS", seed: 1, target: "demo"})
+	code, stdout, stderr := runExplainCapture(t, []string{dir, "--format", "json"})
+	if code != 0 || stderr != "" {
+		t.Fatalf("json after dir exit %d stderr %q\n%s", code, stderr, stdout)
+	}
+	var doc engine.BundleExplanation
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatalf("json: %v\n%s", err, stdout)
+	}
+	if doc.Verdict != "PASS" || doc.Seed != 1 {
+		t.Fatalf("json doc: %+v", doc)
+	}
+	code, stdout, stderr = runExplainCapture(t, []string{dir, "-format", "md"})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "# PASS") {
+		t.Fatalf("md after dir exit %d stderr %q\n%s", code, stderr, stdout)
+	}
+	code, stdout, stderr = runExplainCapture(t, []string{dir, "--no-logs"})
+	if code != 0 || stderr != "" || strings.Contains(stdout, "log clues:") {
+		t.Fatalf("no-logs after dir exit %d stderr %q\n%s", code, stderr, stdout)
+	}
+	code, stdout, stderr = runExplainCapture(t, []string{dir, "--max-ops", "1"})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "verdict: PASS") {
+		t.Fatalf("max-ops after dir exit %d stderr %q\n%s", code, stderr, stdout)
+	}
+	code, stdout, stderr = runExplainCapture(t, []string{dir, "--help"})
+	if code != 0 || stdout != "" || !strings.Contains(stderr, "usage: fuss explain") {
+		t.Fatalf("help after dir exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	code, stdout, stderr = runExplainCapture(t, []string{"--", dir, "--format", "json"})
+	if code != 2 || stdout != "" || !strings.Contains(stderr, "unexpected argument") {
+		t.Fatalf("-- exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+}
+
 func TestMainDispatchesExplain(t *testing.T) {
 	oldArgs, oldExit, oldErr := os.Args, exitProcess, os.Stderr
 	t.Cleanup(func() {

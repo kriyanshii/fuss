@@ -421,6 +421,20 @@ output. Without it, the output is unchanged.
 ./fuss -target-config yours.yaml -n 10 -seed 1 -json -junit-xml junit.xml
 ```
 
+### Docker (Linux FUSE / macOS)
+
+The published multi-arch (`linux/amd64`, `linux/arm64`) image bundles `fuss` with `fuse3`/`fusermount3` and shell utilities (`bash`, `curl`, `jq`, `procps`):
+
+```bash
+# Quick harness self-check
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN ghcr.io/kriyanshii/fuss:v1.1.0 -self-check
+
+# Run a scenario with a bind-mounted workspace/binary and JUnit XML output
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN -v "$PWD:/work" ghcr.io/kriyanshii/fuss:v1.1.0 -target-config /work/target.yaml -n 5 -junit-xml /work/report.xml
+```
+
+`--device /dev/fuse --cap-add SYS_ADMIN` is required only for `crashfs` `power_cut` scenarios, and lets macOS users run Linux `crashfs` power-cut tests inside Docker without native Linux FUSE.
+
 To run the loop through an agent, see `skills/fuss/SKILL.md` and
 `skills/fuss/INSTALL.md` (Claude Code: `/fuss <target and what to test>`).
 

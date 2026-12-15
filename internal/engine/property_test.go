@@ -468,14 +468,20 @@ func restoreBundleGlobals(t *testing.T) {
 	prevBundle := bundleRun
 	prevJSON := jsonOut
 	prevEDN := exportEDNPath
+	prevJUnit := junitXMLPath
+	prevReplay := junitReplayName
 	t.Cleanup(func() {
 		bundleRun = prevBundle
 		jsonOut = prevJSON
 		exportEDNPath = prevEDN
+		junitXMLPath = prevJUnit
+		junitReplayName = prevReplay
 	})
 	bundleRun = bundleCLI{}
 	exportEDNPath = ""
 	jsonOut = false
+	junitXMLPath = ""
+	junitReplayName = ""
 }
 
 func captureOutput(t *testing.T, fn func() int) (int, string, string) {

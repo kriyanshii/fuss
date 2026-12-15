@@ -33,6 +33,10 @@ var BuildVersion = "dev"
 
 // Main runs the fuss CLI. args are the arguments after the program name.
 func Main(args []string) int {
+	defer func() {
+		junitXMLPath = ""
+		junitReplayName = ""
+	}()
 	if len(args) > 0 && args[0] == "shrink" {
 		return shrinkCommand(args[1:])
 	}
@@ -57,6 +61,7 @@ func Main(args []string) int {
 	killAt := fs.String("kill-at", "delay", "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	shape := fs.String("dag", "", "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	jsonFlag := fs.Bool("json", false, "print one JSON line per trial, control and summary instead of human output")
+	junitXML := fs.String("junit-xml", "", "write a JUnit XML report to this path; stdout and -json stay unchanged")
 	target := fs.String("target", "", "path to the target binary to test; empty uses default from PATH")
 	replay := fs.Int("replay", 1, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	queuedOffset := fs.Int("queued-offset", 0, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
@@ -66,6 +71,11 @@ func Main(args []string) int {
 	_ = fs.Bool("measure-status", true, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	if err := fs.Parse(args); err != nil {
 		return exitSetup
+	}
+	junitXMLPath = *junitXML
+	junitReplayName = ""
+	if *replayBundlePath != "" {
+		junitReplayName = replayJUnitName(*replayBundlePath)
 	}
 	if *showVersion {
 		fmt.Println(versionString())
@@ -83,6 +93,16 @@ func Main(args []string) int {
 	if *autoShrink && *shrinkAttempts < 1 {
 		fmt.Fprintln(os.Stderr, "fuss: -shrink-attempts must be at least 1")
 		return exitSetup
+	}
+	if *junitXML != "" {
+		if *shrinkBundle != "" || *control != "" || (*replayBundlePath == "" && *targetConfig == "" && *adapterName == "") {
+			fmt.Fprintln(os.Stderr, "fuss: -junit-xml is only supported for live sweeps and -replay-bundle (not -shrink-bundle, -self-check, or -control)")
+			return exitSetup
+		}
+		if err := checkJUnitPath(*junitXML); err != nil {
+			fmt.Fprintf(os.Stderr, "fuss: %s\n", err)
+			return exitSetup
+		}
 	}
 	options := runOptions{jobs: *jobs, autoShrink: *autoShrink, shrinkAttempts: *shrinkAttempts}
 
@@ -371,11 +391,17 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 	var failedBundles []string
 	var shrinkSeed int64
 	var shrinkResult *adapterTrialResult
+	var junitCases []junitTrial
 	err := runTrials(ctx, adapter, bin, seed, n, options.jobs, doKill, func(s int64, result *adapterTrialResult) error {
 		if options.autoShrink && shrinkResult == nil && correctnessFailure(result) {
 			shrinkSeed, shrinkResult = s, result
 		}
 		failedDest := failedBundleSeedDir(bundleRun.failedDir, s, result.verdict)
+		bundlePath := failedDest
+		if bundlePath == "" {
+			bundlePath = bundleRun.saveDir
+		}
+		junitCases = append(junitCases, junitTrialFrom(s, result, bundlePath))
 		var facts replayFacts
 		if bundleRun.saveDir != "" || bundleRun.want != nil || exportEDNPath != "" || failedDest != "" {
 			facts = collectReplayFacts(result, bin)
@@ -542,9 +568,9 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		}
 		if err := replayMatches(bundleRun.want, *bundleRun.got, bundleRun.pinNode); err != nil {
 			fmt.Fprintf(os.Stderr, "replay: %s\n", err)
-			return exitFail
+			return finishJUnit(exitFail, adapter.Name(), scenarioPath, seed, n, junitCases, nil, err.Error())
 		}
-		return exitPass
+		return finishJUnit(exitPass, adapter.Name(), scenarioPath, seed, n, junitCases, nil, "")
 	}
 
 	for _, tally := range tallies {
@@ -552,17 +578,17 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 			fmt.Fprintf(os.Stderr, "SOMETIMES %s skipped (calibration, -kill=false) hits=%d min_hits=%d trials=%d\n", tally.Name, tally.Hits, tally.minHits(), tally.Trials)
 		}
 	}
-	if unmet := unmetSometimes(tallies, calibration); len(unmet) > 0 {
+	unmet := unmetSometimes(tallies, calibration)
+	if len(unmet) > 0 {
 		for _, u := range unmet {
 			fmt.Fprintf(os.Stderr, "UNMET_SOMETIMES %s hits=%d min_hits=%d trials=%d\n", u.Name, u.Hits, u.minHits(), u.Trials)
 		}
-		return exitFail
 	}
-
-	if failed > 0 {
-		return exitFail
+	code := exitPass
+	if len(unmet) > 0 || failed > 0 {
+		code = exitFail
 	}
-	return exitPass
+	return finishJUnit(code, adapter.Name(), scenarioPath, seed, n, junitCases, unmet, "")
 }
 
 type adapterTrialResult struct {

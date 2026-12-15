@@ -77,7 +77,8 @@ The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com
 | Target | Scenario | What it showed |
 | --- | --- | --- |
 | [netsy](https://github.com/netsy-dev/netsy) revision `91a4e41`, [netsy#12](https://github.com/netsy-dev/netsy/issues/12) | [`netsy-partition-kill.yaml`](examples/netsy/netsy-partition-kill.yaml) | `isolate_node` blackhole and `kill_node` with a 25s restart delay. `WaitForFirstElection` overwrote the Elector's `PeerAdvertiseAddr` with its HTTPS election address, so follower peer gRPC heartbeats failed with HTTP 404. |
-| [IceFireDB 1.0.0-rc.1](https://github.com/IceFireDB/IceFireDB), [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) | [`icefiredb-p1-single.yaml`](examples/icefiredb/icefiredb-p1-single.yaml) | Single-node `power_cut`, default sync, Linux `/dev/fuse`. 5/5 seeds `NONLINEARIZABLE`, 10/10 bundle replays matched. Missing parent-directory fsync wipes the Raft store back to `index=0 servers=[]`. |
+| [IceFireDB 1.0.0-rc.1](https://github.com/IceFireDB/IceFireDB) (`55ef6acf`), [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) — fixed in [PR #1083](https://github.com/IceFireDB/IceFireDB/pull/1083) | [`icefiredb-p1-single.yaml`](examples/icefiredb/icefiredb-p1-single.yaml), [`icefiredb-powercut-all.yaml`](examples/icefiredb/icefiredb-powercut-all.yaml) | Missing parent-directory `fsync` on Raft storage initialization dropped unsynced directory entries under `crashfs` power cuts (`NONLINEARIZABLE`, `dropped_dir_ops=9` on `55ef6acf`, wiping the Raft store back to `index=0 servers=[]`). Fixed in merged [PR #1083](https://github.com/IceFireDB/IceFireDB/pull/1083) (`fb09fa23`) by [@BlockCraftsman](https://github.com/BlockCraftsman); verified 10/10 `-replay-bundle` `PASS` against the baseline failure bundle, 5/5 `PASS` single-node (`1,384` acks), and 5/5 `PASS` 3-node correlated all-node power cuts (`510` acks). |
+| [OpenBao v2.7.3](https://github.com/openbao/openbao) (`0439ef58`, unpatched on `main` `ea93649`), [openbao#4690](https://github.com/openbao/openbao/issues/4690) (filed) | [`openbao-powercut-all.yaml`](examples/openbao/openbao-powercut-all.yaml) | Missing parent-directory `fsync` in Integrated Storage (`internal/physical/raft`) drops newly created Raft directories and `bbolt` entries on power cut (`dropped_files=0`, `dropped_dir_ops=5`/node), resetting `bao operator init` clusters to `HTTP 501` / `initialized: false` and triggering 10/10 split-brain (`cluster_id` fork, `HTTP 404 {"errors":[]}`) under declarative `initialize`. Filed upstream. |
 
 ## Other upstream reports
 
@@ -413,6 +414,12 @@ go test ./...
 Add `-json` for one JSON line per trial, control and summary (seed, mode,
 where the fault landed, verdict, evidence, trial dir) instead of the human
 output. Without it, the output is unchanged.
+
+`-junit-xml <path>` (v1.1.0) writes a JUnit XML report for GitHub Actions, GitLab, or Jenkins. Stdout and `-json` stay the same. The file is still written when fuss exits 1.
+
+```bash
+./fuss -target-config yours.yaml -n 10 -seed 1 -json -junit-xml junit.xml
+```
 
 To run the loop through an agent, see `skills/fuss/SKILL.md` and
 `skills/fuss/INSTALL.md` (Claude Code: `/fuss <target and what to test>`).

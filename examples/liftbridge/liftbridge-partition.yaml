@@ -1,0 +1,107 @@
+# Three-node Liftbridge cluster. Peer routes go through per_node_owned proxies.
+# Clients dial ${client_addrs}. Each server binds 127.0.0.1:${client_port} and
+# advertises that address in metadata. Not run in CI.
+name: liftbridge-partition
+binary:
+  default: liftbridge
+  extra: ["/tmp/liftbridge-bin"]
+env:
+  FUSS_DATA_DIR: "${data_dir}"
+  FUSS_CLIENT_ADDR: "127.0.0.1:${client_port}"
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [cluster]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: cluster
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/liftbridge/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_cluster}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${peer_addr_0}"
+    - "${peer_addr_1}"
+    - "${peer_addr_2}"
+    - "${dir}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/liftbridge/ready.sh
+    contains: READY
+    timeout: 90s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 30s
+  interval: 3s
+  quiet_period: 8s
+  actions:
+    - type: isolate_node
+      target: random
+      mode: blackhole
+      direction: both
+      weight: 3
+    - type: isolate_node
+      target: random
+      mode: blackhole
+      direction: inbound
+      weight: 2
+    - type: pause_node
+      target: random
+      pause_duration: 2s
+      weight: 2
+    - type: kill_node
+      target: random
+      restart_delay: 2s
+      weight: 3
+    - type: heal_all
+      weight: 2
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 15
+  keyspace: 4
+  timeout: 3000ms
+  targets: "${client_addrs}"
+  exec:
+    put:
+      - /bin/sh
+      - examples/liftbridge/kv-op.sh
+      - put
+      - "${target}"
+      - "${key}"
+      - "${value}"
+    get:
+      - /bin/sh
+      - examples/liftbridge/kv-op.sh
+      - get
+      - "${target}"
+      - "${key}"
+properties:
+  always:
+    - porcupine:
+        timeout: 15s
+    - set: {}
+  eventually:
+    - eventually_available:
+        min_ok: 5
+    - all_nodes_ready: true
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: isolate_node
+      min_hits: 1
+    - fault_action_fired:
+        action: kill_node
+      min_hits: 1

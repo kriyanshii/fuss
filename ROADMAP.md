@@ -58,10 +58,14 @@ Deferred:
 * `run_command` membership scenarios for `etcd` and `nats-server`.
 * Dynamic mid-trial process spawning (`add_node` / `replace_node`), if that is scoped later.
 
+Completed in `v1.1.0`:
+
+* **`junit.xml`:** `-junit-xml` shipped in `v1.1.0`.
+
 Still open, and not part of this `v0.9.0` cut:
 
 * **Versioned `fuss.yaml` (`version: 1`) + Promise-to-YAML Skill.**
-* **CI-native packaging:** `pr-fast` and `nightly-soak` presets, `junit.xml`, GitHub Job Summaries, and a reusable GitHub Action.
+* **CI-native packaging:** `pr-fast` and `nightly-soak` presets, GitHub Job Summaries, and a reusable GitHub Action.
 
 ### `v1.0+`: Stable Contract & Deep Exploration
 *Goal: Freeze the v1 contract, grow real-world CI adoption, and expand `fuss` into a universal correctness suite.*

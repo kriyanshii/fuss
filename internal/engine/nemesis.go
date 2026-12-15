@@ -20,7 +20,9 @@ import (
 type nemesisRun struct {
 	Events        []NemesisEvent
 	Done          bool
+	ReadyChecked  bool
 	ReadyOK       bool
+	ReadyFailures []nodeReadyFailure
 	Err           string
 	QuietStarted  time.Time
 	QuietFinished time.Time
@@ -659,7 +661,7 @@ func (y *YAMLAdapter) nemesisTarget(t *BaseTrial, action yamlNemesisAction, n in
 			file = y.cfg.Nemesis.NodeFile
 		}
 		path := expandTemplates(file, y.vars(t, ""))
-		return readNodeFile(path)
+		return readNodeFile(path, n)
 	default:
 		idx, err := parseNodeRef(action.Target)
 		if err != nil {
@@ -683,7 +685,7 @@ func parseNodeRef(s string) (int, error) {
 	return strconv.Atoi(s)
 }
 
-func readNodeFile(path string) (int, error) {
+func readNodeFile(path string, n int) (int, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return -1, fmt.Errorf("node file: %w", err)
@@ -695,7 +697,14 @@ func readNodeFile(path string) (int, error) {
 	if line == "" {
 		return -1, fmt.Errorf("node file %s is empty", path)
 	}
-	return parseNodeRef(line)
+	idx, err := parseNodeRef(line)
+	if err != nil {
+		return -1, err
+	}
+	if idx < 0 || idx >= n {
+		return -1, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+	}
+	return idx, nil
 }
 
 func faultProfile(a yamlNemesisAction) proxy.FaultProfile {
@@ -948,14 +957,7 @@ func (y *YAMLAdapter) resolveCutSpec(t *BaseTrial, action yamlNemesisAction, spe
 		if strings.TrimSpace(file) == "" {
 			file = y.cfg.Nemesis.NodeFile
 		}
-		idx, err := readNodeFile(expandTemplates(file, y.vars(t, "")))
-		if err != nil {
-			return -1, err
-		}
-		if idx < 0 || idx >= n {
-			return -1, fmt.Errorf("node %d outside 0..%d", idx, n-1)
-		}
-		return idx, nil
+		return readNodeFile(expandTemplates(file, y.vars(t, "")), n)
 	}
 	idx, err := parseNodeRef(spec)
 	if err != nil {
@@ -1616,6 +1618,26 @@ func (y *YAMLAdapter) pauseNodeFor(rt *topologyRuntime, idx int, d time.Duration
 }
 func (y *YAMLAdapter) nemesisReady(t *BaseTrial, rt *topologyRuntime) {
 	timeout := parseYAMLDuration(y.cfg.Topology.Ready.Timeout, 5*time.Second)
+	if y.allNodesReadyEnabled() {
+		failures := y.waitAllNodesReady(t, rt, timeout)
+		ok := len(failures) == 0
+		var failed []string
+		for _, f := range failures {
+			failed = append(failed, f.NodeID)
+		}
+		rt.mu.Lock()
+		if rt.Nemesis == nil {
+			rt.Nemesis = &nemesisRun{}
+		}
+		rt.Nemesis.ReadyChecked = true
+		rt.Nemesis.ReadyOK = ok
+		rt.Nemesis.ReadyFailures = append([]nodeReadyFailure(nil), failures...)
+		if !ok {
+			rt.Nemesis.Err = "nodes not ready after quiet_period: " + strings.Join(failed, ",")
+		}
+		rt.mu.Unlock()
+		return
+	}
 	deadline := time.Now().Add(timeout)
 	ok := true
 	var failed []string

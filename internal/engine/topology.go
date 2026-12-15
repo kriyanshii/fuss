@@ -1174,23 +1174,32 @@ func (y *YAMLAdapter) waitTopologyReady(ctx context.Context, node *topologyNode,
 }
 
 func (y *YAMLAdapter) topologyReadyOnce(ctx context.Context, vars map[string]string, deadline time.Time) bool {
+	ok, _, _ := y.topologyReadyProbe(ctx, vars, deadline)
+	return ok
+}
+
+func (y *YAMLAdapter) topologyReadyProbe(ctx context.Context, vars map[string]string, deadline time.Time) (bool, string, bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if ctx.Err() != nil {
-		return false
+	if err := ctx.Err(); err != nil {
+		return false, err.Error(), false
 	}
 	r := y.cfg.Topology.Ready
 	if r.File != "" {
 		p := expandTemplates(r.File, vars)
 		b, err := os.ReadFile(p)
 		if err != nil {
-			return false
+			return false, err.Error(), false
 		}
-		if r.Contains == "" || strings.Contains(string(b), expandTemplates(r.Contains, vars)) {
-			return true
+		if r.Contains == "" {
+			return true, "", false
 		}
-		return false
+		want := expandTemplates(r.Contains, vars)
+		if strings.Contains(string(b), want) {
+			return true, "", false
+		}
+		return false, fmt.Sprintf("ready file %s missing %q", p, want), false
 	}
 	if len(r.Command) > 0 {
 		args := y.expandSlice(r.Command, vars)
@@ -1198,22 +1207,55 @@ func (y *YAMLAdapter) topologyReadyOnce(ctx context.Context, vars map[string]str
 		defer cancel()
 		cmd := trialCommand(cmdCtx, args[0], args[1:]...)
 		y.applyEnv(cmd, vars)
+		if y.allNodesReadyEnabled() {
+			if idx := vars["i"]; idx != "" {
+				baseEnv := cmd.Env
+				if baseEnv == nil {
+					baseEnv = os.Environ()
+				}
+				cmd.Env = withEnvVar(baseEnv, "FUSS_NODE_ID", "node_"+idx)
+			}
+		}
 		var out bytes.Buffer
 		cmd.Stdout, cmd.Stderr = &out, &out
 		if err := cmd.Start(); err != nil {
-			return false
+			timedOut := cmdCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+			return false, err.Error(), timedOut
 		}
-		err := waitTrialCommand(cmd)
-		if err != nil {
-			return false
+		if err := waitTrialCommand(cmd); err != nil {
+			timedOut := cmdCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+			detail := err.Error()
+			if tail := compactProbeOutput(out.String()); tail != "" {
+				detail += ": " + tail
+			}
+			return false, detail, timedOut
 		}
 		if r.Contains == "" {
-			return out.Len() > 0
+			if out.Len() > 0 {
+				return true, "", false
+			}
+			return false, "empty probe output", false
 		}
-		return strings.Contains(out.String(), expandTemplates(r.Contains, vars))
+		want := expandTemplates(r.Contains, vars)
+		if strings.Contains(out.String(), want) {
+			return true, "", false
+		}
+		detail := fmt.Sprintf("probe output missing %q", want)
+		if tail := compactProbeOutput(out.String()); tail != "" {
+			detail += " (got: " + tail + ")"
+		}
+		return false, detail, false
 	}
 	// No ready check configured: treat as ready once started.
-	return true
+	return true, "", false
+}
+
+func compactProbeOutput(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 160 {
+		s = s[:160] + "..."
+	}
+	return s
 }
 
 // topologyStop is a node's process as published before teardown. Later
@@ -1244,6 +1286,7 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 	defer rt.cutMu.Unlock()
 	rt.mu.Lock()
 	rt.Stopped = true
+	healWaits := rt.pendingHealWaitsLocked()
 	for _, timer := range rt.restarts {
 		if timer != nil {
 			timer.Stop()
@@ -1382,6 +1425,14 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 	for _, f := range rt.nodeLogs {
 		if f != nil {
 			err = errors.Join(err, f.Close())
+		}
+	}
+	// Unfired heal timers are already stopped. Wait for a callback that
+	// already started without holding rt.mu: the callback records the heal
+	// under that lock, and waiting here would deadlock.
+	for _, ch := range healWaits {
+		if ch != nil {
+			<-ch
 		}
 	}
 	for i := len(rt.crashMounts) - 1; i >= 0; i-- {
@@ -1673,6 +1724,50 @@ func (y *YAMLAdapter) contNode(rt *topologyRuntime, idx, gen int) {
 		_ = signalTopologyCmd(n.cmd, syscall.SIGCONT)
 	}
 }
+
+type nodeReadyFailure struct {
+	Index  int
+	NodeID string
+	Err    string
+}
+
+func (y *YAMLAdapter) waitAllNodesReady(t *BaseTrial, rt *topologyRuntime, timeout time.Duration) []nodeReadyFailure {
+	rt.mu.Lock()
+	n := len(rt.Nodes)
+	rt.mu.Unlock()
+	if n == 0 {
+		return []nodeReadyFailure{{Index: -1, NodeID: "topology", Err: "no topology nodes"}}
+	}
+	deadline := time.Now().Add(timeout)
+	results := make([]*nodeReadyFailure, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if ok, lastErr := y.waitNodeReadyAliveDetailed(t, rt, i, deadline); !ok {
+				if lastErr == "" {
+					lastErr = "readiness probe timed out"
+				}
+				rt.mu.Lock()
+				if i >= 0 && i < len(rt.Nodes) && rt.Nodes[i] != nil {
+					rt.Nodes[i].Ready = false
+				}
+				rt.mu.Unlock()
+				results[i] = &nodeReadyFailure{Index: i, NodeID: nodeName(i), Err: lastErr}
+			}
+		}(i)
+	}
+	wg.Wait()
+	var failures []nodeReadyFailure
+	for _, r := range results {
+		if r != nil {
+			failures = append(failures, *r)
+		}
+	}
+	return failures
+}
+
 func (y *YAMLAdapter) waitNodeReadyAlive(t *BaseTrial, rt *topologyRuntime, i int, deadline time.Time) bool {
 	for {
 		rt.mu.Lock()
@@ -1723,6 +1818,82 @@ func (y *YAMLAdapter) waitNodeReadyAlive(t *BaseTrial, rt *topologyRuntime, i in
 		}
 		if time.Now().After(deadline) || !waitTrial(t.Context(), 10*time.Millisecond) {
 			return false
+		}
+	}
+}
+
+func (y *YAMLAdapter) waitNodeReadyAliveDetailed(t *BaseTrial, rt *topologyRuntime, i int, deadline time.Time) (bool, string) {
+	ctx := t.Context()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lastErr := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return false, err.Error()
+		}
+		rt.mu.Lock()
+		var n *topologyNode
+		if i >= 0 && i < len(rt.Nodes) {
+			n = rt.Nodes[i]
+		}
+		var pid int
+		var dataDir string
+		var port int
+		paused := false
+		if n != nil {
+			pid = n.PID
+			dataDir = n.DataDir
+			port = n.Port
+			paused = n.paused
+		}
+		rt.mu.Unlock()
+		alive, zombie := inspectProc(pid)
+		switch {
+		case n == nil:
+			lastErr = "node not started"
+		case paused:
+			lastErr = "node process is paused"
+		case !alive || zombie:
+			lastErr = "node process is not running"
+		default:
+			rt.mu.Lock()
+			clientPorts := append([]int(nil), rt.ClientPorts...)
+			clientProxies := append([]string(nil), rt.ClientProxies...)
+			objectProxies := append([]string(nil), rt.ObjectProxies...)
+			peerAddrs := rt.PeerAddrs
+			nodeProxies := rt.NodeProxies
+			named := rt.NamedPorts
+			rt.mu.Unlock()
+			vars := y.vars(t, "")
+			vars["i"] = strconv.Itoa(i)
+			vars["data_dir"] = dataDir
+			vars["port"] = strconv.Itoa(port)
+			setNodePortVars(vars, port, named, i)
+			y.addClientVars(vars, clientPorts, clientProxies, i)
+			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
+			y.addObjectStoreVars(vars, objectProxies, i)
+			ok, probeErr, timedOut := y.topologyReadyProbe(ctx, vars, deadline)
+			if ok {
+				rt.mu.Lock()
+				same := i < len(rt.Nodes) && rt.Nodes[i] == n && n.PID == pid && !n.dead && !n.paused
+				if same {
+					n.Ready = true
+				}
+				rt.mu.Unlock()
+				if same {
+					return true, ""
+				}
+				lastErr = "node restarted during readiness probe"
+			} else if probeErr != "" && (!timedOut || lastErr == "") {
+				lastErr = probeErr
+			}
+		}
+		if time.Now().After(deadline) || !waitTrial(ctx, 10*time.Millisecond) {
+			if err := ctx.Err(); err != nil && lastErr == "" {
+				lastErr = err.Error()
+			}
+			return false, lastErr
 		}
 	}
 }

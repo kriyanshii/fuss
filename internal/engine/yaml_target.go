@@ -833,7 +833,7 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 					Problems: []error{fmt.Errorf("nemesis: schedule did not finish")},
 				})
 			}
-			if !rt.Nemesis.ReadyOK {
+			if !rt.Nemesis.ReadyOK && !y.allNodesReadyEnabled() {
 				msg := rt.Nemesis.Err
 				if msg == "" {
 					msg = "nodes not ready after quiet_period"
@@ -877,10 +877,13 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 		y.finalBankReads(t)
 	}
 	if y.historyChecks() {
-		return y.finishCheck(t, y.checkHistory(t))
+		return y.finishCheck(t, y.applyCheckAllNodesReady(t, y.checkHistory(t)))
 	}
 	if y.usesRulesCheck() {
-		return y.finishCheck(t, y.checkRules(t))
+		return y.finishCheck(t, y.applyCheckAllNodesReady(t, y.checkRules(t)))
+	}
+	if y.cfg.Check.AllNodesReady.enabled() {
+		return y.finishCheck(t, y.evalAllNodesReady(t))
 	}
 	if y.propertiesActive() {
 		return y.finishCheck(t, CheckResult{Verdict: "PASS", Evidence: 1})

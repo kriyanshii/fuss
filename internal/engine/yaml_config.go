@@ -426,16 +426,17 @@ type yamlStep struct {
 }
 
 type yamlCheck struct {
-	ForEach     string               `yaml:"for_each"`
-	HTTP        yamlHTTP             `yaml:"http"`
-	MissVerdict string               `yaml:"miss_verdict"`
-	FileCount   yamlFileCount        `yaml:"file_count"`
-	RecordCount yamlRecCount         `yaml:"record_count"`
-	Command     yamlCmdCheck         `yaml:"command"`
-	Rules       []yamlRule           `yaml:"rules"`
-	Porcupine   *yamlPorcupineCheck  `yaml:"porcupine"`
-	Set         *yamlSetCheck        `yaml:"set"`
-	Eventually  *yamlEventuallyCheck `yaml:"eventually_available"`
+	ForEach       string               `yaml:"for_each"`
+	HTTP          yamlHTTP             `yaml:"http"`
+	MissVerdict   string               `yaml:"miss_verdict"`
+	FileCount     yamlFileCount        `yaml:"file_count"`
+	RecordCount   yamlRecCount         `yaml:"record_count"`
+	Command       yamlCmdCheck         `yaml:"command"`
+	Rules         []yamlRule           `yaml:"rules"`
+	Porcupine     *yamlPorcupineCheck  `yaml:"porcupine"`
+	Set           *yamlSetCheck        `yaml:"set"`
+	Eventually    *yamlEventuallyCheck `yaml:"eventually_available"`
+	AllNodesReady *yamlFlag            `yaml:"all_nodes_ready"`
 }
 
 // yamlProperties is optional coverage next to check:. always and eventually
@@ -673,6 +674,9 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	if err := cfg.Check.Eventually.validate(path, "check"); err != nil {
 		return nil, err
 	}
+	if cfg.Check.AllNodesReady.enabled() && cfg.Topology.Nodes <= 0 {
+		return nil, fmt.Errorf("target-config %s: check all_nodes_ready requires topology.nodes", path)
+	}
 	if err := validateProperties(path, &cfg); err != nil {
 		return nil, err
 	}
@@ -775,6 +779,9 @@ func validateProperties(path string, cfg *yamlTarget) error {
 		if prop.Eventually != nil {
 			return fmt.Errorf("target-config %s: properties.always %q: eventually_available belongs under properties.eventually", path, prop.Name)
 		}
+		if prop.AllNodesReady != nil {
+			return fmt.Errorf("target-config %s: properties.always %q: all_nodes_ready belongs under properties.eventually", path, prop.Name)
+		}
 		if !prop.hasAlwaysChecker() {
 			return fmt.Errorf("target-config %s: properties.always %q needs porcupine, set, bank, or a rule check", path, prop.Name)
 		}
@@ -807,11 +814,18 @@ func validateProperties(path string, cfg *yamlTarget) error {
 		if err := claim(prop.Name); err != nil {
 			return err
 		}
-		if prop.Eventually == nil || prop.hasAlwaysChecker() || prop.sometimesEvaluators() > 0 {
-			return fmt.Errorf("target-config %s: properties.eventually %q needs only eventually_available", path, prop.Name)
+		hasEv := prop.Eventually != nil
+		hasAll := prop.AllNodesReady != nil
+		if (hasEv == hasAll) || (hasAll && !prop.AllNodesReady.enabled()) || prop.hasAlwaysChecker() || prop.sometimesEvaluators() > 0 {
+			return fmt.Errorf("target-config %s: properties.eventually %q needs only eventually_available or all_nodes_ready", path, prop.Name)
 		}
-		if err := prop.Eventually.validate(path, fmt.Sprintf("properties.eventually %q", prop.Name)); err != nil {
-			return err
+		if hasEv {
+			if err := prop.Eventually.validate(path, fmt.Sprintf("properties.eventually %q", prop.Name)); err != nil {
+				return err
+			}
+		}
+		if hasAll && cfg.Topology.Nodes <= 0 {
+			return fmt.Errorf("target-config %s: properties.eventually %q: all_nodes_ready requires topology.nodes", path, prop.Name)
 		}
 	}
 	for i := range p.Sometimes {
@@ -829,7 +843,7 @@ func validateProperties(path string, cfg *yamlTarget) error {
 		if prop.sometimesEvaluators() != 1 {
 			return fmt.Errorf("target-config %s: properties.sometimes %q needs exactly one of fault_during_inflight, info_ops_observed, fault_action_fired, leader_changed", path, prop.Name)
 		}
-		if prop.hasAlwaysChecker() || prop.Eventually != nil {
+		if prop.hasAlwaysChecker() || prop.Eventually != nil || prop.AllNodesReady != nil {
 			return fmt.Errorf("target-config %s: properties.sometimes %q cannot include a check", path, prop.Name)
 		}
 		if prop.FaultActionFired != nil && !knownNemesisAction(prop.FaultActionFired.Action) {
@@ -921,6 +935,8 @@ func (p yamlProperty) defaultName(kind string) string {
 		return "set"
 	case p.Eventually != nil:
 		return "eventually_available"
+	case p.AllNodesReady != nil:
+		return "all_nodes_ready"
 	case p.hasRuleCheck():
 		return "rules"
 	case p.FaultDuringInflight.enabled():

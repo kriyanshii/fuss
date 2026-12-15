@@ -43,6 +43,56 @@ type runCommandSlot struct {
 	action yamlNemesisAction
 	healed bool
 	timer  *time.Timer
+	// healWait is closed when the AfterFunc callback returns. Teardown
+	// waits on it only after releasing rt.mu.
+	healWait chan struct{}
+}
+
+// stopHealTimerLocked cancels a heal timer. The caller holds rt.mu.
+// A timer that has not fired is stopped and its wait channel is closed.
+// A timer that already fired returns the channel the callback closes when
+// the heal command goroutine finishes.
+func (slot *runCommandSlot) stopHealTimerLocked() <-chan struct{} {
+	if slot == nil {
+		return nil
+	}
+	if slot.timer != nil {
+		timer := slot.timer
+		slot.timer = nil
+		if timer.Stop() {
+			slot.finishHealWaitLocked()
+			return nil
+		}
+	}
+	return slot.healWait
+}
+
+func (slot *runCommandSlot) finishHealWaitLocked() {
+	if slot == nil || slot.healWait == nil {
+		return
+	}
+	close(slot.healWait)
+	slot.healWait = nil
+}
+
+// pendingHealWaitsLocked stops every pending run_command heal timer.
+// The caller holds rt.mu and must wait on the returned channels only
+// after releasing it.
+func (rt *topologyRuntime) pendingHealWaitsLocked() []<-chan struct{} {
+	if rt == nil || rt.Nemesis == nil {
+		return nil
+	}
+	var waits []<-chan struct{}
+	seen := make(map[<-chan struct{}]bool)
+	for _, slot := range rt.Nemesis.pending {
+		ch := slot.stopHealTimerLocked()
+		if ch == nil || seen[ch] {
+			continue
+		}
+		seen[ch] = true
+		waits = append(waits, ch)
+	}
+	return waits
 }
 
 type runCommandResult struct {
@@ -417,19 +467,23 @@ func (y *YAMLAdapter) armRunHeal(t *BaseTrial, rt *topologyRuntime, action yamlN
 	if !scheduleTimer || action.holdFor <= 0 {
 		return
 	}
-	timer := time.AfterFunc(action.holdFor, func() {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.Stopped || slot.healed || (rt.Nemesis != nil && rt.Nemesis.suppressHeal) {
+		return
+	}
+	slot.healWait = make(chan struct{})
+	slot.timer = time.AfterFunc(action.holdFor, func() {
+		defer func() {
+			rt.mu.Lock()
+			slot.finishHealWaitLocked()
+			rt.mu.Unlock()
+		}()
 		if contextDone(t) {
 			return
 		}
 		y.runPairedHeal(t, rt, action, target, pair, origin)
 	})
-	rt.mu.Lock()
-	if slot.healed {
-		timer.Stop()
-	} else {
-		slot.timer = timer
-	}
-	rt.mu.Unlock()
 }
 
 func (y *YAMLAdapter) runPairedHeal(t *BaseTrial, rt *topologyRuntime, fallback yamlNemesisAction, fallbackTarget int, pair string, origin time.Time) {
@@ -460,10 +514,7 @@ func (y *YAMLAdapter) healPendingRunCommands(t *BaseTrial, rt *topologyRuntime, 
 			rt.Nemesis.donePairs = map[string]bool{}
 		}
 		for _, slot := range rt.Nemesis.pending {
-			if slot.timer != nil {
-				slot.timer.Stop()
-				slot.timer = nil
-			}
+			_ = slot.stopHealTimerLocked()
 			if slot.healed || rt.Nemesis.donePairs[slot.pair] {
 				slot.healed = true
 				continue
@@ -538,10 +589,7 @@ func (rt *topologyRuntime) takeRunHeal(pair string) (yamlNemesisAction, int, boo
 			return yamlNemesisAction{}, -1, false
 		}
 		slot.healed = true
-		if slot.timer != nil {
-			slot.timer.Stop()
-			slot.timer = nil
-		}
+		_ = slot.stopHealTimerLocked()
 		rt.Nemesis.donePairs[pair] = true
 		return slot.action, slot.target, true
 	}
@@ -569,10 +617,7 @@ func (y *YAMLAdapter) abortRunCommand(t *BaseTrial, rt *topologyRuntime, reason 
 		}
 		rt.Nemesis.suppressHeal = true
 		for _, slot := range rt.Nemesis.pending {
-			if slot.timer != nil {
-				slot.timer.Stop()
-				slot.timer = nil
-			}
+			_ = slot.stopHealTimerLocked()
 		}
 		rt.mu.Unlock()
 	}

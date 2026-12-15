@@ -702,9 +702,101 @@ func evalSometimes(p yamlProperty, ops []history.OpRecord, events []NemesisEvent
 	}
 }
 
+func (y *YAMLAdapter) allNodesReadyEnabled() bool {
+	if y.cfg.Check.AllNodesReady.enabled() {
+		return true
+	}
+	for _, p := range y.cfg.Properties.Eventually {
+		if p.AllNodesReady.enabled() {
+			return true
+		}
+	}
+	return false
+}
+
+func (y *YAMLAdapter) evalAllNodesReady(t *BaseTrial) CheckResult {
+	rt, _ := t.Data()["topology"].(*topologyRuntime)
+	if rt == nil {
+		msg := "all_nodes_ready: topology runtime not available"
+		return CheckResult{
+			Verdict:  "FAIL",
+			Reason:   "all_nodes_ready",
+			Evidence: 1,
+			Problems: []error{fmt.Errorf("%s", msg)},
+			Summary:  msg + "\n",
+		}
+	}
+	var failures []nodeReadyFailure
+	if checked, _ := t.Data()["all_nodes_ready_checked"].(bool); checked {
+		failures, _ = t.Data()["all_nodes_ready_failures"].([]nodeReadyFailure)
+	} else {
+		rt.mu.Lock()
+		alreadyChecked := rt.Nemesis != nil && rt.Nemesis.ReadyChecked
+		if alreadyChecked {
+			failures = append([]nodeReadyFailure(nil), rt.Nemesis.ReadyFailures...)
+		}
+		rt.mu.Unlock()
+		if !alreadyChecked {
+			timeout := parseYAMLDuration(y.cfg.Topology.Ready.Timeout, 5*time.Second)
+			failures = y.waitAllNodesReady(t, rt, timeout)
+		}
+		t.Data()["all_nodes_ready_checked"] = true
+		t.Data()["all_nodes_ready_failures"] = failures
+	}
+	if len(failures) == 0 {
+		return CheckResult{Verdict: "PASS", Evidence: 1}
+	}
+	rt.mu.Lock()
+	totalNodes := len(rt.Nodes)
+	rt.mu.Unlock()
+	parts := make([]string, 0, len(failures))
+	for _, f := range failures {
+		parts = append(parts, fmt.Sprintf("%s (%s)", f.NodeID, f.Err))
+	}
+	var msg string
+	if totalNodes == 0 {
+		msg = "all_nodes_ready: " + strings.Join(parts, "; ")
+	} else {
+		msg = fmt.Sprintf("all_nodes_ready: %d/%d nodes not ready: %s", len(failures), totalNodes, strings.Join(parts, "; "))
+	}
+	return CheckResult{
+		Verdict:  "FAIL",
+		Reason:   "all_nodes_ready",
+		Evidence: 1,
+		Problems: []error{fmt.Errorf("%s", msg)},
+		Summary:  msg + "\n",
+	}
+}
+
+func (y *YAMLAdapter) applyCheckAllNodesReady(t *BaseTrial, base CheckResult) CheckResult {
+	if !y.cfg.Check.AllNodesReady.enabled() {
+		return base
+	}
+	conv := y.evalAllNodesReady(t)
+	if conv.Verdict == "PASS" {
+		return base
+	}
+	if verdictRank(conv.Verdict) > verdictRank(base.Verdict) {
+		conv.Problems = append(conv.Problems, base.Problems...)
+		if base.Evidence > conv.Evidence {
+			conv.Evidence = base.Evidence
+		}
+		return conv
+	}
+	base.Problems = append(base.Problems, conv.Problems...)
+	return base
+}
+
 func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.OpRecord) (bool, string, CheckResult) {
 	if p.hasRuleCheck() {
 		cr := y.evalRules(t, p.yamlCheck, false)
+		if cr.Verdict == "PASS" {
+			return true, "", cr
+		}
+		return false, propertyNote(cr), cr
+	}
+	if p.AllNodesReady.enabled() {
+		cr := y.evalAllNodesReady(t)
 		if cr.Verdict == "PASS" {
 			return true, "", cr
 		}

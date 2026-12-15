@@ -43,33 +43,47 @@ These hold at every step. If a step would break one, stop and tell the person.
 - `dagu` and `rqlite` are YAML scenarios under `examples/dagu/` and
   `examples/rqlite/`. There is no built-in Go adapter for either.
 
+## Examples by shape
+
+Copy the closest file. Read that folder's README before changing flags.
+
+| Shape | Copy |
+| --- | --- |
+| Single-node `power_cut` | `examples/icefiredb/icefiredb-p1-single.yaml` (`nodes: 1`). `examples/t4/t4-power-cut.yaml` is `power_cut` with `scope: single` on a 3-node cluster. |
+| 3-node Raft, partitions and kills | `examples/rqlite/rqlite-partition.yaml`, `examples/oxia/oxia-leader-isolate.yaml`, `examples/liftbridge/liftbridge-partition.yaml`. |
+| Admin faults: `run_command` or standby reads | `examples/openbao/openbao-snapshot-restore-rejoin.yaml` (`run_command`). `examples/openbao/openbao-standby-stale-read.yaml` (standby reads). |
+| Planted-bug control | `examples/repkv/repkv-bug.yaml`. |
+
 ## The loop
 
 ### 1. Mine promises
 
-Run the promise miner over the target's docs to list candidate promises, each
-quoted exactly with file and line. The miner is `promise-miner/mine_promises.py`
-(stdlib only). It calls an AI model, so show the person the list of files it
-will read and their total size, and wait for their OK before running it.
-
-From `promise-miner/`, set `ANTHROPIC_API_KEY`, then
-`python3 mine_promises.py --dry-run` (count tokens, estimate cost, no API
-calls), `python3 mine_promises.py` (model `claude-opus-5-5`), or
-`python3 mine_promises.py --model claude-fable-5-1` (deeper, pricier second
-pass). It writes `promises.jsonl` (one line per spec) and `promises.md`.
-Re-running skips specs already in `promises.jsonl`.
-
-Then **the person picks one promise.** Do not rank or filter the list for
-them unless asked, and never pick one yourself.
+Read the target's docs, comments, and code and quote candidate promises
+yourself. Each quote is the exact text plus `file:line`. This path needs no
+API key and no Python. Show the person the list. Do not rank or filter it
+unless asked, and never pick a promise yourself.
 
 A good promise uses absolute words ("must", "always", "never", "is not rolled
 back") and names a fault ("fails", "crashes", "is killed"). If it leans on a
 phrase the docs do not define, write down how it is being read.
 
+**The person picks one promise.**
+
+Optional deeper pass: `promise-miner/mine_promises.py` (stdlib only). It calls
+an AI model, so show the person the files it will read and their total size,
+and wait for their OK before running it. From `promise-miner/`, set
+`ANTHROPIC_API_KEY`, then `python3 mine_promises.py --dry-run` (no API calls).
+The script's default `--model` is `claude-opus-5-5`. Leave that default unless
+the person names a different id. Do not invent a model id. For a target that
+is not Dagu, pass `--specs` (the docs directory), `--target` (the program's
+name), and `--all-md` (without it, the script only reads Dagu's `NNN-*.md`
+and `IMPLEMENTATION.md`). It writes `promises.<model>.jsonl` and
+`promises.<model>.md`. Re-running skips specs already in that jsonl.
+
 ### 2. Draft the YAML config
 
-Draft `<name>.yaml` from `skills/fuss/CONFIG.md`. Map the promise the person
-picked onto these parts:
+Draft `<name>.yaml` from `skills/fuss/CONFIG.md`. Start from the closest file
+in Examples by shape. Map the promise the person picked onto these parts:
 
 - **workload**: what gets acknowledged, and the line recorded outside the
   target when that acknowledgement arrives.
@@ -129,6 +143,13 @@ Compare the results with your prediction and say plainly if it was wrong.
 
 ### 5. Report
 
+- On a non-PASS trial, if a bundle was saved, run `./fuss explain <bundle-dir>`
+  (or `./fuss explain --format md <bundle-dir>`) before you open the target's
+  source. `--format` is `text` (default), `md`, or `json`. Take the timeline,
+  which fault was active, and the log clues from that output. Exit 0 means
+  the bundle was read, including when the verdict is not PASS. Exit 2 means
+  the bundle did not load. That exit code is not a verdict. The verdict is
+  still the `-json` `verdict` field. Explain does not replace it.
 - Make only claims a log shows. Every number must point to a Fuss JSON line
   or a count the person can rerun (for example a `grep -c` over the log).
   Count from the log; do not round or remember.
@@ -153,10 +174,22 @@ Compare the results with your prediction and say plainly if it was wrong.
 
 ## Worked example
 
-`notes/` holds a full run of this loop on Dagu's human-task completion: the
-blind predictions (`piece5-prediction.md`, `repro-prediction.md`) and the
-issue draft (`issue-stranded-queued.md`). `RULEBOOK.md` sections 7 and 8 walk
-through it, including where it fell short of the rules.
+IceFireDB `55ef6acf`, `README.md:245-246`: "an acknowledged write survives a
+power loss or process crash on that node." The harness is
+`examples/icefiredb/icefiredb-p1-single.yaml` (one process, `power_cut`,
+default fsync, `--nosync` omitted). The three-node correlated cut is
+`examples/icefiredb/icefiredb-powercut-all.yaml`.
+
+Fuss printed `NONLINEARIZABLE` with `dropped_dir_ops=9`. Unsynced directory
+entries on Raft storage init rolled the store back to `index=0 servers=[]`.
+That is [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082).
+
+The fix is merged [PR #1083](https://github.com/IceFireDB/IceFireDB/pull/1083)
+(`fb09fa23`). After it, `-replay-bundle` of the failure bundle was 10/10
+`PASS`, a fresh single-node run was 5/5 `PASS` (`1,384` acks), and the
+three-node power cut was 5/5 `PASS` (`510` acks). Those counts are in
+`docs/benchmarks.md`. The verdict in each of those runs is the `-json`
+`verdict` field.
 
 `examples/toykv` is the five-minute YAML example. `toykv.yaml` is the config
 the annotated example in `CONFIG.md` copies. `toykv-fsync.yaml` is that file

@@ -8,6 +8,10 @@ Define the cluster, the fault, and the check in one scenario file, then replay t
 
 It runs in seconds in GitHub Actions, with no root, no VMs, and no Clojure.
 
+Paste this into a coding agent:
+
+> Read `https://raw.githubusercontent.com/kriyanshii/fuss/main/skills/fuss/SKILL.md` and follow it to crash-test this program.
+
 Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fuss verdict `NONLINEARIZABLE`. The red mark is Porcupine's first illegal linearization point.
 
 ![hraftd seed 1 Porcupine trace, first illegal linearization point](docs/hraftd-seed1-porcupine.png)
@@ -107,6 +111,8 @@ The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com
 
 | Target | What it showed |
 | --- | --- |
+| [Liftbridge](https://github.com/liftbridge-io/liftbridge) `master` (`f11b4395`), [liftbridge#569](https://github.com/liftbridge-io/liftbridge/issues/569), [PR #571](https://github.com/liftbridge-io/liftbridge/pull/571) | Power cut wipes `$data_dir/liftbridge` to 0 bytes, clobbers `--id` with `""`, panicking Raft (`nats: invalid subject`) on every restart. Scenario: [`liftbridge-powercut.yaml`](examples/liftbridge/liftbridge-powercut.yaml). |
+| [Liftbridge](https://github.com/liftbridge-io/liftbridge) `master` (`f11b4395`), [liftbridge#570](https://github.com/liftbridge-io/liftbridge/issues/570) | `FetchPartitionMetadata` / `Subscribe` expose a rolled-back high watermark after leader crash/restart (the same [#562](https://github.com/liftbridge-io/liftbridge/issues/562) `waitTermCommitted` gap, left open outside `GetCursor`). Scenario: [`liftbridge-partition.yaml`](examples/liftbridge/liftbridge-partition.yaml). |
 | [OpenBao v2.7.3](https://github.com/openbao/openbao) (`0439ef58`, unpatched on `main` `ea93649`), [openbao#4690](https://github.com/openbao/openbao/issues/4690) | Missing parent-directory `fsync` in Integrated Storage drops new Raft directories on `power_cut` (`dropped_files=0`, `dropped_dir_ops=5`/node) and triggers 10/10 split-brain under declarative `initialize`. Scenario: [`openbao-powercut-all.yaml`](examples/openbao/openbao-powercut-all.yaml). |
 | [IceFireDB 1.0.0-rc.1](https://github.com/IceFireDB/IceFireDB) (`55ef6acf`), [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082), fixed in [PR #1083](https://github.com/IceFireDB/IceFireDB/pull/1083) | Missing parent-directory `fsync` on Raft storage init (`NONLINEARIZABLE`, `dropped_dir_ops=9`). Fixed in `fb09fa23` by [@BlockCraftsman](https://github.com/BlockCraftsman): 10/10 `-replay-bundle` `PASS`, 5/5 single-node (`1,384` acks), 5/5 three-node power cuts (`510` acks). |
 | [dagucloud/dagu#3295](https://github.com/dagucloud/dagu/pull/3295) | Admission rollback and leftover run-lock handling. The PR adds a rollback guard on acknowledged admissions, skips the run lock when an admission is already acknowledged, and updates retry messaging for leftover locks. |
@@ -138,7 +144,7 @@ $ fuss -target-config=examples/repkv/repkv-bug.yaml -target=/tmp/repkv -seed=1 -
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
 | `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
 
-`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle (what broke, a short timeline, a few log clues, and the replay command). `--format` is `text` (default), `md`, or `json`. Exit 0 means the bundle was read. A failed verdict still exits 0. Exit 2 means the bundle could not be loaded.
+`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle (what broke, which fault was active, a short timeline, a few log clues, and the replay command). `--format` is `text` (default), `md`, or `json`. Exit 0 means the bundle was read. A failed verdict still exits 0. Exit 2 means the bundle could not be loaded. Read that before the target's source. The verdict stays the `-json` field.
 
 Every flag is in [docs/cli.md](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [STABILITY.md](STABILITY.md).
 
@@ -373,4 +379,4 @@ fuss init --template raft --binary ./my-cluster > my.yaml
 fuss -target-config=my.yaml -target=./my-server -seed=1 -n=10 -json
 ```
 
-Or type `/fuss` in Claude Code and let it draft the config. See `skills/fuss/SKILL.md` and `skills/fuss/INSTALL.md`. Optional scenarios live under `examples/`.
+Or type `/fuss` in Claude Code and let it draft the config. See `skills/fuss/SKILL.md` and `skills/fuss/INSTALL.md`. Optional scenarios live under `examples/`. The skill's examples-by-shape table names the folder to copy.

@@ -2,6 +2,15 @@
 
 Release notes moved from the README. The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](STABILITY.md).
 
+## v1.1.1 (2026-12-16)
+
+- **`fuss init`:** Flag-driven starter scaffold. `--template kv` (default, one node) or `--template raft` (3 nodes, `all_nodes_ready: true`). `--binary` fills `topology.start` (default `./my-server`). With no `-o` / `--out`, the YAML goes to stdout. `-o` / `--out` exits 2 if the file already exists, unless `--force`. Unknown templates and flags exit 2.
+- **`fuss explain`:** `fuss explain <bundle-dir>` reads a saved bundle and prints what broke, fault attribution, a minimal timeline, up to three log clues, and the replay command. `--format` is `text` (default), `md`, or `json`. `--max-ops` defaults to 4. `--no-logs` skips log clues. Exit 0 means the bundle was read, including a non-PASS verdict. Exit 2 means the bundle could not be loaded.
+- **`all_nodes_ready`, DEFER-1 through DEFER-5, DEFER-7 through DEFER-9, issue #45:** Opt-in `all_nodes_ready` fails a trial that still has an unready node after recovery. Replay and shrink check `nemesis_events.json` and `history.jsonl`. Control process groups and temp dirs are reaped on `SIGINT`/`SIGTERM`. Multi-doc YAML and invalid flag scalars are rejected. Issue #45 fixes the crashfs post-rollback torn-write link-count check, with a Linux `/dev/fuse` regression test. The zombie self-check waits for the control's marker before `Kill`, so a busy `-race` run does not settle on `not-started`.
+- **Examples and the agent skill:** `examples/liftbridge` (3-node partition and `power_cut` `scope: single`), `examples/oxia` (leader-tracked isolation), and `examples/openbao` (standby reads and snapshot-restore `run_command`). `skills/fuss/SKILL.md` quotes promises from the target's own docs, keeps the promise miner optional, lists harnesses by fault shape, and runs `fuss explain` before source reading.
+- **Docs layout:** The README quickstart is shorter. Full flags are in `docs/cli.md`. Release notes are in this file. The verified-runs matrix is in `docs/benchmarks.md`.
+- **Container image:** Multi-arch (`linux/amd64`, `linux/arm64`) image `ghcr.io/kriyanshii/fuss`, with `fuse3`/`fusermount3` plus `bash`, `curl`, `jq`, and `procps`. Published on `v*` tags. `--device /dev/fuse --cap-add SYS_ADMIN` is required only for `crashfs` `power_cut`.
+
 ## v1.1.0
 
 - **`-junit-xml`:** `-junit-xml <path>` writes a JUnit XML report for GitHub Actions, GitLab, or Jenkins. Stdout and `-json` stay the same. The file is still written when fuss exits 1.

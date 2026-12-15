@@ -64,7 +64,7 @@ exec "$binary" \
   --id "$id" \
   --data-dir "$FUSS_DATA_DIR" \
   --port "$client_port" \
-  --level warn \
+  --level info \
   --clustering-listen "127.0.0.1:${cluster_port}" \
   --clustering-advertise "$advertise" \
   --clustering-seeds "$seeds" \

@@ -159,18 +159,19 @@ func get(addr, key string) error {
 	// unset while the log has data is a leader that has not recovered its
 	// commit point, which is not a confirmed empty read.
 	if hw < 0 {
+		logPartitionRead(info, -1)
 		if info.NewestOffset() < 0 {
 			return nil
 		}
 		return errors.New("high watermark is unset")
 	}
 
-	got := make(chan []byte, 1)
+	got := make(chan readValue, 1)
 	subErr := make(chan error, 1)
 	err = c.Subscribe(ctx, name, func(msg *lift.Message, err error) {
 		if msg != nil && msg.Offset() == hw {
 			select {
-			case got <- append([]byte(nil), msg.Value()...):
+			case got <- readValue{offset: msg.Offset(), value: append([]byte(nil), msg.Value()...)}:
 			default:
 			}
 		}
@@ -182,28 +183,67 @@ func get(addr, key string) error {
 		}
 	}, lift.StartAtOffset(hw), lift.StopAtOffset(hw))
 	if err != nil {
+		logPartitionRead(info, -1)
 		return err
 	}
 	select {
 	case v := <-got:
-		_, err = os.Stdout.Write(v)
+		logPartitionRead(info, v.offset)
+		_, err = os.Stdout.Write(v.value)
 		return err
 	case err := <-subErr:
 		select {
 		case v := <-got:
-			_, werr := os.Stdout.Write(v)
+			logPartitionRead(info, v.offset)
+			_, werr := os.Stdout.Write(v.value)
 			return werr
 		default:
+			logPartitionRead(info, -1)
 			return err
 		}
 	case <-ctx.Done():
 		select {
 		case v := <-got:
-			_, werr := os.Stdout.Write(v)
+			logPartitionRead(info, v.offset)
+			_, werr := os.Stdout.Write(v.value)
 			return werr
 		default:
+			logPartitionRead(info, -1)
 			return ctx.Err()
 		}
+	}
+}
+
+type readValue struct {
+	offset int64
+	value  []byte
+}
+
+func logPartitionRead(info *lift.PartitionInfo, gotOffset int64) {
+	if info == nil {
+		return
+	}
+	leader := ""
+	if b := info.Leader(); b != nil {
+		leader = b.ID()
+	}
+	ids := make([]string, 0, len(info.ISR()))
+	for _, b := range info.ISR() {
+		if b != nil {
+			ids = append(ids, b.ID())
+		}
+	}
+	line := fmt.Sprintf("leader=%s isr=%s hw=%d newest=%d got_offset=%d\n",
+		leader, strings.Join(ids, ","), info.HighWatermark(), info.NewestOffset(), gotOffset)
+	fmt.Fprint(os.Stderr, line)
+	if path := os.Getenv("LIFTCLI_TRACE"); path != "" {
+		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "liftcli trace: %v\n", err)
+			return
+		}
+		_, _ = f.WriteString(line)
+		_ = f.Close()
 	}
 }
 

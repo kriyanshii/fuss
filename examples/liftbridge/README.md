@@ -57,6 +57,8 @@ docker run --rm --device /dev/fuse --cap-add SYS_ADMIN \
 
 The metadata Raft log is `raft/raft.db` via `raft-boltdb` (`server/raft.go`). That store fsyncs its own writes. It is not the stream commit log.
 
+`server/server.go` `recoverAndPersistState` reads `$data_dir/liftbridge` and, when the bytes unmarshal, replaces `--id` with `ServerState.ServerID`. It then writes that file back with `os.WriteFile` (truncate, write, close, no fsync and no rename). An empty file unmarshals as an empty id. `createRaftNode` subscribes the Raft transport to `<namespace>.raft.metadata.<id>.accept`. An empty id is the subject `liftbridge-default.raft.metadata..accept`, which NATS rejects as `nats: invalid subject`, and `main` panics with `failed to start Raft node`. The power-cut bundles do not contain the data directories, so the zero-byte file itself is not in `seed-1`.
+
 A `power_cut` can drop an acknowledged publish that has not reached the 5s checkpoint. That matches the flush interval. It is not, by itself, evidence the ack waited for a sync that did not happen. A publish whose high watermark was already checkpointed, then comes back missing, is outside that interval. `kill_node` and `pause_node` do not drop bytes the process has already written; the page cache keeps them.
 
 `liftbridge-powercut.yaml` uses `crash_fs_io_mode: write_through` because the commit-log index and the bbolt Raft store both require `MAP_SHARED`.
@@ -75,7 +77,7 @@ A `power_cut` can drop an acknowledged publish that has not reached the 5s check
 | `--clustering-seeds` | The other nodes' `${peer_addr_j}` proxy addresses. |
 | `--clustering-secret` | `fuss-liftbridge-dev`. Required once seeds are set, including on loopback. |
 | `--raft-bootstrap-peers` | `node_0,node_1,node_2` on every start. Used only when `raft/raft.db` has no state. |
-| `--level` | `warn`. |
+| `--level` | `info`, so a partition trial records leader changes and epoch updates. |
 | `telemetry.enabled` | `false`. There is no telemetry flag. The default is on, and the endpoint is hardcoded. |
 | `clustering.min.insync.replicas` | `2`. There is no flag for this setting. |
 
@@ -90,7 +92,7 @@ The partition window is warmup 4s, duration 30s, interval 3s (10 draws), quiet 8
 | Op | Call |
 | --- | --- |
 | Put | `Publish` with `AckPolicyAll`. Exit 0 only when that ack arrives. |
-| Get | `FetchPartitionMetadata` on the partition leader, then `Subscribe` from `StartAtOffset(highWatermark)` through `StopAtOffset(highWatermark)`. The high watermark is the last committed offset, inclusive. `StartAtLatestReceived` is the log end, which can be past the watermark, so the read does not use it. |
+| Get | `FetchPartitionMetadata` on the partition leader (`doResilientLeaderRPC`; a follower returns `FailedPrecondition`), then `Subscribe` from `StartAtOffset(highWatermark)` through `StopAtOffset(highWatermark)`. The high watermark is the last committed offset, inclusive. `StartAtLatestReceived` starts at `NewestOffset()` (`partition.getStartOffset`), the log end, which can be past the watermark. Each get that reached partition metadata writes `leader=<id> isr=<id,id> hw=<n> newest=<n> got_offset=<n>` to stderr (`got_offset=-1` when no message was returned). Fuss stores that stderr on the history record only when the process exits non-zero. Set `LIFTCLI_TRACE` to a file path to append the same line for every such get, including exit 0. |
 
 `applyExecOp` maps exit 0 to `ok`. An empty get stdout is an absent value. Exit `${FUSS_INFO_EXIT_CODE:-120}` on a put is `info`. Any other non-zero exit is `fail`. A put whose create or publish was rejected before an ack (`InvalidArgument`, `NotFound`, `FailedPrecondition`, `ErrReadonlyPartition`) exits 1. A put whose ack does not arrive (`ErrAckTimeout`, `ErrBrokerUnavailable`, `ErrNoBrokers`, deadline, `Unavailable`) exits 120. A get that cannot be confirmed exits 1, including a timeout, `NotFound` on the leader, metadata that does not yet list `fuss-ready`, and a high watermark that is still unset while the log is not empty. A missing key stream exits 0 with an empty stdout only when two brokers list `fuss-ready` and both omit that stream.
 

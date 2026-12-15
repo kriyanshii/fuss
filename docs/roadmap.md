@@ -204,3 +204,9 @@ Once Phases 1–3 land, validate fuss against real systems already in `examples/
 - Preserve determinism of the harness: Any randomness added in `proxy/` (jitter, drops) or nemesis (action selection, target picking) must derive from the trial's seeded `*rand.Rand` (`inject.go`). Never call global `math/rand` directly.
 - Keep `go test ./...` fast and rootless: All unit and integration tests for `proxy/`, `history/`, and nemesis must run without sudo, iptables, or external containers.
 - Bundle everything on failure: Whenever a trial fails in `-save-bundle` mode, ensure `history.jsonl`, `nemesis_events.json`, `porcupine.html` (if applicable), node stdout/stderr logs, and the scenario YAML are all written atomically into the bundle.
+
+## Notes from real targets
+
+`kill.signal` is accepted in YAML and not read yet. Kills stay SIGKILL (see [skills/fuss/CONFIG.md](../skills/fuss/CONFIG.md)).
+
+[notes/friction.md](../notes/friction.md) records what real targets forced. [war-stories.md](war-stories.md) is the short account of the etcd splice and the repkv dirty read. A prediction written before a run stays local (`notes/*-prediction.md` is gitignored) unless an example README already links to one in the tree.

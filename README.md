@@ -16,7 +16,7 @@ Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fu
 
 How a checker can report a pass that the history does not support: [Three ways chaos tests lie](https://kriyanshii.github.io/blog/three-ways-chaos-tests-lie/). Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md). The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](STABILITY.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
 
-Install needs Go 1.27.2 or newer. Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
+Go 1.27.2+. Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
 
 ```bash
 go install github.com/kriyanshii/fuss@v1.1.0
@@ -38,25 +38,46 @@ Three nodes, one fault, and Porcupine linearizability. `check.porcupine` is the 
 
 ```yaml
 name: mykv
-binary: {default: mykv}
+binary:
+  default: mykv
 topology:
   nodes: 3
   client_via_proxy: true
   data_dir: "${dir}/node${i}"
-  ports: {base: 0}
+  ports:
+    base: 0
   proxy_mode: per_node_owned
-  peers: {via_proxy: true}
-  start: ["${binary}", "--data-dir=${data_dir}", "--listen-client=127.0.0.1:${client_port}"]
-  ready: {file: "${data_dir}/ready", timeout: 10s}
-nemesis: {duration: 8s, interval: 2s, quiet_period: 2s, actions: [{type: isolate_node, target: random, mode: blackhole}]}
+  peers:
+    via_proxy: true
+  start:
+    - ${binary}
+    - --data-dir=${data_dir}
+    - --listen-client=127.0.0.1:${client_port}
+  ready:
+    file: "${data_dir}/ready"
+    timeout: 10s
+nemesis:
+  duration: 8s
+  interval: 2s
+  quiet_period: 2s
+  actions:
+    - type: isolate_node
+      target: random
+      mode: blackhole
 workload:
   driver: http_kv
   timeout: 500ms
   targets: "${client_addrs}"
-  put: {method: PUT, url: "http://${target}/kv/${key}", body: "${value}"}
-  get: {method: GET, url: "http://${target}/kv/${key}"}
+  put:
+    method: PUT
+    url: "http://${target}/kv/${key}"
+    body: "${value}"
+  get:
+    method: GET
+    url: "http://${target}/kv/${key}"
 check:
-  porcupine: {timeout: 8s}
+  porcupine:
+    timeout: 8s
 ```
 
 ```bash
@@ -87,90 +108,33 @@ The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com
 | [dagucloud/dagu#3295](https://github.com/dagucloud/dagu/pull/3295) | Admission rollback and leftover run-lock handling. The PR adds a rollback guard on acknowledged admissions, skips the run lock when an admission is already acknowledged, and updates retry messaging for leftover locks. |
 | [nats-server](https://github.com/nats-io/nats-server) [v2.15.3](https://github.com/nats-io/nats-server) | [nats-server#7564](https://github.com/nats-io/nats-server/issues/7564): `power_cut` `scope: all` reproduced the known 2-minute `sync_interval` (3/3 `NONLINEARIZABLE`). [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557): default `AllowDirect` histories went `NONLINEARIZABLE` on seeds 3 and 5. |
 
+Seed 1 of [`repkv-bug.yaml`](examples/repkv/repkv-bug.yaml), run twice. The `-json` trial line is the second run with `dir`, `topology`, and `isolate` omitted.
+
+```text
+$ fuss -target-config=examples/repkv/repkv-bug.yaml -target=/tmp/repkv -seed=1 -n=1
+fuss: repkv-bug = /tmp/repkv (from -target)
+seed=1 LOST WRITE phase=before-start killed=true status=unknown delay=34ms took=544ms
+  dir=/var/folders/kl/dbmf_xpn2qq5lmdt_9wj1l1w0000gn/T/fuss-repkv-bug-1-73007632
+0/1 PASS
+$ fuss -target-config=examples/repkv/repkv-bug.yaml -target=/tmp/repkv -seed=1 -n=1 -json
+{"dir_kept":true,"evidence":{"acks":1,"check":{"out":"LOST WRITE read_from=node_1 leader=self after_cut=yes value_missing=yes key=1-0\n"},"delay_ms":33.345,"exit":-1,"killed":true,"status":"unknown","took_ms":63.052},"label":"before-start","mode":"repkv-bug","seed":1,"type":"trial","verdict":"LOST WRITE"}
+{"acks":1,"fail":1,"mode":"repkv-bug","pass":0,"seeds":1,"type":"summary"}
+```
+
 ## CLI
 
 | Flag | Default | What it does |
 | --- | --- | --- |
 | `-target-config` | | Path to a YAML scenario. |
 | `-target` | | Target binary. Overrides `binary.default`. |
-| `-adapter` | | `fake`, or `examples/<name>/<name>.yaml` when that file exists. |
 | `-seed` | `1` | First seed. The same seed replays the same run. |
 | `-n` | `1` | Number of seeds, starting at `-seed`. |
 | `-jobs` | `1` | Concurrent seeds. Ephemeral ports are reserved per trial. |
 | `-json` | off | One JSON line per trial, control, and summary. |
-| `-junit-xml` | | JUnit XML for GitHub Actions, GitLab, or Jenkins. Stdout and `-json` stay the same. The file is still written when fuss exits 1. |
-| `-self-check` | on | With no target, run the zombie and stranded controls. |
-| `-save-bundle` | | Record one seed. `-n` must be 1. |
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
 | `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
-| `-shrink-bundle` | | Delta-debug the nemesis schedule. Default output is `<dir>-shrunk`. |
-| `-shrink-out` | | Directory for `-shrink-bundle` output. |
-| `-shrink-attempts` | `3` | Replays of each candidate for `-shrink-bundle` and `-auto-shrink`. |
-| `-auto-shrink` | off | Shrink the first correctness failure in seed order. |
-| `-export-edn` | | Write `history.edn` for one seed (`-n` must be 1). |
 
-`fuss shrink <bundle-dir>` is the same shrink with `-attempts` (default `3`) and `-out`. Exit `0` writes the shrunk bundle, `1` means the baseline verdict did not reproduce, and `2` is a setup error. `SIGINT`/`SIGTERM` exit `130`/`143` after cleanup. Exit codes for trials are in [STABILITY.md](STABILITY.md).
-
-```bash
-# Run 5 seeded trials in parallel, save failing bundles, and auto-shrink the first correctness failure
-./fuss -target-config examples/hraftd/hraftd.yaml -n 5 -seed 1 -jobs 4 -auto-shrink -save-failed-bundle ./runs/hraftd
-
-# Inspect any failing seed's Porcupine timeline
-open ./runs/hraftd/seed-1/porcupine.html
-
-# Replay a saved or minimized bundle.
-# Exit 0 means the replay matched the saved verdict. A fix that now
-# returns PASS against a saved NONLINEARIZABLE bundle exits 1:
-# "verdict PASS (), bundle NONLINEARIZABLE".
-./fuss -replay-bundle ./runs/hraftd/seed-1
-
-# Shrink a failure bundle to the smallest nemesis schedule that still fails.
-# The source bundle is left unchanged. Output defaults to <bundle-dir>-shrunk.
-# fuss shrink -attempts defaults to 3. -attempts=1 is one replay per candidate.
-# Exit 0 writes the shrunk bundle, 1 means the baseline verdict did not reproduce,
-# 2 is a setup error (-attempts less than 1, or the bundle cannot be loaded).
-# SIGINT/SIGTERM exit 130/143 after cleanup (same as live multi-seed runs).
-# -shrink-attempts is the top-level flag for -shrink-bundle and -auto-shrink.
-./fuss shrink ./runs/hraftd/seed-1
-./fuss shrink ./runs/hraftd/seed-1 -attempts=1 -out ./runs/hraftd/seed-1-min
-./fuss -shrink-bundle ./runs/hraftd/seed-1 -shrink-attempts=1
-```
-
-```bash
-./fuss -target-config yours.yaml -n 10 -seed 1 -json -junit-xml junit.xml
-```
-
-```bash
-go build -o fuss .
-
-# Test the fake adapter (no external binary needed)
-./fuss -adapter=fake -n=5
-
-# Harness controls (zombie and stranded) with no target binary
-./fuss -self-check
-
-# Three-node repkv (correct, then the lost-write bug)
-./fuss -target-config=examples/repkv/repkv.yaml -n=10 -seed=1 -json
-./fuss -target-config=examples/repkv/repkv-bug.yaml -n=10 -seed=1 -json
-
-# Replay the saved repkv failure
-./examples/repkv/replay.sh
-
-# Test rqlite (YAML fixture; needs rqlited v10.7.4, see examples/rqlite)
-./fuss -target-config=examples/rqlite/rqlite.yaml -n=1 -seed=1 -json
-
-# Test etcd (YAML fixture; needs etcd v3.7.4, see examples/etcd)
-./fuss -target-config=examples/etcd/etcd.yaml -n=1 -seed=1 -json
-
-# Run tests
-go test ./...
-```
-
-Add `-json` for one JSON line per trial, control and summary (seed, mode, where the fault landed, verdict, evidence, trial dir) instead of the human output. Without it, the output is unchanged.
-
-Without `-target`, a YAML scenario uses `binary.default` or `binary.extra` and stops with an error if that binary is not found. It prints the binary it resolved to stderr at startup (`fuss: <target> = … (from …)`), so a run never silently uses the wrong one. With no `-target-config` and no `-adapter`, `-self-check` (the default) runs the zombie and stranded controls on the built-in fake adapter and does not look up a target binary.
-
-To run the loop through an agent, see `skills/fuss/SKILL.md` and `skills/fuss/INSTALL.md` (Claude Code: `/fuss <target and what to test>`).
+Every flag is in [docs/cli.md](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [STABILITY.md](STABILITY.md).
 
 ## crashfs
 
@@ -191,10 +155,7 @@ Disk I/O errors (`EIO` injection), silent disk corruption, and writeback reorder
 
 Target goroutines, clocks, and disk I/O stay non-deterministic. fuss is a seeded fault schedule and a checker, which is the boundary with a full-stack deterministic hypervisor. Architecture notes and non-goals are in [docs/roadmap.md](docs/roadmap.md).
 
-- The rqlite fault is a symmetric isolate of `node_0` after that node has reported itself leader. rqlite still advertises one Raft address per node; `per_node_owned` tags the source process, so node 0's outbound heartbeats are refused and nodes 1 and 2 keep talking. There is no pause.
-- The etcd fault is a symmetric isolate of whichever member acknowledged the write. Fuss reads that name from `${dir}/leader_node` when the trigger fires. The member id in the result is the id etcd assigned at startup.
-- A `PASS` means the configured checks passed for the faults exercised in that trial.
-- See [Found in the wild](docs/benchmarks.md#found-in-the-wild) for upstream issues surfaced or reproduced with Fuss.
+A `PASS` means the configured checks passed for the faults exercised in that trial. See [Found in the wild](docs/benchmarks.md#found-in-the-wild) for upstream issues surfaced or reproduced with Fuss.
 
 ## What fuss provides
 
@@ -257,7 +218,7 @@ nemesis:
 
 The rqlite scenario loops `FUSS_OTHER_CLIENT_ADDRS` and follows a follower `301` with `curl -L --post301 --post302`, so the POST body reaches the leader. A bare `301` is not a successful demote.
 
-[`rqlite-partition.yaml`](examples/rqlite/rqlite-partition.yaml) isolates a node. [`rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) uses the same cluster and workload and demotes one voter, then promotes it. Five seeds from seed 1 against `examples/rqlite/rqlited` v10.8.1 (local v0.9.1 re-run): exit 0, 221.82s, 5 `PASS`, summary `acks` 3936.
+[`rqlite-partition.yaml`](examples/rqlite/rqlite-partition.yaml) isolates a node. [`rqlite-membership.yaml`](examples/rqlite/rqlite-membership.yaml) uses the same cluster and workload and demotes one voter, then promotes it. Five seeds from seed 1 against `examples/rqlite/rqlited` v10.8.1: exit 0, 221.82s, 5 `PASS`, summary `acks` 3936.
 
 ## Which promise, which scenario
 
@@ -279,9 +240,9 @@ Pick a scenario that exercises the documented promise on the fault you care abou
 Each seed gets a verdict for its configured check. `UNKNOWN` means the trial could not establish the result.
 See the [verdict reference](docs/verdicts.md) for meanings, reason codes, precedence, and `UNMET_SOMETIMES`.
 
-## Three nodes
+## Examples
 
-repkv is a small replicated key-value store in this repository. Correct mode acknowledges a write only after a follower has it. Bug mode acknowledges first and replicates later.
+repkv, rqlite, and etcd use the same shape: three processes, one acknowledged write, a symmetric partition, then a read from a survivor. rqlite cuts `node_0` after that node has reported itself leader. etcd writes the elected leader's name to `${dir}/leader_node` and Fuss cuts that member.
 
 ```bash
 git clone https://github.com/kriyanshii/fuss.git
@@ -291,76 +252,30 @@ go build -o examples/repkv/repkv ./examples/repkv
 
 ./fuss -target-config=examples/repkv/repkv.yaml -seed=1 -n=10 -json
 ./fuss -target-config=examples/repkv/repkv-bug.yaml -seed=1 -n=10 -json
-```
-
-Correct mode prints `"verdict":"PASS"`. The check read the value from the surviving leader after Fuss applied the partition. Bug mode prints `"verdict":"LOST WRITE"`. That read succeeded, and the value was missing.
-
-On this machine, seeds 1 to 10: correct mode 10 PASS, bug mode 10 LOST WRITE. Each trial's `-json` line carries `evidence.isolate` for the cut and `evidence.check.out` for the read. A correct-mode read looks like:
-
-```
-PASS read_from=node_1 leader=self after_cut=yes
-```
-
-A bug-mode read looks like:
-
-```
-LOST WRITE read_from=node_1 leader=self after_cut=yes value_missing=yes
-```
-
-`read_from` is `node_1` or `node_2`, the leader that remains after `node_0` is cut. A failed read is `UNKNOWN` with a reason (`examples/repkv/repkv-read-error.yaml`, 10 UNKNOWN on this machine, `reason=read_error`).
-
-Replay the saved bug-mode failure from a clean checkout:
-
-```bash
 ./examples/repkv/replay.sh
-```
 
-The command rebuilds Fuss and repkv, runs the saved scenario and seed, and prints the acknowledgement, the applied partition, and the read:
-
-```
-ack: key=1-0
-cut: target=node_0 direction=both links_cut=4 trigger_fired=true
-read: key=1-0 read_from=node_1 status=ok found=false
-verdict: LOST WRITE
-```
-
-That block is a replay on this machine. Exit 0 means the new run showed those three facts, the read named the same key as the acknowledgement, and the verdict matched. repkv pins `node_0`, so the cut target must be the same node. An etcd scenario that writes the leader into `node_file` prints `saved=` and `replay=` targets. A different index still passes when that index was the leader before the cut.
-
-## The same file, on rqlite and etcd
-
-rqlite and etcd use the same shape: three processes, one acknowledged write, a symmetric partition, then a read from a new leader. rqlite cuts `node_0` after that node has reported itself leader. etcd writes the elected leader's name to `${dir}/leader_node` and Fuss cuts that member. Fuss writes `${dir}/isolate_applied.json` when the cut is applied. The scenario reads only after that file names the intended member with `trigger_fired` true and `links_cut` greater than 0. A timeout, a failed query, or a malformed body is `UNKNOWN` with a reason. `LOST WRITE` requires a successful read that shows the value is missing. If etcd's leader changes between the acknowledgement and the cut, the verdict is `UNKNOWN` and there is no post-cut read.
-
-```bash
 ./fuss -target-config=examples/rqlite/rqlite.yaml -seed=1 -n=1 -json
 ./fuss -target-config=examples/etcd/etcd.yaml -seed=1 -n=1 -json
-```
-
-rqlite v10.7.4, seed 1, on this machine: `PASS read_from=node_2 raft_state=Leader after_cut=yes`. The write body was checked before the acknowledgement. Replaying `examples/rqlite/bundles/pass` printed `ack: key=1-0`, a 4-link cut of `node_0`, and `read: key=1-0 read_from=node_1 status=ok found=true`.
-
-The checked example is [`examples/rqlite`](examples/rqlite). The live result and the control both read `${home}/result.txt`. A planted LOST WRITE line must be judged LOST WRITE, and a missing result file is UNKNOWN. Raft listens on `${addr_raft}` through the proxy. HTTP listens on `${addr_http}` and is not proxied.
-
-etcd v3.7.4, seeds 1 to 4 on this machine, all PASS. The cut target was `node_0`, `node_0`, `node_1`, and `node_2`. Each read came from a different member and included that leader's id (`leader_id`) and the cut target (`cut_target`). `links_cut` was 4 and `trigger_fired` was true. A saved seed-1 run is `examples/etcd/bundles/pass`.
-
-Save a run and replay it with the same bundle format:
-
-```bash
 ./fuss -target-config=examples/rqlite/rqlite.yaml -seed=1 -n=1 -save-bundle=/tmp/rqlite-bundle
 ./examples/rqlite/replay.sh /tmp/rqlite-bundle
 ```
 
-The bundle stores the scenario, the Fuss revision, the target version and checksum, the seed, the acknowledgement, the cut, and the read.
+repkv correct mode acknowledges a write only after a follower has it and prints `"verdict":"PASS"`. Bug mode acknowledges first and prints `"verdict":"LOST WRITE"`. Seeds 1 to 10 on this machine: correct mode 10 PASS, bug mode 10 LOST WRITE, read-error mode 10 UNKNOWN (`examples/repkv/repkv-read-error.yaml`, `reason=read_error`). Each PASS or LOST WRITE trial had an applied partition and a read from the surviving leader (`node_1` or `node_2`). `-json` carries `evidence.isolate` and `evidence.check.out`:
 
-## What Fuss has shown so far
+```
+PASS read_from=node_1 leader=self after_cut=yes
+LOST WRITE read_from=node_1 leader=self after_cut=yes value_missing=yes
+```
 
-- repkv, seeds 1 to 10 on this machine: correct mode 10 PASS, bug mode 10 LOST WRITE, read-error mode 10 UNKNOWN. The PASS and LOST WRITE trials had an applied partition and a read from the surviving leader.
-- rqlite v10.7.4, seed 1: PASS after a strong read from `node_2`, with the cut applied (`links_cut=4`).
-- etcd v3.7.4, seeds 1 to 4: PASS after cutting the elected leader and reading the value from a survivor.
+`./examples/repkv/replay.sh` rebuilds Fuss and repkv and prints the acknowledgement, the cut, and the read. Exit 0 means those three facts matched, including `verdict: LOST WRITE`. repkv pins `node_0`. An etcd scenario that writes the leader into `node_file` prints `saved=` and `replay=` targets. A different index still passes when that index was the leader before the cut.
 
-Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill runs this same loop. People pick the promise and approve the check. Verdicts come from Fuss. See [Why the AI never judges](#why-the-ai-never-judges).
+The rqlite fault is a symmetric isolate of `node_0` after that node has reported itself leader. `per_node_owned` tags the source process, so node 0's outbound heartbeats are refused and nodes 1 and 2 keep talking. There is no pause. rqlite v10.7.4, seed 1, on this machine: `PASS read_from=node_2 raft_state=Leader after_cut=yes` with `links_cut=4`. Replaying `examples/rqlite/bundles/pass` printed `ack: key=1-0`, a 4-link cut of `node_0`, and `read: key=1-0 read_from=node_1 status=ok found=true`. The checked example is [`examples/rqlite`](examples/rqlite). The live result and the control both read `${home}/result.txt`. A planted LOST WRITE line must be judged LOST WRITE, and a missing result file is UNKNOWN. Raft listens on `${addr_raft}` through the proxy. HTTP listens on `${addr_http}` and is not proxied. The saved bundle stores the scenario, the Fuss revision, the target version and checksum, the seed, the acknowledgement, the cut, and the read.
+
+The etcd fault is a symmetric isolate of whichever member acknowledged the write. Fuss reads that name from `${dir}/leader_node` when the trigger fires, and writes `${dir}/isolate_applied.json` when the cut is applied. The scenario reads only after that file names the intended member with `trigger_fired` true and `links_cut` greater than 0. A timeout, a failed query, or a malformed body is `UNKNOWN` with a reason. `LOST WRITE` requires a successful read that shows the value is missing. If etcd's leader changes between the acknowledgement and the cut, the verdict is `UNKNOWN` and there is no post-cut read. etcd v3.7.4, seeds 1 to 4 on this machine, all PASS. The cut target was `node_0`, `node_0`, `node_1`, and `node_2`. Each read came from a different member and included that leader's id (`leader_id`) and the cut target (`cut_target`). `links_cut` was 4 and `trigger_fired` was true. A saved seed-1 run is `examples/etcd/bundles/pass`.
 
 ## Five minutes
 
-Install needs Go 1.27.2 or newer.
+Go 1.27.2+.
 
 ```bash
 go install github.com/kriyanshii/fuss@v1.1.0
@@ -423,6 +338,8 @@ The repository workflow also runs repkv on Linux and macOS: correct mode, bug mo
 
 ## Why the AI never judges
 
+Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill runs this same loop. People pick the promise and approve the check. Verdicts come from Fuss.
+
 An agent running the skill can suggest promises to test, draft code and draft
 reports. It never decides whether the target passed or failed. Every verdict
 comes from Fuss's own check, printed in its `-json` output:
@@ -448,9 +365,4 @@ Copy `examples/toykv/toykv.yaml`, edit it with `skills/fuss/CONFIG.md`, and run:
 ./fuss -target-config yours.yaml -json
 ```
 
-Or type `/fuss` in Claude Code and let it draft the config.
-
-`kill.signal` is accepted in YAML and not read yet. Kills stay SIGKILL
-(see `skills/fuss/CONFIG.md`). Optional scenarios live under `examples/`.
-
-`notes/friction.md` records what real targets forced. `docs/war-stories.md` is the short account of the etcd splice and the repkv dirty read. A prediction written before a run stays local (`notes/*-prediction.md` is gitignored) unless an example README already links to one in the tree. The architecture notes are in `docs/roadmap.md`.
+Or type `/fuss` in Claude Code and let it draft the config. See `skills/fuss/SKILL.md` and `skills/fuss/INSTALL.md`. Optional scenarios live under `examples/`.

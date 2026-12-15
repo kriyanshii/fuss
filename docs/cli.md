@@ -1,0 +1,75 @@
+# CLI
+
+The eight flags most trials need are on the [README](../README.md#cli). `fuss -h` prints every flag. Trial exit codes are in [STABILITY.md](../STABILITY.md).
+
+## Flags
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `-target-config` | | Path to a YAML scenario. |
+| `-target` | | Target binary. Overrides `binary.default`. |
+| `-adapter` | | `fake`, or `examples/<name>/<name>.yaml` when that file exists. |
+| `-seed` | `1` | First seed. The same seed replays the same run. |
+| `-n` | `1` | Number of seeds, starting at `-seed`. |
+| `-jobs` | `1` | Concurrent seeds. Ephemeral ports are reserved per trial. |
+| `-json` | off | One JSON line per trial, control, and summary. |
+| `-junit-xml` | | JUnit XML for GitHub Actions, GitLab, or Jenkins. Stdout and `-json` stay the same. The file is still written when fuss exits 1. |
+| `-self-check` | on | With no target, run the zombie and stranded controls. |
+| `-save-bundle` | | Record one seed. `-n` must be 1. |
+| `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
+| `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
+| `-shrink-bundle` | | Delta-debug the nemesis schedule. Default output is `<dir>-shrunk`. |
+| `-shrink-out` | | Directory for `-shrink-bundle` output. |
+| `-shrink-attempts` | `3` | Replays of each candidate for `-shrink-bundle` and `-auto-shrink`. |
+| `-auto-shrink` | off | Shrink the first correctness failure in seed order. |
+| `-export-edn` | | Write `history.edn` for one seed (`-n` must be 1). |
+
+`fuss shrink <bundle-dir>` is the same shrink with `-attempts` (default `3`) and `-out`. Exit `0` writes the shrunk bundle, `1` means the baseline verdict did not reproduce, and `2` is a setup error. `SIGINT`/`SIGTERM` exit `130`/`143` after cleanup.
+
+Add `-json` for one JSON line per trial, control and summary (seed, mode, where the fault landed, verdict, evidence, trial dir) instead of the human output. Without it, the output is unchanged.
+
+Without `-target`, a YAML scenario uses `binary.default` or `binary.extra` and stops with an error if that binary is not found. It prints the binary it resolved to stderr at startup (`fuss: <target> = … (from …)`), so a run never silently uses the wrong one. With no `-target-config` and no `-adapter`, `-self-check` (the default) runs the zombie and stranded controls on the built-in fake adapter and does not look up a target binary.
+
+```bash
+# Run 5 seeded trials in parallel, save failing bundles, and auto-shrink the first correctness failure
+./fuss -target-config examples/hraftd/hraftd.yaml -n 5 -seed 1 -jobs 4 -auto-shrink -save-failed-bundle ./runs/hraftd
+
+# Inspect any failing seed's Porcupine timeline
+open ./runs/hraftd/seed-1/porcupine.html
+
+# Replay a saved or minimized bundle.
+# Exit 0 means the replay matched the saved verdict. A fix that now
+# returns PASS against a saved NONLINEARIZABLE bundle exits 1:
+# "verdict PASS (), bundle NONLINEARIZABLE".
+./fuss -replay-bundle ./runs/hraftd/seed-1
+
+# Shrink a failure bundle to the smallest nemesis schedule that still fails.
+# The source bundle is left unchanged. Output defaults to <bundle-dir>-shrunk.
+# fuss shrink -attempts defaults to 3. -attempts=1 is one replay per candidate.
+# Exit 0 writes the shrunk bundle, 1 means the baseline verdict did not reproduce,
+# 2 is a setup error (-attempts less than 1, or the bundle cannot be loaded).
+# SIGINT/SIGTERM exit 130/143 after cleanup (same as live multi-seed runs).
+# -shrink-attempts is the top-level flag for -shrink-bundle and -auto-shrink.
+./fuss shrink ./runs/hraftd/seed-1
+./fuss shrink ./runs/hraftd/seed-1 -attempts=1 -out ./runs/hraftd/seed-1-min
+./fuss -shrink-bundle ./runs/hraftd/seed-1 -shrink-attempts=1
+```
+
+```bash
+./fuss -target-config yours.yaml -n 10 -seed 1 -json -junit-xml junit.xml
+```
+
+```bash
+go build -o fuss .
+
+# Test the fake adapter (no external binary needed)
+./fuss -adapter=fake -n=5
+
+# Harness controls (zombie and stranded) with no target binary
+./fuss -self-check
+
+# Run tests
+go test ./...
+```
+
+To run the loop through an agent, see `skills/fuss/SKILL.md` and `skills/fuss/INSTALL.md` (Claude Code: `/fuss <target and what to test>`).

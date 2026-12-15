@@ -3,9 +3,9 @@
 # nodes as voters. Followers forward the configuration read to the active node.
 port=$1
 index=$2
-health=$(curl -sf "http://127.0.0.1:${port}/v1/sys/health?standbyok=true") || exit 1
+health=$(curl -sf --connect-timeout 2 --max-time 5 "http://127.0.0.1:${port}/v1/sys/health?standbyok=true") || exit 1
 printf '%s\n' "$health"
-cfg=$(curl -sf -H "X-Vault-Token: fuss-root-token" "http://127.0.0.1:${port}/v1/sys/storage/raft/configuration") || exit 1
+cfg=$(curl -sf --connect-timeout 2 --max-time 5 -H "X-Vault-Token: fuss-root-token" "http://127.0.0.1:${port}/v1/sys/storage/raft/configuration") || exit 1
 printf '%s' "$cfg" | python3 -c '
 import json, sys
 me = sys.argv[1]

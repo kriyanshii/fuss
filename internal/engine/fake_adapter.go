@@ -104,16 +104,31 @@ func (f *FakeAdapter) Settle(query func() (AdapterStatus, error), deadline time.
 		if err != nil {
 			return st, err
 		}
-		if !st.IsRunning() {
+		// not-started means the child has not written its marker yet.
+		// Keep polling until the deadline instead of treating that as "done".
+		if fst, ok := st.(fakeStatus); ok && fst.State == "not-started" {
+			if time.Now().After(end) {
+				return st, fmt.Errorf("timeout")
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		running := false
+		if fst, ok := st.(fakeStatus); ok {
+			running = fst.State == "running"
+		} else if st != nil {
+			running = st.IsRunning()
+		}
+		if !running {
 			return st, nil
 		}
 		if time.Now().After(end) {
-			if fst, ok := st.(fakeStatus); ok && fst.Zombie {
+			if fst, ok := st.(fakeStatus); ok && fst.Zombie && fst.State == "running" {
 				return st, fmt.Errorf("ZOMBIE: still running after deadline")
 			}
 			return st, fmt.Errorf("timeout")
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
@@ -175,9 +190,13 @@ func (f *FakeAdapter) RunControl(name string, seed int64, binaryPath string) err
 			return err
 		}
 
-		time.Sleep(50 * time.Millisecond)
-		cmd.Process.Kill()
-		cmd.Wait()
+		// Under -race the machine can be busy enough that /bin/sh has not
+		// created state.txt within a fixed 50ms sleep. Wait for the marker
+		// before Kill so the control does not observe not-started.
+		markerPath := t.Data()["markerPath"].(string)
+		waitForFile(markerPath, 2*time.Second)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 
 		query := func() (AdapterStatus, error) { return fa.Status(t) }
 		_, err = fa.Settle(query, 100*time.Millisecond)
@@ -281,4 +300,20 @@ func (s fakeStatus) String() string {
 
 func (s fakeStatus) IsRunning() bool {
 	return s.State == "running" || s.Zombie
+}
+
+// waitForFile polls path until it exists or timeout elapses.
+// The step is 10ms so a child started under heavy CPU load is not killed
+// before it can write its marker.
+func waitForFile(path string, timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }

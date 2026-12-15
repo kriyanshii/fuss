@@ -108,6 +108,59 @@ func TestFakeAdapterZombieControl(t *testing.T) {
 	}
 }
 
+func TestFakeSettleWaitsForNotStartedAndRequiresRunning(t *testing.T) {
+	fa := NewFakeAdapter()
+	calls := 0
+	st, err := fa.Settle(func() (AdapterStatus, error) {
+		calls++
+		if calls < 3 {
+			return fakeStatus{State: "not-started"}, nil
+		}
+		return fakeStatus{State: "running", Zombie: true}, nil
+	}, 500*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "ZOMBIE") {
+		t.Fatalf("err=%v st=%v calls=%d", err, st, calls)
+	}
+	if calls < 3 {
+		t.Fatalf("returned before not-started cleared, calls=%d", calls)
+	}
+
+	start := time.Now()
+	_, err = fa.Settle(func() (AdapterStatus, error) {
+		return fakeStatus{State: "not-started"}, nil
+	}, 80*time.Millisecond)
+	if err == nil || !strings.Contains(err.Error(), "timeout") {
+		t.Fatalf("not-started err=%v", err)
+	}
+	if time.Since(start) < 70*time.Millisecond {
+		t.Fatalf("not-started returned in %s", time.Since(start))
+	}
+
+	if _, err := fa.Settle(func() (AdapterStatus, error) {
+		return fakeStatus{State: "completed", Zombie: true}, nil
+	}, 200*time.Millisecond); err != nil {
+		t.Fatalf("completed with zombie flag returned %v, want nil", err)
+	}
+}
+
+func TestWaitForFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.txt")
+	if waitForFile(path, 30*time.Millisecond) {
+		t.Fatal("missing file reported present")
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		time.Sleep(40 * time.Millisecond)
+		_ = os.WriteFile(path, []byte("started"), 0o644)
+	}()
+	if !waitForFile(path, 2*time.Second) {
+		t.Fatal("file was not observed")
+	}
+	<-done
+}
+
 // TestFakeAdapterDataLossControl tests the data loss control check.
 func TestFakeAdapterDataLossControl(t *testing.T) {
 	adapter := NewFakeAdapter()

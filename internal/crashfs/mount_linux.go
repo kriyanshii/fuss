@@ -226,10 +226,35 @@ func (m *FS) Rollback(opts CutOptions) DropStats {
 func (m *FS) rollback(opts CutOptions) DropStats {
 	m.cache.mu.Lock()
 	defer m.cache.mu.Unlock()
-	// Snapshot removals before rollback clears the journal operations.
+	// Snapshot removals and pre-rollback reachability before journal rollback
+	// mutates directory entries and clears hidden counts.
 	removed := m.journal.removedInodes(&m.cache)
-	stats := m.cache.powerCut(m.cache.visibleLinks, opts, m.journal.rollbackDeletedInodes(&m.cache))
+	preLinks := make(map[*os.File]uint64, len(m.cache.dirty))
+	for _, d := range m.cache.dirty {
+		if n, err := m.cache.visibleLinks(d.backing); err == nil {
+			preLinks[d.backing] = n
+		}
+	}
 	dirOps, err := m.journal.rollback(&m.cache)
+	// After directory rollback has reversed unsynced renames and removed
+	// unsynced creates/mkdir trees, any dirty inode with 0 remaining links on
+	// disk was deleted by rollback and must not be torn-flushed (#45).
+	var skip map[fileID]bool
+	for id, d := range m.cache.dirty {
+		if n, nerr := m.cache.visibleLinks(d.backing); nerr == nil && n == 0 {
+			if skip == nil {
+				skip = make(map[fileID]bool)
+			}
+			skip[id] = true
+		}
+	}
+	nlink := func(f *os.File) (uint64, error) {
+		if n, ok := preLinks[f]; ok {
+			return n, nil
+		}
+		return m.cache.visibleLinks(f)
+	}
+	stats := m.cache.powerCut(nlink, opts, skip)
 	stats.DirOps = dirOps
 	stats.RemovedInodes = len(removed)
 	stats.Err = errors.Join(stats.Err, err)

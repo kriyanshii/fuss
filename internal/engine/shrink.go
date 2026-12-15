@@ -75,11 +75,30 @@ type shrinkInput struct {
 func loadNemesisEvents(dir string) ([]NemesisEvent, error) {
 	b, err := os.ReadFile(filepath.Join(dir, "nemesis_events.json"))
 	if err != nil {
-		return nil, fmt.Errorf("shrink bundle: nemesis_events.json: %w", err)
+		return nil, fmt.Errorf("nemesis_events.json: %w", err)
 	}
 	var events []NemesisEvent
 	if err := json.Unmarshal(b, &events); err != nil {
-		return nil, fmt.Errorf("shrink bundle: nemesis_events.json: %w", err)
+		return nil, fmt.Errorf("nemesis_events.json: %w", err)
+	}
+	for i, ev := range events {
+		if ev.TimestampNS < 0 {
+			return nil, fmt.Errorf("nemesis_events.json: event %d has negative timestamp_ns %d", i, ev.TimestampNS)
+		}
+		if ev.Action == "run_command" {
+			switch ev.Phase {
+			case "", "inject":
+				if len(ev.Cmd) == 0 || strings.TrimSpace(ev.Cmd[0]) == "" {
+					return nil, fmt.Errorf("nemesis_events.json: event %d run_command has empty cmd", i)
+				}
+			case "heal":
+				if len(ev.HealCmd) == 0 || strings.TrimSpace(ev.HealCmd[0]) == "" {
+					return nil, fmt.Errorf("nemesis_events.json: event %d run_command heal has empty heal_cmd", i)
+				}
+			default:
+				return nil, fmt.Errorf("nemesis_events.json: event %d run_command has unknown phase %q", i, ev.Phase)
+			}
+		}
 	}
 	return events, nil
 }
@@ -161,7 +180,7 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json
 	if adapter.nemesisActive() || !b.Minimized {
 		events, err = loadNemesisEvents(dir)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "fuss:", err)
+			fmt.Fprintf(os.Stderr, "fuss: shrink bundle: %v\n", err)
 			return exitSetup
 		}
 	}

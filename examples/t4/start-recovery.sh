@@ -29,6 +29,19 @@ else
   fi
   : > "$START_MARKER"
 fi
+if [ "${T4_POLL_LEADER:-0}" = "1" ]; then
+  (
+    parent_pid="$$"
+    while kill -0 "$parent_pid" 2>/dev/null; do
+      code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 1 "http://127.0.0.1:${METRICS_PORT}/healthz/leader" 2>/dev/null || true)
+      if [ "$code" = "200" ]; then
+        tmp="${TRIAL_DIR}/leader_node.tmp.${NODE_INDEX}.$$"
+        printf 'node_%s\n' "$NODE_INDEX" > "$tmp" && mv -f "$tmp" "${TRIAL_DIR}/leader_node"
+      fi
+      sleep 0.2
+    done
+  ) </dev/null >/dev/null 2>&1 &
+fi
 exec "$T4_BIN" run --node-id "node-$NODE_INDEX" --data-dir "$DATA_DIR" \
   --listen "127.0.0.1:$CLIENT_PORT" --peer-listen "127.0.0.1:$PEER_PORT" \
   --advertise-peer "127.0.0.1:$PEER_PORT" --metrics-addr "127.0.0.1:$METRICS_PORT" \

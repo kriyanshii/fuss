@@ -3,13 +3,15 @@
 # (T4_WIPE_ON_RESTART=1). crashfs is off: the loss is the wiped directory.
 # The cut is about 4.5s, before the 10s WAL segment age, then 5s quiet.
 # T4_LEADER_WATCH_INTERVAL_SEC and T4_CHECKPOINT_ENTRIES override the launcher.
-# The S3 handler writes /tmp/fuss-t4-leader_node when T4_LEADER_FILE is that path.
+# Each node polls its own /healthz/leader endpoint and updates ${dir}/leader_node
+# so parallel -jobs runs do not share a global /tmp leader file.
 name: t4-leader-wipe-mode-b
 binary:
   default: t4
 env:
   T4_S3_ACCESS_KEY_ID: fuss
   T4_S3_SECRET_ACCESS_KEY: fuss-secret
+  T4_POLL_LEADER: "1"
 topology:
   nodes: 3
   crash_fs: false
@@ -41,7 +43,7 @@ nemesis:
   duration: 6s
   interval: 10s
   quiet_period: 5s
-  node_file: /tmp/fuss-t4-leader_node
+  node_file: "${dir}/leader_node"
   actions:
     - {type: kill_node, target: leader, restart_delay: 300ms}
 workload:

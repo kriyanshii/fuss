@@ -475,10 +475,13 @@ func (f *yamlFlag) UnmarshalYAML(n *yaml.Node) error {
 	}
 	switch n.Kind {
 	case yaml.ScalarNode, 0:
-		f.on = true
 		switch strings.ToLower(strings.TrimSpace(n.Value)) {
+		case "", "true", "yes", "1":
+			f.on = true
 		case "false", "no", "0":
 			f.on = false
+		default:
+			return fmt.Errorf("line %d: flag must be true, false, or {} (got %q)", n.Line, n.Value)
 		}
 		return nil
 	case yaml.MappingNode:
@@ -719,8 +722,8 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	return &YAMLAdapter{path: path, cfg: cfg}, nil
 }
 
-// unmarshalStrictYAML rejects unknown mapping keys. An empty or comment-only
-// document is a config error, not a raw io.EOF.
+// unmarshalStrictYAML rejects unknown mapping keys and trailing documents.
+// An empty or comment-only document is a config error, not a raw io.EOF.
 func unmarshalStrictYAML(data []byte, dst any) error {
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -728,6 +731,12 @@ func unmarshalStrictYAML(data []byte, dst any) error {
 		if errors.Is(err, io.EOF) {
 			return fmt.Errorf("empty YAML document")
 		}
+		return err
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err == nil {
+		return fmt.Errorf("multiple YAML documents are not supported")
+	} else if !errors.Is(err, io.EOF) {
 		return err
 	}
 	return nil

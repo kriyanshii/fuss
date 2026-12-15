@@ -235,17 +235,26 @@ func runHarnessControls(seed int64, names []string) int {
 	if err != nil {
 		fatal(err)
 	}
-	for _, name := range names {
-		if err := fa.RunControl(name, seed, bin); err != nil {
-			say("control=%s seed=%d BROKEN: %v\n", name, seed, err)
-			emit(map[string]any{"type": "control", "name": name, "seed": seed, "ok": false, "error": err.Error()})
-			sayln("CONTROL BROKEN: Fuss cannot be trusted here; no seeds run")
-			return exitControlBroken
+	return withTrialSignals(func(ctx context.Context) int {
+		defer reapTrackedProcs()
+		for _, name := range names {
+			if ctx.Err() != nil {
+				return exitFail
+			}
+			if err := runAdapterControl(ctx, fa, name, seed, bin); err != nil {
+				if ctx.Err() != nil {
+					return exitFail
+				}
+				say("control=%s seed=%d BROKEN: %v\n", name, seed, err)
+				emit(map[string]any{"type": "control", "name": name, "seed": seed, "ok": false, "error": err.Error()})
+				sayln("CONTROL BROKEN: Fuss cannot be trusted here; no seeds run")
+				return exitControlBroken
+			}
+			say("control=%s seed=%d OK\n", name, seed)
+			emit(map[string]any{"type": "control", "name": name, "seed": seed, "ok": true})
 		}
-		say("control=%s seed=%d OK\n", name, seed)
-		emit(map[string]any{"type": "control", "name": name, "seed": seed, "ok": true})
-	}
-	return exitPass
+		return exitPass
+	})
 }
 
 // validateBundleFlags rejects combinations that would write or replay
@@ -342,44 +351,58 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 		}
 	}
 
-	// Run specific control if requested
-	if control != "" {
-		if err := adapter.RunControl(control, seed, bin); err != nil {
-			sayln("control="+control+" BROKEN:", err)
-			emit(map[string]any{"type": "control", "name": control, "ok": false, "error": err.Error()})
-			return exitControlBroken
-		}
-		sayln("control=" + control + " OK")
-		emit(map[string]any{"type": "control", "name": control, "ok": true})
-		return exitPass
-	}
-
-	// Run all controls before seeds
-	for _, ctlName := range adapter.Controls() {
-		if err := adapter.RunControl(ctlName, seed, bin); err != nil {
-			sayln("CONTROL BROKEN: Fuss cannot be trusted; no seeds run")
-			sayln("control="+ctlName+" BROKEN:", err)
-			emit(map[string]any{"type": "control", "name": ctlName, "ok": false, "error": err.Error()})
-			return exitControlBroken
-		}
-		sayln("control=" + ctlName + " OK")
-		emit(map[string]any{"type": "control", "name": ctlName, "ok": true})
-	}
-
 	scenarioPath := ""
 	var tallies []propertyTally
 	if y, ok := adapter.(*YAMLAdapter); ok {
 		scenarioPath = y.path
 		tallies = y.propertyTallies()
 	}
-	if bundleRun.saveDir != "" && scenarioPath == "" {
-		fatal(fmt.Errorf("-save-bundle needs a YAML target"))
-	}
-	if bundleRun.failedDir != "" && scenarioPath == "" {
-		fatal(fmt.Errorf("-save-failed-bundle needs a YAML target"))
+	if control == "" {
+		if bundleRun.saveDir != "" && scenarioPath == "" {
+			fatal(fmt.Errorf("-save-bundle needs a YAML target"))
+		}
+		if bundleRun.failedDir != "" && scenarioPath == "" {
+			fatal(fmt.Errorf("-save-failed-bundle needs a YAML target"))
+		}
 	}
 
 	return withTrialSignals(func(ctx context.Context) int {
+		defer reapTrackedProcs()
+		// Run specific control if requested
+		if control != "" {
+			if err := runAdapterControl(ctx, adapter, control, seed, bin); err != nil {
+				if ctx.Err() != nil {
+					return exitFail
+				}
+				sayln("control="+control+" BROKEN:", err)
+				emit(map[string]any{"type": "control", "name": control, "ok": false, "error": err.Error()})
+				return exitControlBroken
+			}
+			sayln("control=" + control + " OK")
+			emit(map[string]any{"type": "control", "name": control, "ok": true})
+			return exitPass
+		}
+
+		// Run all controls before seeds
+		for _, ctlName := range adapter.Controls() {
+			if ctx.Err() != nil {
+				return exitFail
+			}
+			if err := runAdapterControl(ctx, adapter, ctlName, seed, bin); err != nil {
+				if ctx.Err() != nil {
+					return exitFail
+				}
+				sayln("CONTROL BROKEN: Fuss cannot be trusted; no seeds run")
+				sayln("control="+ctlName+" BROKEN:", err)
+				emit(map[string]any{"type": "control", "name": ctlName, "ok": false, "error": err.Error()})
+				return exitControlBroken
+			}
+			sayln("control=" + ctlName + " OK")
+			emit(map[string]any{"type": "control", "name": ctlName, "ok": true})
+		}
+		if ctx.Err() != nil {
+			return exitFail
+		}
 		return reportTrials(ctx, adapter, bin, scenarioPath, seed, n, doKill, tallies, options)
 	})
 }
@@ -617,46 +640,18 @@ type adapterTrialResult struct {
 	unmountFailed bool
 }
 
-// trialRecord is one -json trial line. reason sits next to verdict.
-// Socket details stay under evidence.isolate.unknown_owners.
-func trialRecord(mode string, seed int64, result *adapterTrialResult) map[string]any {
-	ev := map[string]any{
-		"delay_ms": ms(result.delay),
-		"killed":   result.killed,
-		"status":   result.status,
-		"exit":     result.exit,
-		"took_ms":  ms(result.took),
-		"acks":     result.acks,
+type contextControlRunner interface {
+	RunControlContext(ctx context.Context, name string, seed int64, binaryPath string) error
+}
+
+func runAdapterControl(ctx context.Context, adapter Adapter, name string, seed int64, binaryPath string) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
-	if len(result.topology) > 0 {
-		ev["topology"] = result.topology
+	if r, ok := adapter.(contextControlRunner); ok {
+		return r.RunControlContext(ctx, name, seed, binaryPath)
 	}
-	if result.isolate != nil {
-		ev["isolate"] = result.isolate
-	}
-	if result.pause != nil {
-		ev["pause"] = result.pause
-	}
-	if result.check != nil {
-		ev["check"] = result.check
-	}
-	rec := map[string]any{
-		"type":     "trial",
-		"mode":     mode,
-		"seed":     seed,
-		"label":    result.phase,
-		"verdict":  result.verdict,
-		"dir":      result.dir,
-		"dir_kept": result.verdict != "PASS",
-		"evidence": ev,
-	}
-	if result.reason != "" {
-		rec["reason"] = result.reason
-	}
-	if len(result.properties) > 0 {
-		rec["properties"] = result.properties
-	}
-	return rec
+	return adapter.RunControl(name, seed, binaryPath)
 }
 
 // reapCmd signals cmd and waits until the goroutine blocked in Cmd.Wait returns.

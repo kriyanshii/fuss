@@ -351,6 +351,68 @@ func TestTornWriteCrossDirRenameSyncedSourceRollback(t *testing.T) {
 	assertNoCrashFSMounts(t, root)
 }
 
+func TestTornWriteUnsyncedDirRenameFromUnsyncedParent(t *testing.T) {
+	root, _, mounted, mount := mountTornTest(t)
+
+	other := filepath.Join(mounted, "other")
+	if err := os.Mkdir(other, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	syncDir(t, mounted)
+
+	// 1. Mkdir("outer") (unsynced in mounted)
+	outer := filepath.Join(mounted, "outer")
+	if err := os.Mkdir(outer, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// 2. Mkdir("outer/sub") + syncDir("outer")
+	sub := filepath.Join(outer, "sub")
+	if err := os.Mkdir(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	syncDir(t, outer)
+
+	// 3. Create, sync, then dirty outer/sub/f
+	payload := threeSectors()
+	fPath := filepath.Join(sub, "f")
+	f := openFile(t, fPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err := f.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	syncDir(t, sub)
+	if _, err := f.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	closeFile(t, f)
+
+	// 4. Rename("outer/sub", "other/sub") (unsynced)
+	movedSub := filepath.Join(other, "sub")
+	if err := os.Rename(sub, movedSub); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. PowerCut with TornWrites: rollback reverses the rename and removes
+	// outer (and outer/sub/f), so TornFiles and TornBytes must be 0.
+	stats := mount.PowerCut(CutOptions{TornWrites: true, SectorSize: 4096, Seed: 42})
+	if stats.Err != nil {
+		t.Fatal(stats.Err)
+	}
+	if stats.TornFiles != 0 || stats.TornBytes != 0 {
+		t.Fatalf("unsynced dir rename cut = %+v; want TornFiles=0 TornBytes=0", stats)
+	}
+	if _, err := os.Lstat(outer); !os.IsNotExist(err) {
+		t.Fatalf("outer survived rollback: %v", err)
+	}
+	if _, err := os.Lstat(movedSub); !os.IsNotExist(err) {
+		t.Fatalf("other/sub survived rollback: %v", err)
+	}
+	assertJournalClean(t, root, mount)
+	if err := mount.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertNoCrashFSMounts(t, root)
+}
+
 func crashfsFDLeaks() []string {
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {

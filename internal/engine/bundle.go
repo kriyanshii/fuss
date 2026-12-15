@@ -44,17 +44,18 @@ type replayBundle struct {
 	FussRevision   string         `json:"fuss_revision"`
 	Target         bundleTarget   `json:"target"`
 	Seed           int64          `json:"seed"`
-	Scenario       string         `json:"scenario"`
-	ScenarioSHA256 string         `json:"scenario_sha256"`
-	Inputs         bundleInputs   `json:"inputs"`
-	Ack            bundleAck      `json:"ack"`
-	Cut            bundleCut      `json:"cut"`
-	Read           bundleRead     `json:"read"`
-	Verdict        string         `json:"verdict"`
-	Minimized      bool           `json:"minimized,omitempty"`
-	NoKill         bool           `json:"no_kill,omitempty"`
-	CheckReason    string         `json:"check_reason,omitempty"`
-	Evidence       bundleEvidence `json:"evidence,omitempty"`
+	Scenario            string         `json:"scenario"`
+	ScenarioSHA256      string         `json:"scenario_sha256"`
+	NemesisEventsSHA256 string         `json:"nemesis_events_sha256,omitempty"`
+	Inputs              bundleInputs   `json:"inputs"`
+	Ack                 bundleAck      `json:"ack"`
+	Cut                 bundleCut      `json:"cut"`
+	Read                bundleRead     `json:"read"`
+	Verdict             string         `json:"verdict"`
+	Minimized           bool           `json:"minimized,omitempty"`
+	NoKill              bool           `json:"no_kill,omitempty"`
+	CheckReason         string         `json:"check_reason,omitempty"`
+	Evidence            bundleEvidence `json:"evidence,omitzero"`
 }
 
 // bundleEvidence is the topology snapshot saved with a trial. Empty on
@@ -420,6 +421,16 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 	if err != nil {
 		return err
 	}
+	var nemesisSum string
+	if facts.HasNemesis {
+		if err := writeNemesisEvents(dir, facts.Nemesis); err != nil {
+			return err
+		}
+		nemesisSum, err = fileSHA256(filepath.Join(dir, "nemesis_events.json"))
+		if err != nil {
+			return err
+		}
+	}
 	b := replayBundle{
 		Format:       1,
 		FussRevision: fussRevision(),
@@ -429,9 +440,10 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 			Version:  facts.Version,
 			Checksum: facts.Checksum,
 		},
-		Seed:           seed,
-		Scenario:       scenarioPath,
-		ScenarioSHA256: sum,
+		Seed:                seed,
+		Scenario:            scenarioPath,
+		ScenarioSHA256:      sum,
+		NemesisEventsSHA256: nemesisSum,
 		Inputs: bundleInputs{
 			Seed:     seed,
 			N:        1,
@@ -453,11 +465,6 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 	body = append(body, '\n')
 	if err := os.WriteFile(filepath.Join(dir, "bundle.json"), body, 0o644); err != nil {
 		return err
-	}
-	if facts.HasNemesis {
-		if err := writeNemesisEvents(dir, facts.Nemesis); err != nil {
-			return err
-		}
 	}
 	if facts.HasHistory {
 		if err := writeHistoryFiles(dir, facts.History, facts.Nemesis); err != nil {
@@ -737,7 +744,8 @@ func printReplayReport(w io.Writer, want *replayBundle, got *replayFacts, pinNod
 }
 
 // openReplayBundle loads a directory written by -save-bundle or
-// -save-failed-bundle and checks scenario.yaml against the saved checksum.
+// -save-failed-bundle and verifies scenario.yaml, optional nemesis_events.json
+// checksum, and optional history.jsonl syntax.
 func openReplayBundle(dir string) (*replayBundle, error) {
 	b, err := loadReplayBundle(dir)
 	if err != nil {
@@ -751,7 +759,34 @@ func openReplayBundle(dir string) (*replayBundle, error) {
 	if sum != b.ScenarioSHA256 {
 		return nil, fmt.Errorf("scenario.yaml checksum %s, bundle says %s", sum, b.ScenarioSHA256)
 	}
+	if b.NemesisEventsSHA256 != "" {
+		nsum, err := fileSHA256(filepath.Join(dir, "nemesis_events.json"))
+		if err != nil {
+			return nil, fmt.Errorf("replay bundle: nemesis_events.json: %w", err)
+		}
+		if nsum != b.NemesisEventsSHA256 {
+			return nil, fmt.Errorf("replay bundle: nemesis_events.json checksum %s, bundle says %s", nsum, b.NemesisEventsSHA256)
+		}
+	}
+	if err := validateBundleHistory(dir); err != nil {
+		return nil, err
+	}
 	return b, nil
+}
+
+func validateBundleHistory(dir string) error {
+	f, err := os.Open(filepath.Join(dir, "history.jsonl"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("replay bundle: history.jsonl: %w", err)
+	}
+	defer f.Close()
+	if _, err := history.ReadJSONL(f); err != nil {
+		return fmt.Errorf("replay bundle: history.jsonl: %w", err)
+	}
+	return nil
 }
 
 func replaySavedBundle(dir, targetFlag string, json bool) int {
@@ -767,7 +802,7 @@ func replaySavedBundle(dir, targetFlag string, json bool) int {
 	if adapter.nemesisActive() {
 		events, err := loadNemesisEvents(dir)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "fuss:", err)
+			fmt.Fprintf(os.Stderr, "fuss: replay bundle: %v\n", err)
 			return exitSetup
 		}
 		adapter.replaySchedule = &events

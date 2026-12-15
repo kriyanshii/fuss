@@ -1370,6 +1370,16 @@ func waitFileContainsContext(ctx context.Context, glob, needle string, poll, tim
 }
 
 func (y *YAMLAdapter) RunControl(name string, seed int64, binaryPath string) error {
+	return y.RunControlContext(context.Background(), name, seed, binaryPath)
+}
+
+func (y *YAMLAdapter) RunControlContext(ctx context.Context, name string, seed int64, binaryPath string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	ctl, ok := y.cfg.Controls[name]
 	if !ok {
 		return fmt.Errorf("unknown control %q", name)
@@ -1379,32 +1389,41 @@ func (y *YAMLAdapter) RunControl(name string, seed int64, binaryPath string) err
 		return err
 	}
 	defer os.RemoveAll(dir)
-	t, err := y.Init(seed, dir, binaryPath)
+	at, err := y.Init(seed, dir, binaryPath)
 	if err != nil {
 		return err
 	}
-	t.Data()["workload"] = false
+	if bt, ok := at.(*BaseTrial); ok {
+		bt.ctx = ctx
+	}
+	at.Data()["workload"] = false
 	if ctl.PlantDir != "" {
 		src, err := y.resolvePlant(ctl.PlantDir)
 		if err != nil {
 			return err
 		}
-		if err := os.RemoveAll(t.Home()); err != nil {
+		if err := os.RemoveAll(at.Home()); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(t.Home(), 0o755); err != nil {
+		if err := os.MkdirAll(at.Home(), 0o755); err != nil {
 			return err
 		}
-		if err := os.CopyFS(t.Home(), os.DirFS(src)); err != nil {
+		if err := os.CopyFS(at.Home(), os.DirFS(src)); err != nil {
 			return fmt.Errorf("plant_dir %s: %w", src, err)
 		}
 	}
 	if ctl.PlantRecord != "" {
-		if err := appendToFile(t.Record(), ctl.PlantRecord); err != nil {
+		if err := appendToFile(at.Record(), ctl.PlantRecord); err != nil {
 			return err
 		}
 	}
-	cr := y.CheckNamed(t, true, "control")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cr := y.CheckNamed(at, true, "control")
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	want := ctl.ExpectVerdict
 	if want == "" {
 		want = "FAIL"

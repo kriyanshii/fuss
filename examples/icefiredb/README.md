@@ -6,10 +6,13 @@ even when the runtime uses its default local GoLevelDB application store.
 The vendor tree is missing packages imported by the CRDT and IPFS log drivers.
 
 ```sh
+git clone --depth 1 https://github.com/IceFireDB/IceFireDB /tmp/IceFireDB
 (cd /tmp/IceFireDB && CGO_ENABLED=0 go build -mod=readonly -o /tmp/icefiredb-server .)
 go build -o examples/uhaha/resp-client ./examples/uhaha
 go build -o /tmp/icefiredb-fuss-cli .
 ```
+
+The `start-barrier.sh`, `kvcli.sh`, and power-cut scenarios additionally require `redis-cli` (for RESP `SET`/`GET` and leader polling) and `perl` (to detach the leader poller via `POSIX::setsid()` and probe loopback ports). `start-p1-single.sh` uses its 5th argument as the binary path, falling back to `FUSS_TARGET_BINARY` or `/usr/local/bin/IceFireDB`.
 
 Each node shares a listener between RESP and Raft. The launcher supplies
 the loopback bind address with `-a`, its owner-aware Fuss proxy with
@@ -36,7 +39,9 @@ Fuss crashfs rejects. The power-cut scenario mounts the whole node
 directory and retains the default sync mode. `crashfs` `power_cut`
 requires Linux with `/dev/fuse`. The single-node case is
 `icefiredb-p1-single.yaml` (`start-p1-single.sh`). The 3-node barrier
-case is `icefiredb-barrier.yaml` (`start-barrier.sh`, `kvcli.sh`).
+case is `icefiredb-barrier.yaml` (`start-barrier.sh`, `kvcli.sh`), and
+the 3-node correlated all-node power-cut case is `icefiredb-powercut-all.yaml`
+(`power_cut` with `scope: all`, using `start-barrier.sh` and `kvcli.sh`).
 
 ## Approved run sequence
 
@@ -57,6 +62,7 @@ fusermount helper. From that workspace run:
 
 ```sh
 runuser -u nobody -- /tmp/icefiredb-fuss-cli -target /tmp/icefiredb-server -target-config examples/icefiredb/icefiredb-power-cut.yaml -n 3 -jobs 1 -json
+runuser -u nobody -- /tmp/icefiredb-fuss-cli -target /tmp/icefiredb-server -target-config examples/icefiredb/icefiredb-powercut-all.yaml -n 5 -seed 1 -jobs 1 -json
 ```
 
 For a correctness or recovery failure, retain the seed, JSON and bundle.

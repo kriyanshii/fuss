@@ -190,7 +190,10 @@ See the [verdict reference](docs/verdicts.md) for meanings, reason codes, preced
 # Inspect any failing seed's Porcupine timeline
 open ./runs/hraftd/seed-1/porcupine.html
 
-# Replay a saved or minimized bundle
+# Replay a saved or minimized bundle.
+# Exit 0 means the replay matched the saved verdict. A fix that now
+# returns PASS against a saved NONLINEARIZABLE bundle exits 1:
+# "verdict PASS (), bundle NONLINEARIZABLE".
 ./fuss -replay-bundle ./runs/hraftd/seed-1
 
 # Shrink a failure bundle to the smallest nemesis schedule that still fails.

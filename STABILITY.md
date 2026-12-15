@@ -56,6 +56,8 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 
 `-replay-bundle` replays the nemesis schedule recorded in `nemesis_events.json`. `actionForReplay` applies the saved node indices for `power_cut`, `pause_node`, and every other targeted action. It does not re-read `node_file` for `target: leader`. A target with non-deterministic leader election can diverge on replay unless the initial leader is stabilized before the schedule runs.
 
+Exit `0` means the replay matched the saved verdict. Replaying a saved failure after a fix that now returns `PASS` is a mismatch, so the process exits `1` and the replay line is `verdict PASS (), bundle NONLINEARIZABLE` (or whichever verdict the bundle saved). That exit is the check that the new run no longer reproduces the saved failure. There is no flag that turns a fixed replay into exit `0`.
+
 ## `exec_op` status exit codes (additive)
 
 Fuss exports `FUSS_INFO_EXIT_CODE=120` (`engine.EnvInfoExitCode` / `engine.ExecOpInfoExitCode`) to every `exec_op` subprocess so adapters can signal indeterminate outcomes immediately without stalling until `workload.timeout`.

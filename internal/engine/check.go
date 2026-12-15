@@ -240,6 +240,9 @@ func formatNemesisSummary(b *strings.Builder, events []NemesisEvent) {
 				if removed := nemesisDetail(beforeErr, "removed_inodes"); removed != "" {
 					fmt.Fprintf(b, " removed_inodes=%s", removed)
 				}
+				if nodes := nemesisDetail(beforeErr, "nodes_cut"); nodes != "" {
+					fmt.Fprintf(b, " nodes_cut=%s", nodes)
+				}
 				if fenced := nemesisDetail(beforeErr, "fenced_ops_dropped"); fenced != "" {
 					fmt.Fprintf(b, " fenced_ops_dropped=%s", fenced)
 				}
@@ -444,6 +447,11 @@ func nemesisActionExecuted(ev NemesisEvent) bool {
 
 // nemesisActionFired is false when the action was skipped, failed, or was a
 // no-op for SOMETIMES coverage. run_command fires only on a successful inject.
+// A power_cut fires when it dropped or tore data, or when nodes_cut says the
+// kill, unmount, rollback, remount, and restart completed for at least one
+// node. Zero dropped_files, dropped_dir_ops, and torn_files still fire in that
+// second case. cut_incomplete, an error, a missing or zero nodes_cut, and
+// fenced_ops_dropped alone do not.
 func nemesisActionFired(ev NemesisEvent) bool {
 	if !nemesisActionExecuted(ev) {
 		return false
@@ -455,7 +463,14 @@ func nemesisActionFired(ev NemesisEvent) bool {
 		files, _ := powerCutCount(ev.Details, "dropped_files")
 		ops, _ := powerCutCount(ev.Details, "dropped_dir_ops")
 		torn, _ := powerCutCount(ev.Details, "torn_files")
-		return files > 0 || ops > 0 || torn > 0
+		if files > 0 || ops > 0 || torn > 0 {
+			return true
+		}
+		if strings.Contains(ev.Details, "error=") {
+			return false
+		}
+		nodes, ok := powerCutCount(ev.Details, "nodes_cut")
+		return ok && nodes >= 1
 	}
 	return true
 }

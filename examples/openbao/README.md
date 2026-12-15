@@ -40,7 +40,7 @@ Only node 0's HCL has an `initialize` stanza. It mounts KV v2 at `secret/` and c
 
 Nodes 1 and 2 do not have `initialize`. On their first start, before a `raft` directory exists, the script polls node 0's client proxy at `/v1/sys/health?standbyok=true` until HTTP 200. That keeps `retry_join` from running while node 0 is still inside `initialize`, which is the split-cluster race in [openbao/openbao#2274](https://github.com/openbao/openbao/issues/2274). A restart that already has `raft` data does not wait.
 
-Ready is `GET /v1/sys/health?standbyok=true` on the real client port. `standbyok=true` makes an unsealed standby return 200. The probe requires the body to contain `initialized`, and `curl -sf` rejects sealed (503) and uninitialized (501) responses.
+Ready is `GET /v1/sys/health?standbyok=true` on the real client port. `standbyok=true` makes an unsealed standby return 200. The probe requires the body to contain `initialized`, and `curl -sf` rejects sealed (503) and uninitialized (501) responses. The crashfs power-cut scenarios use `examples/openbao/ready.sh`, which keeps that health check and also waits until `GET /v1/sys/storage/raft/configuration` lists all three nodes as voters. That keeps a cut from landing while followers are still non-voters.
 
 ## HTTP
 

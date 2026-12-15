@@ -142,11 +142,11 @@ func TestPowerCutTornReportingAndReplay(t *testing.T) {
 	if gotErrTorn.TornWrites || gotErrTorn.SectorSize != 0 || gotErrTorn.tornSeed != 0 || gotErrTorn.tornSeedSet {
 		t.Fatalf("error text torn_seed leaked into replay action: %+v", gotErrTorn)
 	}
-	plain := formatPowerCutDetail(crashfs.DropStats{Files: 1, Bytes: 8, DirOps: 0}, "restarted", crashfs.CutOptions{}, nil)
+	plain := formatPowerCutDetail(crashfs.DropStats{Files: 1, Bytes: 8, DirOps: 0}, "restarted", crashfs.CutOptions{}, nil, 0)
 	if plain != "dropped_files=1 dropped_bytes=8 dropped_dir_ops=0 removed_inodes=0 restarted" {
 		t.Fatalf("default detail = %q", plain)
 	}
-	withRemoval := formatPowerCutDetail(crashfs.DropStats{DirOps: 1, RemovedInodes: 1}, "restarted", crashfs.CutOptions{}, nil)
+	withRemoval := formatPowerCutDetail(crashfs.DropStats{DirOps: 1, RemovedInodes: 1}, "restarted", crashfs.CutOptions{}, nil, 0)
 	if withRemoval != "dropped_files=0 dropped_bytes=0 dropped_dir_ops=1 removed_inodes=1 restarted" {
 		t.Fatalf("removal detail = %q", withRemoval)
 	}
@@ -1147,11 +1147,11 @@ topology:
 }
 
 func TestPowerCutFencedOpsReporting(t *testing.T) {
-	plain := formatPowerCutDetail(crashfs.DropStats{Files: 1, Bytes: 8}, "restarted", crashfs.CutOptions{}, nil)
+	plain := formatPowerCutDetail(crashfs.DropStats{Files: 1, Bytes: 8}, "restarted", crashfs.CutOptions{}, nil, 0)
 	if strings.Contains(plain, "fenced_ops_dropped") {
 		t.Fatalf("zero fenced ops unexpectedly printed: %q", plain)
 	}
-	fenced := formatPowerCutDetail(crashfs.DropStats{Files: 0, Bytes: 0, FencedOps: 4}, "restarted", crashfs.CutOptions{}, nil)
+	fenced := formatPowerCutDetail(crashfs.DropStats{Files: 0, Bytes: 0, FencedOps: 4}, "restarted", crashfs.CutOptions{}, nil, 0)
 	if !strings.Contains(fenced, "fenced_ops_dropped=4") {
 		t.Fatalf("fenced detail = %q; want fenced_ops_dropped=4", fenced)
 	}

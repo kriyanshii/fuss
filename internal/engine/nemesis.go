@@ -1322,7 +1322,7 @@ func cutOptions(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction) cra
 	return crashfs.CutOptions{TornWrites: true, SectorSize: sector, Seed: seed}
 }
 
-func formatPowerCutDetail(total crashfs.DropStats, restartStatus string, opts crashfs.CutOptions, firstErr error) string {
+func formatPowerCutDetail(total crashfs.DropStats, restartStatus string, opts crashfs.CutOptions, firstErr error, nodesCut int) string {
 	detail := fmt.Sprintf("dropped_files=%d dropped_bytes=%d dropped_dir_ops=%d removed_inodes=%d", total.Files, total.Bytes, total.DirOps, total.RemovedInodes)
 	if total.FencedOps > 0 {
 		detail += fmt.Sprintf(" fenced_ops_dropped=%d", total.FencedOps)
@@ -1336,6 +1336,9 @@ func formatPowerCutDetail(total crashfs.DropStats, restartStatus string, opts cr
 			sector = 4096
 		}
 		detail += fmt.Sprintf(" torn_seed=%d sector_size=%d", opts.Seed, sector)
+	}
+	if nodesCut > 0 {
+		detail += fmt.Sprintf(" nodes_cut=%d", nodesCut)
 	}
 	detail += " " + restartStatus
 	if firstErr != nil {
@@ -1451,14 +1454,22 @@ func (y *YAMLAdapter) powerCutNodesFor(t *BaseTrial, rt *topologyRuntime, indice
 	if delay > 0 {
 		restartStatus = "restart_in=" + delay.String()
 	}
+	nodesCut := 0
 	for i, idx := range indices {
 		if gens[i] <= 0 || errs[i] != nil {
 			continue
 		}
 		res := y.scheduleNodeRestart(rt, idx, gens[i], delay)
+		if strings.HasPrefix(res, "error=") {
+			if len(indices) == 1 {
+				restartStatus = res
+			} else if !strings.HasPrefix(restartStatus, "error=") {
+				restartStatus = res
+			}
+			continue
+		}
+		nodesCut++
 		if len(indices) == 1 {
-			restartStatus = res
-		} else if strings.HasPrefix(res, "error=") && !strings.HasPrefix(restartStatus, "error=") {
 			restartStatus = res
 		}
 	}
@@ -1479,7 +1490,7 @@ func (y *YAMLAdapter) powerCutNodesFor(t *BaseTrial, rt *topologyRuntime, indice
 		}
 		restartStatus = "cut_incomplete=true"
 	}
-	return formatPowerCutDetail(total, restartStatus, opts, firstErr)
+	return formatPowerCutDetail(total, restartStatus, opts, firstErr, nodesCut)
 }
 
 func (y *YAMLAdapter) scheduleNodeRestart(rt *topologyRuntime, idx, gen int, delay time.Duration) string {

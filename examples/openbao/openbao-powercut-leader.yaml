@@ -41,10 +41,11 @@ topology:
   ready:
     command:
       - /bin/sh
-      - -c
-      - curl -sf "http://127.0.0.1:${client_port}/v1/sys/health?standbyok=true"
+      - examples/openbao/ready.sh
+      - "${client_port}"
+      - "${i}"
     contains: initialized
-    timeout: 90s
+    timeout: 120s
   stop_grace: 2s
 nemesis:
   warmup: 10s

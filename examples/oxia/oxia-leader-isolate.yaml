@@ -1,0 +1,108 @@
+# Oxia leader-targeted isolation + failover linearizability scenario.
+# Dynamically resolves the active shard leader via examples/oxia/resolve-leader.sh
+# (polled from ${dir}/coordinator/cluster-status.json into ${dir}/leader_node)
+# so `target: leader` tracks leader failover across isolate_node, kill_node,
+# and pause_node faults. Not run in CI.
+name: oxia-leader-isolate
+binary:
+  default: oxia
+  extra: ["./examples/oxia/oxia"]
+env:
+  OXIA_LEADER_FILE: "${dir}/leader_node"
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [internal]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: internal
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/oxia/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_internal}"
+    - "${client_port}"
+    - "${node_proxy_addr_0}"
+    - "${node_proxy_addr_1}"
+    - "${node_proxy_addr_2}"
+    - "${client_addr_0}"
+    - "${client_addr_1}"
+    - "${client_addr_2}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/oxia/kv-op.sh
+      - ready
+      - "${client_proxy}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 24s
+  interval: 4s
+  quiet_period: 8s
+  node_file: "${dir}/leader_node"
+  actions:
+    - type: isolate_node
+      target: leader
+      mode: blackhole
+      direction: both
+      weight: 3
+    - type: kill_node
+      target: leader
+      restart_delay: 2s
+      weight: 2
+    - type: pause_node
+      target: leader
+      pause_duration: 2s
+      weight: 2
+    - type: heal_all
+      weight: 2
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 20
+  keyspace: 8
+  timeout: 2000ms
+  targets: "${client_addrs}"
+  exec:
+    put:
+      - /bin/sh
+      - examples/oxia/kv-op.sh
+      - put
+      - "${target}"
+      - "${key}"
+      - "${value}"
+    get:
+      - /bin/sh
+      - examples/oxia/kv-op.sh
+      - get
+      - "${target}"
+      - "${key}"
+properties:
+  always:
+    - porcupine:
+        timeout: 15s
+    - set: {}
+  eventually:
+    - eventually_available:
+        min_ok: 5
+    - all_nodes_ready: true
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: isolate_node
+      min_hits: 1
+    - leader_changed:
+        node_file: "${dir}/leader_node"
+      min_hits: 1

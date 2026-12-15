@@ -73,6 +73,10 @@ EOF
   coord_pid=$!
   echo "$coord_pid" > "$coord/coordinator.pid"
 
+  if [ -n "${OXIA_LEADER_FILE:-}" ]; then
+    "$(dirname "$0")/resolve-leader.sh" --poll "$coord" "$OXIA_LEADER_FILE" "$$" </dev/null >/dev/null 2>&1 &
+  fi
+
   life="$coord/life.fifo"
   rm -f "$life"
   mkfifo "$life"

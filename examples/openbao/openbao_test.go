@@ -1,8 +1,9 @@
 package openbao_test
 
 import (
-	"bytes"
+	"bufio"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -68,18 +69,17 @@ func TestKVOpClassify(t *testing.T) {
 }
 
 func TestKVOpCurlTransport(t *testing.T) {
+	readReq := func(c net.Conn) {
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		req, err := http.ReadRequest(bufio.NewReader(c))
+		if err == nil && req.Body != nil {
+			_, _ = io.ReadAll(req.Body)
+			_ = req.Body.Close()
+		}
+	}
 	t.Run("curl-52", func(t *testing.T) {
 		addr := serveOnce(t, func(c net.Conn) {
-			buf := make([]byte, 4096)
-			_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
-			var got []byte
-			for !bytes.Contains(got, []byte("\r\n\r\n")) {
-				n, err := c.Read(buf)
-				got = append(got, buf[:n]...)
-				if err != nil {
-					break
-				}
-			}
+			readReq(c)
 			_ = c.Close()
 		})
 		_, stderr, code := runKVOp(t, "put", addr, "k", "v", "")
@@ -89,10 +89,11 @@ func TestKVOpCurlTransport(t *testing.T) {
 	})
 	t.Run("curl-56", func(t *testing.T) {
 		addr := serveOnce(t, func(c net.Conn) {
+			readReq(c)
+			_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n"))
 			if tcp, ok := c.(*net.TCPConn); ok {
 				_ = tcp.SetLinger(0)
 			}
-			_, _ = c.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 64\r\n\r\n"))
 			_ = c.Close()
 		})
 		_, stderr, code := runKVOp(t, "put", addr, "k", "v", "")

@@ -103,6 +103,10 @@ fi
 if [ "$mode" = "no-standby" ]; then
   standby_line="disable_standby_reads = true"
 fi
+if [ "${OPENBAO_ENABLE_STANDBY_READS:-0}" = "1" ]; then
+  standby_line="disable_standby_reads = false"
+  forward_line=""
+fi
 
 joins=""
 n=0

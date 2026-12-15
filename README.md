@@ -138,6 +138,8 @@ $ fuss -target-config=examples/repkv/repkv-bug.yaml -target=/tmp/repkv -seed=1 -
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
 | `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
 
+`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle (what broke, a short timeline, a few log clues, and the replay command). `--format` is `text` (default), `md`, or `json`. Exit 0 means the bundle was read. A failed verdict still exits 0. Exit 2 means the bundle could not be loaded.
+
 Every flag is in [docs/cli.md](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [STABILITY.md](STABILITY.md).
 
 ## crashfs
@@ -167,7 +169,7 @@ A `PASS` means the configured checks passed for the faults exercised in that tri
 - **Composable YAML nemesis:** Runs a seeded schedule (warmup → weighted `isolate_node`, `isolate_client`, `partition_halves`, `cut_link`, `kill_node` + restart, `power_cut` on Linux rootless FUSE, `pause_node`, `heal_all` → mandatory `heal_all` + `quiet_period` + ready re-probe) while concurrent `http_kv`, `resp_kv` (native Redis/RESP2), or `exec_op` workers hammer the cluster.
 - **Unified histories and [Porcupine](https://github.com/anishathalye/porcupine) traces:** Records client operations (`ok`, `fail`, and open-ended `info` timeouts) in `history.jsonl` and Jepsen-compatible `history.edn` on the same monotonic `scheduleStart` clock as `nemesis_events.json`. Any `NONLINEARIZABLE` or checker-timeout run automatically emits `porcupine.html`.
 - **Property telemetry (ALWAYS / EVENTUALLY / SOMETIMES)** enforces safety (`porcupine`, `set`, `bank`) and post-recovery liveness (`eventually_available` with consecutive streak `n` and/or total successes `min_ok`, and opt-in `all_nodes_ready: true`, which requires every node in `topology.nodes` to pass `topology.ready` with `FUSS_NODE_ID` set before the recovery deadline; a node that is still unready fails the trial and names that node). A run reports `UNMET_SOMETIMES` when a required observation falls short of `min_hits`.
-- **CI-ready failure bundles:** `-save-failed-bundle <dir>` captures `history.jsonl`, `history.edn`, `nemesis_events.json`, `porcupine.html`, `target.log`, `scenario.yaml`, `bundle.json`, and `triage.json` under `<dir>/seed-<seed>/` for any non-PASS trial, ready for `-replay-bundle`. `triage.json` is also written for a failing `-save-bundle` and for shrink output. Its `replay_command` is `fuss -replay-bundle .`, run from that bundle directory. The schema is in `skills/fuss/CONFIG.md`. `-save-bundle` still records one seed, so `-n` must be 1.
+- **CI-ready failure bundles:** `-save-failed-bundle <dir>` captures `history.jsonl`, `history.edn`, `nemesis_events.json`, `porcupine.html`, `target.log`, `scenario.yaml`, `bundle.json`, and `triage.json` under `<dir>/seed-<seed>/` for any non-PASS trial, ready for `-replay-bundle` and `fuss explain`. `triage.json` is also written for a failing `-save-bundle` and for shrink output. Its `replay_command` is `fuss -replay-bundle .`, run from that bundle directory. The schema is in `skills/fuss/CONFIG.md`. `-save-bundle` still records one seed, so `-n` must be 1.
 
 ## Faults Fuss can inject
 

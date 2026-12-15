@@ -28,6 +28,8 @@ The eight flags most trials need are on the [README](../README.md#cli). `fuss -h
 
 `fuss init` writes a starter scenario. The default template is `kv` (one node). `--template raft` is a 3-node cluster with `all_nodes_ready: true`. `--binary` fills `topology.start` (default `./my-server`). With no `-o` / `--out`, the YAML goes to stdout, so `fuss init --binary ./my-server > my.yaml` works. `-o` / `--out` writes that file and exits `2` if it already exists, unless `--force` is set. Unknown templates and flags exit `2`. `-h` / `--help` exits `0`.
 
+`fuss explain <bundle-dir>` reads a saved bundle and prints what broke, a short timeline, up to three log clues, and `fuss -replay-bundle <bundle-dir>`. `--format` is `text` (default), `md`, or `json`. `--max-ops` (default `4`, minimum `1`) is how many acknowledged writes before the failing operation are shown. `--no-logs` skips log clues. Exit `0` means the bundle was read, including when its verdict is not `PASS`. Exit `2` means the flags, the bundle directory, or the bundle files could not be loaded. `-h` / `--help` exits `0`.
+
 Add `-json` for one JSON line per trial, control and summary (seed, mode, where the fault landed, verdict, evidence, trial dir) instead of the human output. Without it, the output is unchanged.
 
 Without `-target`, a YAML scenario uses `binary.default` or `binary.extra` and stops with an error if that binary is not found. It prints the binary it resolved to stderr at startup (`fuss: <target> = … (from …)`), so a run never silently uses the wrong one. With no `-target-config` and no `-adapter`, `-self-check` (the default) runs the zombie and stranded controls on the built-in fake adapter and does not look up a target binary.
@@ -44,6 +46,10 @@ open ./runs/hraftd/seed-1/porcupine.html
 # returns PASS against a saved NONLINEARIZABLE bundle exits 1:
 # "verdict PASS (), bundle NONLINEARIZABLE".
 ./fuss -replay-bundle ./runs/hraftd/seed-1
+
+# Plain-English breakdown of that same bundle.
+./fuss explain ./runs/hraftd/seed-1
+./fuss explain --format md ./runs/hraftd/seed-1
 
 # Shrink a failure bundle to the smallest nemesis schedule that still fails.
 # The source bundle is left unchanged. Output defaults to <bundle-dir>-shrunk.

@@ -2,6 +2,10 @@
 
 Release notes moved from the README. The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](STABILITY.md).
 
+## v1.1.2 (2026-12-16)
+
+- **Container image:** The builder stage copies every root `*.go` file, including `init.go` and `explain.go`, so `go build` succeeds for `ghcr.io/kriyanshii/fuss:v1.1.2`.
+
 ## v1.1.1 (2026-12-16)
 
 - **`fuss init`:** Flag-driven starter scaffold. `--template kv` (default, one node) or `--template raft` (3 nodes, `all_nodes_ready: true`). `--binary` fills `topology.start` (default `./my-server`). With no `-o` / `--out`, the YAML goes to stdout. `-o` / `--out` exits 2 if the file already exists, unless `--force`. Unknown templates and flags exit 2.

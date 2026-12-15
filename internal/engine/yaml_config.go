@@ -509,6 +509,42 @@ type yamlPorcupineCheck struct {
 	timeout time.Duration
 }
 
+// UnmarshalYAML accepts `true` (default timeout) or `{timeout: ...}`.
+// `{}` stays valid. Unknown mapping keys are rejected here because
+// yaml.Node.Decode does not inherit KnownFields(true).
+func (p *yamlPorcupineCheck) UnmarshalYAML(n *yaml.Node) error {
+	if n == nil {
+		return nil
+	}
+	if n.Kind == yaml.AliasNode {
+		if n.Alias == nil {
+			return fmt.Errorf("porcupine: empty alias")
+		}
+		return p.UnmarshalYAML(n.Alias)
+	}
+	switch n.Kind {
+	case yaml.ScalarNode:
+		if strings.EqualFold(strings.TrimSpace(n.Value), "true") {
+			*p = yamlPorcupineCheck{}
+			return nil
+		}
+		return fmt.Errorf("line %d: porcupine must be true or a mapping with timeout", n.Line)
+	case yaml.MappingNode:
+		if err := rejectUnknownKeys(n, "engine.yamlPorcupineCheck", "timeout"); err != nil {
+			return err
+		}
+		type plain yamlPorcupineCheck
+		var tmp plain
+		if err := n.Decode(&tmp); err != nil {
+			return err
+		}
+		*p = yamlPorcupineCheck(tmp)
+		return nil
+	default:
+		return fmt.Errorf("line %d: porcupine must be true or a mapping with timeout", n.Line)
+	}
+}
+
 type yamlSetCheck struct{}
 
 type yamlBankCheck struct {

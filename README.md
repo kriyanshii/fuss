@@ -20,10 +20,14 @@ Go 1.27.2+. Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the 
 
 ```bash
 go install github.com/kriyanshii/fuss@v1.1.0
+fuss init --binary ./my-server > my.yaml
+fuss init --template raft --binary ./my-cluster > my.yaml
 ```
 
 ```bash
 docker run --rm --device /dev/fuse --cap-add SYS_ADMIN ghcr.io/kriyanshii/fuss:v1.1.0 -self-check
+docker run --rm ghcr.io/kriyanshii/fuss:v1.1.0 init --binary ./my-server > my.yaml
+docker run --rm ghcr.io/kriyanshii/fuss:v1.1.0 init --template raft --binary ./my-cluster > my.yaml
 ```
 
 The image is multi-arch (`linux/amd64`, `linux/arm64`) and bundles `fuss` with `fuse3`/`fusermount3` and `bash`, `curl`, `jq`, and `procps`. `--device /dev/fuse --cap-add SYS_ADMIN` is required only for `crashfs` `power_cut` scenarios, and lets macOS users run Linux `crashfs` power-cut tests inside Docker without native Linux FUSE.
@@ -307,12 +311,12 @@ Same binary with fsync on, so a 200 means the write is on disk
 
 Each trial prints `"verdict":"PASS"` (exit 0).
 
-Your binary: copy one YAML and point `-target` at it.
+Your binary: scaffold a scenario with `fuss init` and point `-target` at it.
 
 ```bash
-cp examples/toykv/toykv.yaml my.yaml
-# edit args, health, workload, and check
-./fuss -target-config=my.yaml -target=/path/to/your-binary -seed=1 -n=10 -json
+fuss init --binary ./my-server > my.yaml
+# edit listen flags, readiness, and the put/get URLs
+fuss -target-config=my.yaml -target=./my-server -seed=1 -n=10 -json
 ```
 
 Do not write into the target's data dir. Fuss does not. The demo server is
@@ -359,10 +363,12 @@ with the work around them; the code decides.
 
 ## Testing your own program
 
-Copy `examples/toykv/toykv.yaml`, edit it with `skills/fuss/CONFIG.md`, and run:
+Scaffold a scenario with `fuss init`, edit it with `skills/fuss/CONFIG.md`, and run:
 
 ```bash
-./fuss -target-config yours.yaml -json
+fuss init --binary ./my-server > my.yaml
+fuss init --template raft --binary ./my-cluster > my.yaml
+fuss -target-config=my.yaml -target=./my-server -seed=1 -n=10 -json
 ```
 
 Or type `/fuss` in Claude Code and let it draft the config. See `skills/fuss/SKILL.md` and `skills/fuss/INSTALL.md`. Optional scenarios live under `examples/`.

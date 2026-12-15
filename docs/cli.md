@@ -26,6 +26,8 @@ The eight flags most trials need are on the [README](../README.md#cli). `fuss -h
 
 `fuss shrink <bundle-dir>` is the same shrink with `-attempts` (default `3`) and `-out`. Exit `0` writes the shrunk bundle, `1` means the baseline verdict did not reproduce, and `2` is a setup error. `SIGINT`/`SIGTERM` exit `130`/`143` after cleanup.
 
+`fuss init` writes a starter scenario. The default template is `kv` (one node). `--template raft` is a 3-node cluster with `all_nodes_ready: true`. `--binary` fills `topology.start` (default `./my-server`). With no `-o` / `--out`, the YAML goes to stdout, so `fuss init --binary ./my-server > my.yaml` works. `-o` / `--out` writes that file and exits `2` if it already exists, unless `--force` is set. Unknown templates and flags exit `2`. `-h` / `--help` exits `0`.
+
 Add `-json` for one JSON line per trial, control and summary (seed, mode, where the fault landed, verdict, evidence, trial dir) instead of the human output. Without it, the output is unchanged.
 
 Without `-target`, a YAML scenario uses `binary.default` or `binary.extra` and stops with an error if that binary is not found. It prints the binary it resolved to stderr at startup (`fuss: <target> = … (from …)`), so a run never silently uses the wrong one. With no `-target-config` and no `-adapter`, `-self-check` (the default) runs the zombie and stranded controls on the built-in fake adapter and does not look up a target binary.

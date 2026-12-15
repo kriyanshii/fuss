@@ -1,7 +1,8 @@
 // Command fuss runs seeded, zero-root fault injection against an unmodified
 // program and checks the history with Porcupine.
 //
-//	go install github.com/kriyanshii/fuss@v1.0.0
+//	go install github.com/kriyanshii/fuss@v1.1.0
+//	fuss init [--template kv|raft] [--binary path] [-o path]
 //	fuss shrink <bundle-dir> [-out dir] [-attempts N] [-max-steps N]
 package main
 
@@ -23,5 +24,9 @@ func init() {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "init" {
+		exitProcess(runInit(os.Args[2:]))
+		return
+	}
 	exitProcess(engine.Main(os.Args[1:]))
 }

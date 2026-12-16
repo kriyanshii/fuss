@@ -2,6 +2,13 @@
 
 Release notes moved from the README. The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](STABILITY.md).
 
+## Unreleased
+
+Behavior that already shipped, recorded here because the release notes omitted it:
+
+- **`power_cut` with nothing dropped** (`182f78d`, 2026-12-15, included in v1.1.0 and later): a cut that finishes restarting at least one node counts as fired for `fault_action_fired`, `fault_during_inflight`, and post-fault recovery classification even when `dropped_files`, `dropped_dir_ops`, and `torn_files` are all zero. It counts only when `nodes_cut` is at least 1, the detail has no `error=`, and it is not `cut_incomplete=true`. A missing or zero `nodes_cut`, `cut_incomplete=true`, or an `error=` with no drops or tears does not count, so an unexercised cut cannot turn an `eventually_available` miss into a correctness failure.
+- **Default `crashfs` I/O mode** (`87200d3`, 2026-12-14, v1.1.0): omitting `topology.crash_fs_io_mode` selects `write_through` instead of the v1.0.0 direct-I/O mode. `direct` remains opt-in.
+
 ## v1.1.2 (2026-12-16)
 
 - **Container image:** The builder stage copies every root `*.go` file, including `init.go` and `explain.go`, so `go build` succeeds for `ghcr.io/kriyanshii/fuss:v1.1.2`.

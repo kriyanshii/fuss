@@ -619,13 +619,23 @@ the same `${data_dir}` after `restart_delay`.
   value is not in that set.
 
 The event's `details` includes `scope`, `restart_delay`, and aggregated
-`dropped_files`, `dropped_bytes`, and `dropped_dir_ops`. With `torn_writes`
-enabled it also includes `torn_seed` and `sector_size`, plus `torn_files`
-and `torn_bytes` when they are non-zero. `torn_bytes` is the persisted
-prefix. `dropped_bytes` remains the discarded remainder. A cut with zero
-dropped files, zero torn files, and zero undone directory operations appears in `summary.txt` but does not satisfy
-`fault_action_fired` or `fault_during_inflight`. `torn_files` greater than
-zero counts as fired, and the count is read from the text before `error=`.
+`dropped_files`, `dropped_bytes`, and `dropped_dir_ops`. A completed cut
+also includes `nodes_cut` (how many targeted nodes finished kill, unmount,
+rollback, remount, and restart). With `torn_writes` enabled it also includes
+`torn_seed` and `sector_size`, plus `torn_files` and `torn_bytes` when they
+are non-zero. `torn_bytes` is the persisted prefix. `dropped_bytes` remains
+the discarded remainder.
+
+`fault_action_fired` and `fault_during_inflight` count a `power_cut` when
+it dropped or tore data (`dropped_files`, `dropped_dir_ops`, or `torn_files`
+greater than zero), or when `nodes_cut` is at least 1 and the detail has no
+`error=` and is not `cut_incomplete=true`. A zero-drop cut still counts in
+that second case. `cut_incomplete=true` excludes the cut even when it also
+dropped data. An `error=` with no drops or tears, a missing or zero
+`nodes_cut`, and `fenced_ops_dropped` alone do not count. The same predicate
+is what post-fault recovery classification uses, so an unexercised cut cannot
+turn an `eventually_available` miss into a correctness failure. `torn_files`
+is read from the text before `error=`.
 Replay, `-shrink-bundle`, and
 `fuss shrink` re-run the exact recorded `targets` list, `scope`, `restart_delay`,
 `torn_seed`, `sector_size`, and `pause_duration`.

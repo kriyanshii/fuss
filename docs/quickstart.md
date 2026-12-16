@@ -16,8 +16,8 @@ From an empty directory:
 
 ```bash
 mkdir -p bin
-GOBIN="$PWD/bin" go install github.com/kriyanshii/fuss@v1.0.0
-GOBIN="$PWD/bin" go install github.com/kriyanshii/fuss/examples/repkv@v1.0.0
+GOBIN="$PWD/bin" go install github.com/kriyanshii/fuss@v1.1.2
+GOBIN="$PWD/bin" go install github.com/kriyanshii/fuss/examples/repkv@v1.1.2
 export PATH="$PWD/bin:$PATH"
 ```
 
@@ -99,10 +99,9 @@ key=${3:?}
 value=${4-}
 url="http://${target}/k/${key}"
 
-# No exit code means "unknown". Stay up until fuss's workload timeout
-# SIGKILLs this process; that history row is info.
+# Exit 120 (FUSS_INFO_EXIT_CODE) is indeterminate. Fuss sets that variable.
 hang() {
-  sleep 86400
+  exit "${FUSS_INFO_EXIT_CODE:-120}"
 }
 
 case "$op" in
@@ -215,17 +214,19 @@ The run takes about a minute. A passing run prints `5/5 PASS` and exits 0. `min_
 
 ## How `exec_op` works (the 3-way contract)
 
-`driver: exec_op` runs one process per operation. Fuss records one of three statuses: `ok`, `fail`, or `info`. There is no fourth exit code.
+`driver: exec_op` runs one process per operation. Fuss records one of three statuses: `ok`, `fail`, or `info`. The process exit that produces each status is in [STABILITY.md](../STABILITY.md#exec_op-status-exit-codes-additive).
 
-**Arguments.** `exec.put`, `exec.get`, and `exec.cas` are the argv for that operation. An empty list falls back to `exec.command`. Fuss expands each argument. The call fills `${target}`, `${key}`, `${value}`, `${old}`, `${op}`, `${process}`, `${key_b64}`, `${value_b64}`, and `${old_b64}`. `${expected_version}` is set for `vcas`. Keys look like `k0`. Write values look like `v<process>-<seq>`. The `*_b64` forms are standard base64 of those strings. Fuss does not set the process environment and does not add `FUSS_*` variables; the process inherits fuss's environment. Stderr is discarded. The working directory is the directory you launched fuss from, so `./kvcli.sh` is that file when it exists there. An empty argv is `fail`.
+**Arguments.** `exec.put`, `exec.get`, and `exec.cas` are the argv for that operation. An empty list falls back to `exec.command`. Fuss expands each argument. The call fills `${target}`, `${key}`, `${value}`, `${old}`, `${op}`, `${process}`, `${key_b64}`, `${value_b64}`, and `${old_b64}`. `${expected_version}` is set for `vcas`. Keys look like `k0`. Write values look like `v<process>-<seq>`. The `*_b64` forms are standard base64 of those strings. The process inherits fuss's environment, and fuss sets `FUSS_INFO_EXIT_CODE=120`. Trimmed stderr from a non-`ok` call is stored on the history row's `error` field. The working directory is the directory you launched fuss from, so `./kvcli.sh` is that file when it exists there. An empty argv is `fail`.
 
 **Exit 0.** Definite success, status `ok`. On `get`, fuss keeps stdout and strips only trailing CR and LF. Empty stdout is a successful read of a missing key. Anything left is the value, as raw text, not JSON. On `put` and `cas`, stdout is ignored. A bank `read_all` keeps the full stdout, including a trailing newline, and that text must be a JSON object of integer balances.
 
-**Non-zero exit.** Definite failure, status `fail`, and stdout is discarded. Exit non-zero only when the operation definitely did not apply. `kvcli.sh` does that for a completed `400`, `404` on a write, `405`, `409`, or repkv's `503` (`not leader`, or `replicate failed` after the write was rolled back).
+**Exit 120.** Status `info` on a mutating operation (`put`, `cas`, `vcas`, `transfer`, `delete`). On a read (`get`, `read_all`), exit 120 is `fail`. Exit 120 as soon as the outcome is ambiguous. Do not sleep until the workload timeout.
 
-**Timeout or any other indeterminate outcome.** Status `info`. Fuss wraps the process in `workload.timeout` (500ms in the scenario above; 200ms when `timeout` is omitted). When that deadline fires, or the run itself is cancelled, fuss SIGKILLs the process group and records `info`, whatever the process exit would have been. No exit code means `info`. A connection reset, a curl failure, or any other ambiguous network error has to leave the process running until that kill. `kvcli.sh` does that with `sleep 86400`. Keep the helper's own deadline longer than `workload.timeout` (`curl -m 2` against a 500ms timeout) so fuss, not curl, ends the ambiguous call.
+**Any other non-zero exit.** Status `fail`, and stdout is discarded. Exit this way only when the operation definitely did not apply. `kvcli.sh` does that for a completed `400`, `404` on a write, `405`, `409`, or repkv's `503` (`not leader`, or `replicate failed` after the write was rolled back).
 
-**A definite failure on an ambiguous write is a false `NONLINEARIZABLE`.** `fail` means the operation did not happen. If the leader committed the write and the response was then lost, and the wrapper exits non-zero, a later read of that value has no successful write in the history. Porcupine reports `NONLINEARIZABLE`. That report is about the wrapper, not the server. Hang until fuss records `info` instead.
+**Parent timeout or cancellation.** Status `info` on a mutating operation and `fail` on a read. Fuss SIGKILLs the process group. `workload.timeout` is 500ms in the scenario above and 200ms when `timeout` is omitted.
+
+**A definite failure on an ambiguous write is a false `NONLINEARIZABLE`.** `fail` means the operation did not happen. If the leader committed the write and the response was then lost, and the wrapper exits non-zero, a later read of that value has no successful write in the history. Porcupine reports `NONLINEARIZABLE`. That report is about the wrapper, not the server. Exit 120 instead.
 
 ## Run locally
 
@@ -235,12 +236,18 @@ Use `-jobs=4` to run up to four seeds concurrently. The default is one job. Tria
 
 Use `-auto-shrink` to minimize the first correctness failure in seed order. Fuss writes the minimized bundle under `minimized/` in that trial's retained directory and prints a replay command in the summary. The original run still exits with its failure status. Use `-shrink-attempts` to set the number of replays per candidate schedule.
 
+Trial exit codes are in [STABILITY.md](../STABILITY.md#exit-codes):
+
 | Exit | Meaning |
 | --- | --- |
-| 0 | Every trial verdict is `PASS`, and every sometimes property met `min_hits`. |
-| 1 | A trial verdict is not `PASS`, or a sometimes property printed `UNMET_SOMETIMES`. |
+| 0 | Every trial is `PASS`, and every sometimes check met its minimum. |
+| 1 | A trial is not `PASS`, or a sometimes check is unmet. With `-strict-exit`, this is an unmatched correctness failure. |
 | 2 | Setup failed (the YAML, the binary, or the flags). The message starts with `fuss:`. |
-| 3 | A `controls` entry failed. No seeds ran. |
+| 3 | A control is broken. No seeds ran. |
+| 4 | `-strict-exit` only, when every non-PASS trial is inconclusive. |
+| 130 / 143 | `SIGINT` / `SIGTERM` after cleanup. |
+
+`-strict-exit` does not change `0`, `2`, `3`, `130`, or `143`. Precedence, replay, and known-bug cases stay in STABILITY.md.
 
 On a failure, open `./runs/seed-<N>/summary.txt` (the nonlinearizable slice, present when the verdict is `NONLINEARIZABLE`), then `porcupine.html` (also written when Porcupine times out), then `history.jsonl` and `nemesis_events.json` (one clock). Replay that directory with `fuss -replay-bundle ./runs/seed-<N>`.
 
@@ -267,13 +274,13 @@ properties:
       allow_negative: false
 ```
 
-Supply a client for your database. The transfer command debits and credits the two accounts in one transaction and exits nonzero if the transfer is rejected. With `allow_negative: false` (the default), the transaction should reject an overdraft. The read command takes one snapshot through the given target and prints an object of integer balances such as `{"a0":100,"a1":100,"a2":100,"a3":100,"a4":100}`. The same three statuses apply: exit 0 is `ok`, a non-zero exit while the timeout is still running is `fail`, and a process still running when the timeout fires is `info`.
+Supply a client for your database. The transfer command debits and credits the two accounts in one transaction and exits nonzero if the transfer is rejected. With `allow_negative: false` (the default), the transaction should reject an overdraft. The read command takes one snapshot through the given target and prints an object of integer balances such as `{"a0":100,"a1":100,"a2":100,"a3":100,"a4":100}`. The same three statuses apply. Exit 0 is `ok`. Exit 120 and a parent timeout are `info` for a transfer and `fail` for `read_all`. Any other non-zero exit is `fail`. The table is in [STABILITY.md](../STABILITY.md#exec_op-status-exit-codes-additive).
 
 Workers alternate transfers and snapshot reads. After the quiet period, Fuss reads each configured target again and compares the final snapshots. See [bank verdicts](verdicts.md#bank-reasons) for the failure reasons and bundle contents.
 
 ## GitHub Actions
 
-`kriyanshii/fuss@v1.0.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repositories (Rust, C++, Python) do not need a Go toolchain. When pinned to a branch or commit SHA (or if a release asset is unavailable), the action falls back to `go build`.
+`kriyanshii/fuss@v1.1.2` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS, so non-Go repositories (Rust, C++, Python) do not need a Go toolchain. When pinned to a branch or commit SHA (or if a release asset is unavailable), the action falls back to `go build`.
 
 `action.yml` inputs are `config` (required), `seed` (default `"1"`), `n` (default `"10"`), `target` (optional; passed as `-target`), `expected-verdict` (default `PASS`), `save-failed-bundle` (optional directory passed as `-save-failed-bundle`), and `version` (optional `v*` release tag override). The action runs `-target-config`, `-seed`, `-n`, and `-json`, and appends the `fuss` install directory to `$GITHUB_PATH`. A non-zero `fuss` exit fails the step when `expected-verdict` is `PASS`, including `UNMET_SOMETIMES` when every trial verdict is still `PASS`. Exit 2 and 3 always fail the step. Any trial `verdict` other than `expected-verdict` fails it too. A non-PASS `expected-verdict` such as `LOST WRITE` still passes the step when every trial matches it.
 
@@ -287,7 +294,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: kriyanshii/fuss@v1.0.0
+      - uses: kriyanshii/fuss@v1.1.2
         with:
           config: fuss.yaml
           seed: "1"

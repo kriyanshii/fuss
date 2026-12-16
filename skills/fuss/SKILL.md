@@ -35,7 +35,9 @@ These hold at every step. If a step would break one, stop and tell the person.
 ## Before you start
 
 - Build Fuss with `go build -o fuss .`.
-- A new target is a YAML file, `<name>.yaml`. Write it from
+- A new target is a YAML file, `<name>.yaml`. Scaffold it with
+  `./fuss init --template kv|raft --binary /path/to/binary -o <name>.yaml`,
+  or copy the closest file in Examples by shape, then refine it against
   `skills/fuss/CONFIG.md`. Run it with `./fuss -target-config <name>.yaml -json`.
 - Pass the target's binary with `-target=/path/to/binary` when `binary.default`
   and `binary.extra` will not find it. Fuss prints the binary it resolved to
@@ -82,8 +84,15 @@ and `IMPLEMENTATION.md`). It writes `promises.<model>.jsonl` and
 
 ### 2. Draft the YAML config
 
-Draft `<name>.yaml` from `skills/fuss/CONFIG.md`. Start from the closest file
-in Examples by shape. Map the promise the person picked onto these parts:
+Scaffold `<name>.yaml` before writing it by hand:
+
+```
+./fuss init --template kv --binary /path/to/binary -o <name>.yaml
+```
+
+`--template raft` is the 3-node starter. Or copy the closest file in Examples
+by shape. Then refine the file against `skills/fuss/CONFIG.md`. Map the
+promise the person picked onto these parts:
 
 - **workload**: what gets acknowledged, and the line recorded outside the
   target when that acknowledgement arrives.

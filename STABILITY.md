@@ -51,6 +51,8 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 | `triage.json` | Non-PASS only. `format` is `1`, and the file is at most 64 KiB. Keys: `verdict`, `seed`, `target`, `config_path`, `replay_command`, `failed_checks`, `unobserved_sometimes`, `fault_window`, `fault_window_truncated`, `op_excerpt`, `op_excerpt_truncated`, `log_tails`. |
 | `target.log`, `node_<id>.log` | Combined trial output, and one file per node when the trial wrote node logs. |
 
+Additive optional fields in `bundle.json` are minor, backwards-compatible additions, not a breaking major change. Current examples are `nemesis_events_sha256`, `known_bug`, and `known_bug_issue`. Older readers ignore unknown keys. Omitting an empty `evidence` object is the same kind of compatible addition: a reader treats a missing `evidence` like an empty one.
+
 `triage.json` `replay_command` is `fuss -replay-bundle .`, run from the bundle directory. A `PASS` bundle has no `triage.json`.
 
 ### Replay

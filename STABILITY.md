@@ -15,13 +15,14 @@ Accepted keys are the `yaml` struct tags in `internal/engine/yaml_config.go` at 
 | Code | When |
 | --- | --- |
 | 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict and check reason. |
-| 1 | A trial is not `PASS`, a `sometimes` check is unmet, or a replay does not match. |
+| 1 | A trial is not `PASS`, a `sometimes` check is unmet, or a replay does not match. With `-strict-exit`, code 1 is a correctness failure (or an unmet `sometimes` check, or a replay mismatch). |
 | 2 | The scenario, flags, bundle, or environment cannot be loaded. No verdict was produced. |
 | 3 | A control is broken. No seeds were run. |
+| 4 | `-strict-exit` only. At least one inconclusive trial and no correctness failure. Without the flag, that run exits `1`. |
 | 130 | `SIGINT` (`128+2`) after topologies and FUSE mounts are torn down. |
 | 143 | `SIGTERM` (`128+15`) after the same cleanup. |
 
-130 and 143 replace the trial code. Shrink uses the same six codes.
+Without `-strict-exit`, codes `0`, `1`, `2`, `3`, `130`, and `143` match v1.1.2. 130 and 143 replace the trial code. Shrink uses those six codes. Exit `4` is only a live sweep with `-strict-exit`.
 
 ## `-json`
 
@@ -31,7 +32,7 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 
 `trial`: `type`, `mode`, `seed`, `label`, `verdict`, `dir`, `dir_kept`, `evidence`. `reason` only when it starts with `bank_`. `dir_kept` is false when `verdict` is `PASS`. `evidence` always has `delay_ms`, `killed`, `status`, `exit`, `took_ms`, `acks`, and may add `topology`, `isolate`, `pause`, `check`.
 
-`summary`: `type`, `mode`, `seeds`, `pass`, `fail`, `acks`. `properties` when any property ran. `failed_bundles` when any were saved. `auto_shrink` when auto-shrink ran. Each property object has `name`, `kind`, `hits`, `total_trials`, `passed`. `sometimes` also has `min_hits`. A calibration skip adds `skipped`.
+`summary`: `type`, `mode`, `seeds`, `pass`, `fail`, `acks`, `correctness_fail`, `inconclusive`. `properties` when any property ran. `failed_bundles` when any were saved. `auto_shrink` when auto-shrink ran. Each property object has `name`, `kind`, `hits`, `total_trials`, `passed`. `sometimes` also has `min_hits`. A calibration skip adds `skipped`. `correctness_fail` and `inconclusive` are integers on every summary line, including when `-strict-exit` is off. They count trials in those classes. `fail` remains the count of trials whose verdict is not `PASS` (`correctness_fail` + `inconclusive`).
 
 `shrink`: `type`, `before`, `after`, `trials`, `attempts_limit`, `trials_run`, `capped`, `out`, `events`.
 
@@ -76,13 +77,30 @@ Exit classification precedence for `exec_op`:
 
 ## `-junit-xml` (additive, v1.1.0)
 
-`-junit-xml <path>` writes a UTF-8 JUnit XML report to `<path>` and nowhere else. An empty path leaves the flag off. The report is not written to stdout or stderr, so stdout is unchanged, including `-json` (one JSON object per line). When the file is written, exit codes are unchanged: `0` when every trial is `PASS` and every `sometimes` check is met, or a replay matches; `1` when a trial is not `PASS`, a `sometimes` check is unmet, or a replay does not match.
+`-junit-xml <path>` writes a UTF-8 JUnit XML report to `<path>` and nowhere else. An empty path leaves the flag off. The report is not written to stdout or stderr, so stdout is unchanged, including `-json` (one JSON object per line). When the file is written, the process exit code is the same as a run without `-junit-xml`, including `-strict-exit`.
 
-The file is written for `-n` sweeps and for `-replay-bundle`, including runs that exit `1`. Combining `-junit-xml` with `-shrink-bundle`, `-self-check` (no target), or `-control` exits `2` without writing a file, and `fuss shrink` does not accept `-junit-xml`. The destination path and parent directory are validated before any trial runs: a whitespace-only path, a trailing separator, an existing directory, or a missing, non-directory, or non-writable parent directory prints an error on stderr and exits `2` with no verdict, the same setup failure as an invalid flag. The write itself is atomic (a temporary file in that directory, `fsync`, close, then rename). A write that still fails exits `2` and removes the temporary file.
+The file is written for `-n` sweeps and for `-replay-bundle`, including runs that exit `1` or `4`. Combining `-junit-xml` with `-shrink-bundle`, `-self-check` (no target), or `-control` exits `2` without writing a file, and `fuss shrink` does not accept `-junit-xml`. The destination path and parent directory are validated before any trial runs: a whitespace-only path, a trailing separator, an existing directory, or a missing, non-directory, or non-writable parent directory prints an error on stderr and exits `2` with no verdict, the same setup failure as an invalid flag. The write itself is atomic (a temporary file in that directory, `fsync`, close, then rename). A write that still fails exits `2` and removes the temporary file.
 
 The document is `<testsuites name="fuss">` with one `<testsuite>` named for the scenario. Its properties are `target`, `config`, `mode` (`live` or `replay`), `seed_start`, and `trials`. Each seed is `<testcase name="seed-<seed>">`, sorted by ascending seed. A replay is one `<testcase name="replay-<bundle_name>">`. `skipped` is `0`.
 
-A `PASS` trial has no child element. `NONLINEARIZABLE`, `LOST WRITE`, `FAIL`, other correctness verdicts, an unmet `sometimes` check, and a replay verdict mismatch are `<failure>` elements. An unmet `sometimes` check is emitted only when it is unmet. It does not change the seed verdicts; it adds `<testcase name="sometimes-<name>">`, and `tests` counts that case. `UNAVAILABLE` (including an `eventually_available` miss) and `UNKNOWN` (including `nodes_not_ready` and `porcupine_timeout`) are `<error>` elements. A replay that matches a correctness verdict is a passing testcase even when that verdict is not `PASS`. A replay trial whose verdict is `UNAVAILABLE` or `UNKNOWN` is an `<error>` even when the saved bundle matches. The process exit code is still the match result (`0` or `1`).
+Each trial is classified by the same function that fills `correctness_fail` / `inconclusive` and `-strict-exit`. A `PASS` trial has no child element. A correctness failure is a `<failure>`: `NONLINEARIZABLE`, `LOST WRITE`, `FAIL` (including a bank invariant and post-fault `all_nodes_ready`), any other confirmed verdict, and a post-fault `eventually_available` miss (the cluster passed its initial ready check, a nemesis fault ran, and the quiet-window threshold was missed). An unmet `sometimes` check is also a `<failure>`. It is emitted only when it is unmet. It does not change the seed verdicts; it adds `<testcase name="sometimes-<name>">`, and `tests` counts that case. An inconclusive trial is an `<error>`: `UNAVAILABLE` without that post-fault recovery context, `UNKNOWN` (including a pre-fault startup `nodes_not_ready`, where the cluster never became ready before a fault ran, and `porcupine_timeout`), a vacuous `FAIL` (`bank_no_transfers` or `no_acknowledged_writes`), `all_nodes_ready` when the cluster never passed its initial ready check, and an empty verdict (`harness`). A replay that matches a correctness verdict is a passing testcase even when that verdict is not `PASS`. A replay whose trial is inconclusive is an `<error>` even when the saved bundle matches. For `-replay-bundle`, the process exit code is still the match result (`0` or `1`).
+
+## `-strict-exit` (additive, v1.2.0)
+
+`-strict-exit` defaults to off. Without it, a trial that is not `PASS` exits `1`, an unmet `sometimes` check exits `1`, and a replay mismatch exits `1`.
+
+With `-strict-exit`, a live sweep uses the classes above:
+
+| Outcome | Exit |
+| --- | --- |
+| A signal (`130` / `143`) | unchanged |
+| Setup or usage error, including `-strict-exit` combined with `-replay-bundle`, `-shrink-bundle`, or `-self-check` | `2` |
+| Broken control (`-control` or scenario pre-seed control) | `3` |
+| `correctness_fail` ≥ 1 | `1` (a correctness failure wins over inconclusive trials: seed 3 `NONLINEARIZABLE` and seed 7 `UNAVAILABLE` exits `1`) |
+| `correctness_fail` = 0 and `inconclusive` ≥ 1 | `4` |
+| `correctness_fail` = 0 and `inconclusive` = 0 | `0` |
+
+An unmet `sometimes` check still exits `1` in both modes. `-strict-exit` with `-replay-bundle`, `-shrink-bundle`, or `-self-check` prints an error on stderr and exits `2` before any trial or control runs. `-strict-exit` is allowed with `-control` and with a scenario's pre-seed controls; a broken one still exits `3`.
 
 ## `topology.crash_fs_io_mode` (additive, v1.1.0)
 

@@ -47,6 +47,10 @@ type junitTrial struct {
 	Bundle       string
 	Summary      string
 	FailedChecks []string
+	// StartedReady and FaultsRan feed ClassifyTrial. Zero values keep a
+	// bare UNAVAILABLE trial inconclusive.
+	StartedReady bool
+	FaultsRan    bool
 }
 
 // junitSometimes is one unmet sometimes check across the sweep.
@@ -101,15 +105,15 @@ type junitResultXML struct {
 	Body    string `xml:",chardata"`
 }
 
-// classifyLive maps a trial verdict to a JUnit outcome.
-// PASS has no child. Correctness verdicts are failures. UNAVAILABLE
-// (including an eventually_available miss) and UNKNOWN (including
-// nodes_not_ready and porcupine_timeout) are errors, as is an empty verdict.
+// classifyLive maps a trial to a JUnit outcome through ClassifyTrial.
+// PASS has no child. ClassCorrectnessFail is a failure. ClassInconclusive
+// (UNAVAILABLE without a post-fault recovery context, UNKNOWN, an empty
+// verdict) is an error.
 func classifyLive(tr junitTrial) (kind, typ string) {
-	switch tr.Verdict {
-	case "PASS":
+	switch ClassifyTrial(trialFacts(tr)) {
+	case ClassPass:
 		return "pass", ""
-	case "", "UNKNOWN", "UNAVAILABLE":
+	case ClassInconclusive:
 		typ = tr.Verdict
 		if typ == "" {
 			typ = "harness"
@@ -146,6 +150,8 @@ func junitTrialFrom(seed int64, result *adapterTrialResult, bundle string) junit
 		Bundle:       bundle,
 		Summary:      result.summary,
 		FailedChecks: checks,
+		StartedReady: result.startedReady,
+		FaultsRan:    nemesisFaultsRan(result.nemesis, result.nemesisRan),
 	}
 }
 
@@ -254,7 +260,7 @@ func renderCase(tr junitTrial, rep junitReport, classname string) (junitCaseXML,
 		Time:      formatSecs(tr.Elapsed),
 	}
 	if rep.Mode == "replay" {
-		// An infra verdict is an <error> even when the replay comparison
+		// An inconclusive trial is an <error> even when the replay comparison
 		// matched. A matched correctness verdict stays a pass; a mismatch
 		// of one is a <failure>. Exit codes follow that comparison.
 		if kind, typ := classifyLive(tr); kind == "error" {

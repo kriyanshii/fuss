@@ -25,7 +25,11 @@ const (
 	exitFail          = 1
 	exitSetup         = 2 // the environment, not Dagu, is broken
 	exitControlBroken = 3 // Fuss cannot be trusted here; no seeds were run
+	exitInconclusive  = 4 // -strict-exit: no correctness failure, at least one inconclusive trial
 )
+
+// strictExitModeError rejects -strict-exit outside a live sweep.
+const strictExitModeError = "fuss: -strict-exit is only supported for live sweeps (not -replay-bundle, -shrink-bundle, or -self-check)"
 
 // BuildVersion is printed by -version. package main copies the GoReleaser
 // ldflags value into it. Local builds and tests keep dev.
@@ -61,6 +65,7 @@ func Main(args []string) int {
 	killAt := fs.String("kill-at", "delay", "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	shape := fs.String("dag", "", "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	jsonFlag := fs.Bool("json", false, "print one JSON line per trial, control and summary instead of human output")
+	strictExit := fs.Bool("strict-exit", false, "exit 4 when every non-PASS trial is inconclusive; a correctness failure still exits 1")
 	junitXML := fs.String("junit-xml", "", "write a JUnit XML report to this path; stdout and -json stay unchanged")
 	target := fs.String("target", "", "path to the target binary to test; empty uses default from PATH")
 	replay := fs.Int("replay", 1, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
@@ -104,7 +109,11 @@ func Main(args []string) int {
 			return exitSetup
 		}
 	}
-	options := runOptions{jobs: *jobs, autoShrink: *autoShrink, shrinkAttempts: *shrinkAttempts}
+	if *strictExit && (*replayBundlePath != "" || *shrinkBundle != "") {
+		fmt.Fprintln(os.Stderr, strictExitModeError)
+		return exitSetup
+	}
+	options := runOptions{jobs: *jobs, autoShrink: *autoShrink, shrinkAttempts: *shrinkAttempts, strictExit: *strictExit}
 
 	if err := validateBundleFlags(*saveBundle, *saveFailedBundle, *replayBundlePath, *shrinkBundle, *n); err != nil {
 		fatal(err)
@@ -160,6 +169,10 @@ func Main(args []string) int {
 	case "":
 		if !*selfCheck {
 			fatal(fmt.Errorf("no target: pass -target-config or -adapter"))
+		}
+		if *strictExit {
+			fmt.Fprintln(os.Stderr, strictExitModeError)
+			return exitSetup
 		}
 	case "zombie", "stranded":
 		names = []string{*control}
@@ -319,6 +332,7 @@ type runOptions struct {
 	jobs           int
 	autoShrink     bool
 	shrinkAttempts int
+	strictExit     bool
 }
 
 func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bool, control string, opts ...runOptions) int {
@@ -410,6 +424,8 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string, seed int64, n int, doKill bool, tallies []propertyTally, options runOptions) int {
 	calibration := !doKill
 	failed := 0
+	correctness := 0
+	inconclusive := 0
 	acks := 0
 	var failedBundles []string
 	var shrinkSeed int64
@@ -440,6 +456,12 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		}
 		acks += result.acks
 		observeProperties(tallies, result.properties)
+		switch ClassifyTrial(factsFromResult(result)) {
+		case ClassCorrectnessFail:
+			correctness++
+		case ClassInconclusive:
+			inconclusive++
+		}
 		if result.verdict != "PASS" {
 			failed++
 		}
@@ -559,12 +581,14 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		sayln("failed bundle:", p)
 	}
 	summary := map[string]any{
-		"type":  "summary",
-		"mode":  adapter.Name(),
-		"seeds": n,
-		"pass":  n - failed,
-		"fail":  failed,
-		"acks":  acks,
+		"type":             "summary",
+		"mode":             adapter.Name(),
+		"seeds":            n,
+		"pass":             n - failed,
+		"fail":             failed,
+		"correctness_fail": correctness,
+		"inconclusive":     inconclusive,
+		"acks":             acks,
 	}
 	if props := propertySummaries(tallies, calibration); len(props) > 0 {
 		summary["properties"] = props
@@ -607,10 +631,7 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 			fmt.Fprintf(os.Stderr, "UNMET_SOMETIMES %s hits=%d min_hits=%d trials=%d\n", u.Name, u.Hits, u.minHits(), u.Trials)
 		}
 	}
-	code := exitPass
-	if len(unmet) > 0 || failed > 0 {
-		code = exitFail
-	}
+	code := trialExitCode(options.strictExit, failed, correctness, inconclusive, len(unmet) > 0)
 	return finishJUnit(code, adapter.Name(), scenarioPath, seed, n, junitCases, unmet, "")
 }
 
@@ -632,6 +653,7 @@ type adapterTrialResult struct {
 	reason        string
 	nemesis       []NemesisEvent
 	nemesisRan    bool
+	startedReady  bool
 	history       []history.OpRecord
 	hasHistory    bool
 	porcupineHTML []byte
@@ -849,6 +871,7 @@ func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, bi
 		result.topology = rt.evidence()
 		result.isolate = rt.isolateEvidence()
 		result.pause = rt.pauseEvidence()
+		result.startedReady = rt.AllReady
 		result.nemesis, result.nemesisRan = rt.nemesisEvents()
 		if result.nemesisRan {
 			if err := rt.auditProcs(); err != nil {
@@ -907,15 +930,8 @@ func determinePhase(at AdapterTrial) string {
 	return "in-progress"
 }
 
+// correctnessFailure is the auto-shrink predicate. It uses ClassifyTrial so
+// auto-shrink, JUnit, the summary counts, and -strict-exit agree.
 func correctnessFailure(result *adapterTrialResult) bool {
-	switch result.verdict {
-	case "NONLINEARIZABLE", "LOST WRITE":
-		return true
-	case "FAIL":
-		// A bank run with zero successful transfers has insufficient evidence
-		// for a counterexample. An explicit workload or property failure does.
-		return result.reason != "bank_no_transfers" && result.reason != "no_acknowledged_writes"
-	default:
-		return false
-	}
+	return ClassifyTrial(factsFromResult(result)) == ClassCorrectnessFail
 }

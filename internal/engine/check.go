@@ -726,6 +726,33 @@ func (y *YAMLAdapter) evalAllNodesReady(t *BaseTrial) CheckResult {
 			Summary:  msg + "\n",
 		}
 	}
+	// A pre-fault startup miss, an aborted schedule, or a nemesis that never
+	// finished is already UNKNOWN. Re-probing here would spend another
+	// topology.ready.timeout and let finishCheck replace that UNKNOWN with FAIL.
+	if !rt.AllReady {
+		return CheckResult{
+			Verdict:  "UNKNOWN",
+			Reason:   "nodes_not_ready",
+			Evidence: 1,
+			Problems: []error{fmt.Errorf("topology: a node was not ready in time")},
+		}
+	}
+	if rt.Nemesis != nil && rt.Nemesis.AbortReason != "" {
+		return CheckResult{
+			Verdict:  "UNKNOWN",
+			Reason:   rt.Nemesis.AbortReason,
+			Evidence: 1,
+			Problems: []error{fmt.Errorf("%s", rt.Nemesis.AbortReason)},
+		}
+	}
+	if y.nemesisActive() && (rt.Nemesis == nil || !rt.Nemesis.Done) {
+		return CheckResult{
+			Verdict:  "UNKNOWN",
+			Reason:   "nemesis_not_finished",
+			Evidence: 1,
+			Problems: []error{fmt.Errorf("nemesis: schedule did not finish")},
+		}
+	}
 	var failures []nodeReadyFailure
 	if checked, _ := t.Data()["all_nodes_ready_checked"].(bool); checked {
 		failures, _ = t.Data()["all_nodes_ready_failures"].([]nodeReadyFailure)

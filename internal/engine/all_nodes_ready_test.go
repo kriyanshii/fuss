@@ -324,12 +324,18 @@ workload:
 
 			// Verify JUnit surfaces all_nodes_ready as a <failure> naming node_2.
 			res := &adapterTrialResult{
-				verdict:  cr.Verdict,
-				reason:   cr.Reason,
-				problems: cr.Problems,
-				summary:  cr.Summary,
-				acks:     cr.Evidence,
-				took:     time.Millisecond,
+				verdict:      cr.Verdict,
+				reason:       cr.Reason,
+				problems:     cr.Problems,
+				summary:      cr.Summary,
+				acks:         cr.Evidence,
+				took:         time.Millisecond,
+				startedReady: true,
+				nemesisRan:   true,
+				nemesis:      []NemesisEvent{{Action: "kill_node", Targets: []string{"node_0"}}},
+			}
+			if ClassifyTrial(factsFromResult(res)) != ClassCorrectnessFail {
+				t.Fatalf("post-fault all_nodes_ready class = %v", ClassifyTrial(factsFromResult(res)))
 			}
 			if props, ok := trial.Data()["properties"].([]PropertyOutcome); ok {
 				res.properties = props
@@ -502,4 +508,61 @@ func TestAllNodesReadyBoundariesAndCancellation(t *testing.T) {
 			t.Fatalf("pre-cancelled cr = %+v", cr)
 		}
 	})
+}
+
+func TestAllNodesReadyDoesNotUpgradeInconclusiveTrials(t *testing.T) {
+	cfg := `
+name: inconclusive-ready
+topology:
+  nodes: 1
+  start: ["/bin/sleep", "60"]
+  ready:
+    command: ["/bin/sleep", "3"]
+    contains: READY
+    timeout: 3s
+  stop_grace: 20ms
+nemesis:
+  duration: 1s
+  interval: 1s
+  quiet_period: 1s
+  actions:
+    - type: heal_all
+properties:
+  eventually:
+    - all_nodes_ready: true
+`
+	y, err := LoadYAMLTarget(writeYAML(t, cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name, reason string
+		ready        bool
+		nemesis      *nemesisRun
+	}{
+		{name: "pre-fault startup", reason: "nodes_not_ready"},
+		{name: "aborted schedule", reason: "injected fail_trial", ready: true, nemesis: &nemesisRun{AbortReason: "injected fail_trial"}},
+		{name: "nemesis not finished", reason: "nemesis_not_finished", ready: true, nemesis: &nemesisRun{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			trial := NewBaseTrial(1, t.TempDir(), "/bin/sh", "inconclusive-ready")
+			rt := &topologyRuntime{
+				Nodes:    make([]*topologyNode, 1),
+				AllReady: tc.ready,
+				Nemesis:  tc.nemesis,
+			}
+			rt.Nodes[0] = spawnSleepNode(t, y, rt, 0, t.TempDir())
+			t.Cleanup(func() { _ = y.stopTopology(rt) })
+			trial.Data()["topology"] = rt
+			start := time.Now()
+			cr := y.CheckNamed(trial, true, "end")
+			if time.Since(start) > time.Second {
+				t.Fatalf("ready probe ran, took %s, verdict %+v", time.Since(start), cr)
+			}
+			if cr.Verdict != "UNKNOWN" || cr.Reason != tc.reason {
+				t.Fatalf("verdict=%q reason=%q; want UNKNOWN/%s (%v)", cr.Verdict, cr.Reason, tc.reason, cr.Problems)
+			}
+		})
+	}
 }

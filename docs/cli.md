@@ -14,6 +14,7 @@ The eight flags most trials need are on the [README](../README.md#cli). `fuss -h
 | `-jobs` | `1` | Concurrent seeds. Ephemeral ports are reserved per trial. |
 | `-json` | off | One JSON line per trial, control, and summary. |
 | `-strict-exit` | off | Exit `4` when every non-PASS trial is inconclusive. A correctness failure still exits `1`. Rejected with `-replay-bundle`, `-shrink-bundle`, or `-self-check` (exit `2`). |
+| `-no-known-bugs` | off | Do not match `known_bugs`. A trial that would have been a known failure stays a correctness failure. Rejected with `-replay-bundle`, `-shrink-bundle`, or `-self-check` (exit `2`). |
 | `-junit-xml` | | JUnit XML for GitHub Actions, GitLab, or Jenkins. Stdout and `-json` stay the same. The file is still written when fuss exits 1 or 4. |
 | `-self-check` | on | With no target, run the zombie and stranded controls. |
 | `-save-bundle` | | Record one seed. `-n` must be 1. |
@@ -33,9 +34,19 @@ The eight flags most trials need are on the [README](../README.md#cli). `fuss -h
 
 Add `-json` for one JSON line per trial, control and summary (seed, mode, where the fault landed, verdict, evidence, trial dir) instead of the human output. Without it, the output is unchanged.
 
-`-strict-exit` is off by default. Without it, any trial that is not `PASS` exits `1`. With it, a confirmed bug exits `1` and an inconclusive-only run exits `4`. A correctness failure wins: seed 3 `NONLINEARIZABLE` plus seed 7 `UNAVAILABLE` exits `1`. Signals (`130` / `143`), setup errors (`2`), and a broken control (`-control` or a scenario pre-seed control, exit `3`) are unchanged. Combining `-strict-exit` with `-replay-bundle`, `-shrink-bundle`, or `-self-check` exits `2`. An unmet `sometimes` check still exits `1`.
+`-strict-exit` is off by default. Without it, any trial that is not `PASS` and did not match `known_bugs` exits `1`. With it, an unmatched confirmed bug exits `1` and an inconclusive-only run exits `4`. A correctness failure wins: seed 3 `NONLINEARIZABLE` plus seed 7 `UNAVAILABLE` exits `1`. Signals (`130` / `143`), setup errors (`2`), and a broken control (`-control` or a scenario pre-seed control, exit `3`) are unchanged. Combining `-strict-exit` with `-replay-bundle`, `-shrink-bundle`, or `-self-check` exits `2`. An unmet `sometimes` check still exits `1`.
 
-The summary line always includes `correctness_fail` and `inconclusive` next to the existing fields. `fail` is still every non-`PASS` trial.
+The summary line always includes `correctness_fail` and `inconclusive` next to the existing fields. With no `known_bugs` entries, or with `-no-known-bugs`, `fail` is still every non-`PASS` trial. When matching is on, `fail` is the unmatched trials only (`correctness_fail` + `inconclusive`).
+
+## Known bugs
+
+`known_bugs` in the scenario names a failure that already has an upstream issue. The schema, the anti-masking rule, and the exit precedence are in [STABILITY.md](../STABILITY.md). A short field list is in [CONFIG.md](../skills/fuss/CONFIG.md).
+
+`-no-known-bugs` turns matching off for a live sweep so a fix can be checked without editing the YAML. Combining it with `-replay-bundle`, `-shrink-bundle`, or `-self-check` exits `2`. Matching runs only after a trial is already a correctness failure. An inconclusive trial stays inconclusive. A match exits with the other trials: all passes and known failures exit `0`; a known failure plus an inconclusive trial exits `4` with `-strict-exit` and `1` without it; a known failure plus a new correctness failure exits `1` in both modes.
+
+The summary then adds `known_fail` (an integer, `0` when nothing matched) and `known_bug_hits` (every configured rule name and how many trials it matched, including `0`). Both keys are omitted when matching is off. A matched trial line adds `known_bug` and `known_bug_issue`. The saved bundle records the same two keys. `-auto-shrink` does not shrink a matched trial.
+
+`-junit-xml` writes that trial as `<skipped message="known bug: <name> (<issue>)"/>` and counts it in `skipped` on `<testsuite>` and `<testsuites>`. It does not also write `<failure>` or `<error>`. `fuss explain` prints the name and issue from `bundle.json` in text, Markdown, and JSON. A bundle saved before this field simply has no banner.
 
 ```json
 {"acks":2,"correctness_fail":1,"fail":2,"inconclusive":1,"mode":"demo","pass":1,"seeds":3,"type":"summary"}

@@ -79,6 +79,8 @@ type BundleExplanation struct {
 	Dir           string           `json:"dir"`
 	Verdict       string           `json:"verdict"`
 	CheckReason   string           `json:"check_reason,omitempty"`
+	KnownBug      string           `json:"known_bug,omitempty"`
+	KnownBugIssue string           `json:"known_bug_issue,omitempty"`
 	Target        string           `json:"target,omitempty"`
 	Seed          int64            `json:"seed"`
 	Explanation   string           `json:"explanation"`
@@ -137,6 +139,8 @@ func ExplainBundle(dir string, opts ExplainOptions) (*BundleExplanation, error) 
 		Dir:           clean,
 		Verdict:       b.Verdict,
 		CheckReason:   b.CheckReason,
+		KnownBug:      b.KnownBug,
+		KnownBugIssue: b.KnownBugIssue,
 		Target:        b.Target.Name,
 		Seed:          b.Seed,
 		ReplayCommand: replayCommand(clean),
@@ -1432,6 +1436,13 @@ func (e BundleExplanation) FormatText(w io.Writer) error {
 	if e.CheckReason != "" {
 		fmt.Fprintf(&b, "reason: %s\n", e.CheckReason)
 	}
+	if e.KnownBug != "" {
+		if e.KnownBugIssue != "" {
+			fmt.Fprintf(&b, "known_bug: %s (%s)\n", e.KnownBug, e.KnownBugIssue)
+		} else {
+			fmt.Fprintf(&b, "known_bug: %s\n", e.KnownBug)
+		}
+	}
 	b.WriteByte('\n')
 	b.WriteString(strings.TrimSpace(e.Explanation))
 	b.WriteString("\n\ntimeline:\n")
@@ -1490,6 +1501,13 @@ func (e BundleExplanation) FormatMarkdown(w io.Writer) error {
 	}
 	if e.CheckReason != "" {
 		fmt.Fprintf(&b, "- **Reason:** %s\n", e.CheckReason)
+	}
+	if e.KnownBug != "" {
+		if e.KnownBugIssue != "" {
+			fmt.Fprintf(&b, "- **Known bug:** %s (%s)\n", e.KnownBug, e.KnownBugIssue)
+		} else {
+			fmt.Fprintf(&b, "- **Known bug:** %s\n", e.KnownBug)
+		}
 	}
 	fmt.Fprintf(&b, "\n%s\n\n", strings.TrimSpace(e.Explanation))
 	b.WriteString("## Timeline\n\n")

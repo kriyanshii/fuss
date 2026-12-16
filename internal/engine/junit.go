@@ -51,6 +51,10 @@ type junitTrial struct {
 	// bare UNAVAILABLE trial inconclusive.
 	StartedReady bool
 	FaultsRan    bool
+	// KnownBug is set when the trial matched a known_bugs entry. The live
+	// report then emits <skipped> instead of <failure>.
+	KnownBug      string
+	KnownBugIssue string
 }
 
 // junitSometimes is one unmet sometimes check across the sweep.
@@ -67,6 +71,7 @@ type junitRootXML struct {
 	Tests    int             `xml:"tests,attr"`
 	Failures int             `xml:"failures,attr"`
 	Errors   int             `xml:"errors,attr"`
+	Skipped  int             `xml:"skipped,attr,omitempty"`
 	Time     string          `xml:"time,attr"`
 	Suites   []junitSuiteXML `xml:"testsuite"`
 }
@@ -92,11 +97,16 @@ type junitPropertyXML struct {
 }
 
 type junitCaseXML struct {
-	Classname string          `xml:"classname,attr"`
-	Name      string          `xml:"name,attr"`
-	Time      string          `xml:"time,attr"`
-	Failure   *junitResultXML `xml:"failure,omitempty"`
-	Error     *junitResultXML `xml:"error,omitempty"`
+	Classname string           `xml:"classname,attr"`
+	Name      string           `xml:"name,attr"`
+	Time      string           `xml:"time,attr"`
+	Skipped   *junitSkippedXML `xml:"skipped,omitempty"`
+	Failure   *junitResultXML  `xml:"failure,omitempty"`
+	Error     *junitResultXML  `xml:"error,omitempty"`
+}
+
+type junitSkippedXML struct {
+	Message string `xml:"message,attr"`
 }
 
 type junitResultXML struct {
@@ -259,6 +269,12 @@ func renderCase(tr junitTrial, rep junitReport, classname string) (junitCaseXML,
 		Name:      sanitizeXML(name),
 		Time:      formatSecs(tr.Elapsed),
 	}
+	if rep.Mode != "replay" && tr.KnownBug != "" {
+		xc.Skipped = &junitSkippedXML{
+			Message: oneLine(fmt.Sprintf("known bug: %s (%s)", tr.KnownBug, tr.KnownBugIssue)),
+		}
+		return xc, "skipped"
+	}
 	if rep.Mode == "replay" {
 		// An inconclusive trial is an <error> even when the replay comparison
 		// matched. A matched correctness verdict stays a pass; a mismatch
@@ -355,7 +371,7 @@ func buildJUnit(rep junitReport) ([]byte, error) {
 	})
 	var rendered []junitCaseXML
 	var total time.Duration
-	failures, errors := 0, 0
+	failures, errors, skipped := 0, 0, 0
 	for _, tr := range cases {
 		xc, kind := renderCase(tr, rep, target)
 		rendered = append(rendered, xc)
@@ -367,6 +383,8 @@ func buildJUnit(rep junitReport) ([]byte, error) {
 			failures++
 		case "error":
 			errors++
+		case "skipped":
+			skipped++
 		}
 	}
 	for _, s := range rep.Sometimes {
@@ -380,13 +398,14 @@ func buildJUnit(rep junitReport) ([]byte, error) {
 		Tests:    n,
 		Failures: failures,
 		Errors:   errors,
+		Skipped:  skipped,
 		Time:     secs,
 		Suites: []junitSuiteXML{{
 			Name:       target,
 			Tests:      n,
 			Failures:   failures,
 			Errors:     errors,
-			Skipped:    0,
+			Skipped:    skipped,
 			Time:       secs,
 			Properties: junitProps(rep, target),
 			Cases:      rendered,

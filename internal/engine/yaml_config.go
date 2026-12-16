@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -36,6 +37,18 @@ type yamlTarget struct {
 	Check      yamlCheck              `yaml:"check"`
 	Properties yamlProperties         `yaml:"properties"`
 	Controls   map[string]yamlControl `yaml:"controls"`
+	KnownBugs  []yamlKnownBug         `yaml:"known_bugs"`
+}
+
+// yamlKnownBug is one optional known_bugs entry. reason_regex or log_regex
+// is required so the entry cannot match on verdict or property alone.
+type yamlKnownBug struct {
+	Name        string `yaml:"name"`
+	Issue       string `yaml:"issue"`
+	Verdict     string `yaml:"verdict"`
+	Property    string `yaml:"property"`
+	ReasonRegex string `yaml:"reason_regex"`
+	LogRegex    string `yaml:"log_regex"`
 }
 
 // yamlTopology starts N peer processes for one trial. Empty Nodes means no topology.
@@ -607,6 +620,9 @@ type YAMLAdapter struct {
 	// instead of drawing from the weighted action table. An empty slice
 	// still runs warmup, recovery, and quiet_period.
 	replaySchedule *[]NemesisEvent
+	// knownBugs are the validated known_bugs entries. Nil when the
+	// scenario lists none. Regexes are compiled at load time.
+	knownBugs []knownBug
 }
 
 func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
@@ -719,7 +735,174 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	if err := validateProperties(path, &cfg); err != nil {
 		return nil, err
 	}
-	return &YAMLAdapter{path: path, cfg: cfg}, nil
+	bugs, err := validateKnownBugs(path, &cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &YAMLAdapter{path: path, cfg: cfg, knownBugs: bugs}, nil
+}
+
+var knownBugNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
+
+// validateKnownBugs checks known_bugs before any node starts. A bad entry
+// is a setup error. Compiled patterns are stored on the returned rules.
+func validateKnownBugs(path string, cfg *yamlTarget) ([]knownBug, error) {
+	if cfg == nil || len(cfg.KnownBugs) == 0 {
+		return nil, nil
+	}
+	allowedVerdicts := knownBugAllowedVerdicts(cfg)
+	allowedProperties := knownBugAllowedProperties(cfg)
+	seen := make(map[string]struct{}, len(cfg.KnownBugs))
+	out := make([]knownBug, 0, len(cfg.KnownBugs))
+	for i, item := range cfg.KnownBugs {
+		bug, err := validateKnownBug(path, i, item, allowedVerdicts, allowedProperties)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[bug.Name]; ok {
+			return nil, fmt.Errorf("target-config %s: known_bugs: duplicate name %q", path, bug.Name)
+		}
+		seen[bug.Name] = struct{}{}
+		out = append(out, bug)
+	}
+	return out, nil
+}
+
+func validateKnownBug(path string, index int, item yamlKnownBug, allowedVerdicts, allowedProperties map[string]struct{}) (knownBug, error) {
+	where := fmt.Sprintf("known_bugs[%d]", index)
+	name := strings.TrimSpace(item.Name)
+	if name == "" {
+		return knownBug{}, fmt.Errorf("target-config %s: %s: name is required", path, where)
+	}
+	if !knownBugNameRE.MatchString(name) {
+		return knownBug{}, fmt.Errorf("target-config %s: %s: name %q must be a token", path, where, name)
+	}
+	where = "known_bugs[" + name + "]"
+	issue := strings.TrimSpace(item.Issue)
+	if issue == "" || strings.ContainsAny(issue, " \t\r\n") {
+		return knownBug{}, fmt.Errorf("target-config %s: %s: issue is required and must be a URL or issue reference", path, where)
+	}
+	verdict, err := knownBugOptional(path, where, "verdict", item.Verdict, func(v string) bool {
+		_, ok := allowedVerdicts[v]
+		return ok
+	})
+	if err != nil {
+		return knownBug{}, err
+	}
+	property, err := knownBugOptional(path, where, "property", item.Property, func(v string) bool {
+		_, ok := allowedProperties[v]
+		return ok
+	})
+	if err != nil {
+		return knownBug{}, err
+	}
+	reason, err := compileKnownBugRegex(path, where, "reason_regex", item.ReasonRegex)
+	if err != nil {
+		return knownBug{}, err
+	}
+	logRe, err := compileKnownBugRegex(path, where, "log_regex", item.LogRegex)
+	if err != nil {
+		return knownBug{}, err
+	}
+	if reason == nil && logRe == nil {
+		return knownBug{}, fmt.Errorf("target-config %s: %s: reason_regex or log_regex is required", path, where)
+	}
+	return knownBug{
+		Name:     name,
+		Issue:    issue,
+		Verdict:  verdict,
+		Property: property,
+		Reason:   reason,
+		Log:      logRe,
+	}, nil
+}
+
+func knownBugOptional(path, where, field, raw string, ok func(string) bool) (string, error) {
+	if strings.TrimSpace(raw) == "" {
+		if raw != "" {
+			return "", fmt.Errorf("target-config %s: %s: %s is empty", path, where, field)
+		}
+		return "", nil
+	}
+	v := strings.TrimSpace(raw)
+	if !ok(v) {
+		return "", fmt.Errorf("target-config %s: %s: %s %q is not a known %s", path, where, field, v, field)
+	}
+	return v, nil
+}
+
+func knownBugAllowedVerdicts(cfg *yamlTarget) map[string]struct{} {
+	allowed := map[string]struct{}{
+		"NONLINEARIZABLE": {},
+		"LOST WRITE":      {},
+		"FAIL":            {},
+		"UNAVAILABLE":     {},
+	}
+	add := func(raw string) {
+		v := strings.TrimSpace(raw)
+		switch v {
+		case "", "PASS", "UNKNOWN", "porcupine_timeout":
+			return
+		}
+		allowed[v] = struct{}{}
+	}
+	addCheck := func(c yamlCheck) {
+		add(c.MissVerdict)
+		for _, r := range c.Rules {
+			add(r.Verdict)
+			add(r.Else)
+		}
+	}
+	if cfg != nil {
+		addCheck(cfg.Check)
+		for _, p := range cfg.Properties.Always {
+			addCheck(p.yamlCheck)
+		}
+	}
+	return allowed
+}
+
+func knownBugAllowedProperties(cfg *yamlTarget) map[string]struct{} {
+	allowed := map[string]struct{}{
+		"nonlinearizable":      {},
+		"lost_write":           {},
+		"eventually_available": {},
+		"all_nodes_ready":      {},
+		"bank_conservation":    {},
+		"bank_negative":        {},
+		"bank_agreement":       {},
+		"porcupine":            {},
+		"set":                  {},
+		"bank":                 {},
+		"rules":                {},
+	}
+	if cfg != nil {
+		for _, p := range cfg.Properties.Always {
+			if name := strings.TrimSpace(p.Name); name != "" {
+				allowed[name] = struct{}{}
+			}
+		}
+		for _, p := range cfg.Properties.Eventually {
+			if name := strings.TrimSpace(p.Name); name != "" {
+				allowed[name] = struct{}{}
+			}
+		}
+	}
+	return allowed
+}
+
+func compileKnownBugRegex(path, where, field, raw string) (*regexp.Regexp, error) {
+	if strings.TrimSpace(raw) == "" {
+		if raw != "" {
+			return nil, fmt.Errorf("target-config %s: %s: %s is empty", path, where, field)
+		}
+		return nil, nil
+	}
+	re, err := regexp.Compile(raw)
+	if err != nil {
+		return nil, fmt.Errorf("target-config %s: %s: %s: %w", path, where, field, err)
+	}
+	return re, nil
 }
 
 // unmarshalStrictYAML rejects unknown mapping keys and trailing documents.

@@ -95,6 +95,9 @@ to form `${addr}`. Example: `port_base: 18700`
 **`port_mod`** (int, default: `500` when `<= 0`). Modulus for the port.
 Example: `port_mod: 500`
 
+**`known_bugs`** (list, default: empty). Optional failures that already have an
+upstream issue. See [`known_bugs`](#known_bugs) below.
+
 ## `start`
 
 Used when `steps` is empty. The process is `binary` plus `args`.
@@ -826,6 +829,50 @@ missing file is not a lost write. Both paths are in `skills/fuss/AUTHORING.md`.
 **`expect_verdict`** (string, default: `FAIL`). The check verdict must equal
 this. Any other verdict makes `RunControl` return `control BROKEN: ...`.
 Example: `expect_verdict: "LOST WRITE"`
+
+## `known_bugs`
+
+Optional list of failures that already have an issue. Fuss matches a trial
+only after it has classified that trial as a correctness failure. A `PASS`
+or an inconclusive trial is left alone. The first entry whose every
+non-empty constraint matches is the one recorded. `-no-known-bugs` disables
+matching for a live sweep. An entry that sets only `verdict` or `property`
+is rejected at load: at least one of `reason_regex` and `log_regex` is
+required, so one row cannot swallow a new `NONLINEARIZABLE` or crash-recovery
+bug. A bad entry exits `2` before any node starts.
+
+**`name`** (string, required). Unique in the list. A token of letters,
+digits, `_`, `.`, and `-`. Example: `name: liftbridge-empty-state-panic`
+
+**`issue`** (string, required). A URL or an issue reference with no
+whitespace. Example: `issue: https://github.com/liftbridge-io/liftbridge/issues/569`
+
+**`verdict`** (string, optional). Exact trial verdict: `NONLINEARIZABLE`,
+`LOST WRITE`, `FAIL`, `UNAVAILABLE`, or a custom non-`PASS`/non-`UNKNOWN`
+verdict declared by the scenario's check or `properties.always` rules. `PASS`,
+`UNKNOWN`, `porcupine_timeout`, and undeclared values fail at load with exit
+`2`. Example: `verdict: FAIL`
+
+**`property`** (string, optional). Exact built-in check reason or property name
+(`nonlinearizable`, `lost_write`, `eventually_available`, `all_nodes_ready`,
+`bank_conservation`, `bank_negative`, `bank_agreement`, `porcupine`, `set`,
+`bank`, `rules`), or a `properties.always`/`properties.eventually` name
+declared in the scenario. Undeclared values fail at load with exit `2`.
+Example: `property: all_nodes_ready`
+
+**`reason_regex`** (string, optional). Compiled at load. Matched against the
+checker summary, the check reason, problem text, captured check values, and
+failed property names. Example: `reason_regex: "all_nodes_ready"`
+
+**`log_regex`** (string, optional). Compiled at load. Matched against each
+line of `node_<id>.log`, `coordinator.log`, and `coordinator/coordinator.log`.
+A line longer than 1 MiB is skipped. `target.log` is not read.
+Example: `log_regex: "panic: failed to start Raft node: nats: invalid subject"`
+
+A match still saves a failure bundle. `bundle.json` and the `-json` trial
+line record `known_bug` and `known_bug_issue`. The summary adds `known_fail`
+and `known_bug_hits` only when matching is on. Exit codes and the JUnit
+`<skipped>` element are in `STABILITY.md`.
 
 ## Failure bundle `triage.json`
 

@@ -8,14 +8,14 @@ This is the v1.0.0 contract. A change to the exit codes, the `-json` keys below,
 
 Accepted keys are the `yaml` struct tags in `internal/engine/yaml_config.go` at this tag. Top-level keys:
 
-`name`, `binary`, `args`, `env`, `data_dir`, `port_base`, `port_mod`, `start`, `health`, `workload`, `kill`, `restart`, `steps`, `topology`, `fault`, `nemesis`, `check`, `properties`, `controls`.
+`name`, `binary`, `args`, `env`, `data_dir`, `port_base`, `port_mod`, `start`, `health`, `workload`, `kill`, `restart`, `steps`, `topology`, `fault`, `nemesis`, `check`, `properties`, `controls`, `known_bugs`.
 
 ## Exit codes
 
 | Code | When |
 | --- | --- |
-| 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict and check reason. |
-| 1 | A trial is not `PASS`, a `sometimes` check is unmet, or a replay does not match. With `-strict-exit`, code 1 is a correctness failure (or an unmet `sometimes` check, or a replay mismatch). |
+| 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict and check reason. A live sweep whose every non-`PASS` trial matched `known_bugs` also exits `0`. |
+| 1 | A trial is not `PASS` and did not match `known_bugs`, a `sometimes` check is unmet, or a replay does not match. With `-strict-exit`, code 1 is an unmatched correctness failure (or an unmet `sometimes` check, or a replay mismatch). |
 | 2 | The scenario, flags, bundle, or environment cannot be loaded. No verdict was produced. |
 | 3 | A control is broken. No seeds were run. |
 | 4 | `-strict-exit` only. At least one inconclusive trial and no correctness failure. Without the flag, that run exits `1`. |
@@ -30,9 +30,9 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 
 `control`: `type`, `name`, `ok`. `seed` when the control is per-seed. `error` when `ok` is false.
 
-`trial`: `type`, `mode`, `seed`, `label`, `verdict`, `dir`, `dir_kept`, `evidence`. `reason` only when it starts with `bank_`. `dir_kept` is false when `verdict` is `PASS`. `evidence` always has `delay_ms`, `killed`, `status`, `exit`, `took_ms`, `acks`, and may add `topology`, `isolate`, `pause`, `check`.
+`trial`: `type`, `mode`, `seed`, `label`, `verdict`, `dir`, `dir_kept`, `evidence`. `reason` only when it starts with `bank_`. `known_bug` and `known_bug_issue` only when a live trial matched `known_bugs`. `dir_kept` is false when `verdict` is `PASS`. `evidence` always has `delay_ms`, `killed`, `status`, `exit`, `took_ms`, `acks`, and may add `topology`, `isolate`, `pause`, `check`.
 
-`summary`: `type`, `mode`, `seeds`, `pass`, `fail`, `acks`, `correctness_fail`, `inconclusive`. `properties` when any property ran. `failed_bundles` when any were saved. `auto_shrink` when auto-shrink ran. Each property object has `name`, `kind`, `hits`, `total_trials`, `passed`. `sometimes` also has `min_hits`. A calibration skip adds `skipped`. `correctness_fail` and `inconclusive` are integers on every summary line, including when `-strict-exit` is off. They count trials in those classes. `fail` remains the count of trials whose verdict is not `PASS` (`correctness_fail` + `inconclusive`).
+`summary`: `type`, `mode`, `seeds`, `pass`, `fail`, `acks`, `correctness_fail`, `inconclusive`. `properties` when any property ran. `failed_bundles` when any were saved. `auto_shrink` when auto-shrink ran. Each property object has `name`, `kind`, `hits`, `total_trials`, `passed`. `sometimes` also has `min_hits`. A calibration skip adds `skipped`. `correctness_fail` and `inconclusive` are integers on every summary line, including when `-strict-exit` is off. They count trials in those classes. `fail` is `correctness_fail` + `inconclusive`. With no `known_bugs` entries, or with `-no-known-bugs`, that is every trial whose verdict is not `PASS`. When known-bug matching is active, a matched trial is counted in `known_fail` instead, and `pass` + `fail` + `known_fail` = `seeds`.
 
 `shrink`: `type`, `before`, `after`, `trials`, `attempts_limit`, `trials_run`, `capped`, `out`, `events`.
 
@@ -42,7 +42,7 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 
 | File | When |
 | --- | --- |
-| `bundle.json` | Always. `format` is `1`. Keys: `format`, `fuss_revision`, `target` (`name`, `binary`, `checksum`, optional `version`), `seed`, `scenario`, `scenario_sha256`, `inputs` (`seed`, `n`, `scenario`), `ack`, `cut`, `read`, `verdict`, optional `minimized`, `no_kill`, `check_reason`, `evidence.topology`. |
+| `bundle.json` | Always. `format` is `1`. Keys: `format`, `fuss_revision`, `target` (`name`, `binary`, `checksum`, optional `version`), `seed`, `scenario`, `scenario_sha256`, `inputs` (`seed`, `n`, `scenario`), `ack`, `cut`, `read`, `verdict`, optional `minimized`, `no_kill`, `check_reason`, optional `known_bug`, optional `known_bug_issue`, `evidence.topology`. |
 | `scenario.yaml` | Always. The checksum in `bundle.json` is of this copy. |
 | `history.jsonl` | One operation per line: `process`, `op`, `key`, `value`, `call_ns`, `return_ns`, `status`. Optional: `old_value`, `expected_version`, `version`, `from`, `to`, `amount`, `balances`, `target`, `error`. `history.edn` is the same history. |
 | `nemesis_events.json` | A JSON array. Each event has `timestamp_ns` and `action`. Optional: `targets`, `mode`, `direction`, `flow`, `details`, and the `run_command` fields (`name`, `phase`, `target_node_id`, `target_index`, `cmd`, `heal_cmd`, `at_ms`, `duration_ms`, `timeout_ms`, `on_error`, `exit_code`, `timed_out`, `stdout_tail`, `stderr_tail`, `pair`). |
@@ -81,7 +81,7 @@ Exit classification precedence for `exec_op`:
 
 The file is written for `-n` sweeps and for `-replay-bundle`, including runs that exit `1` or `4`. Combining `-junit-xml` with `-shrink-bundle`, `-self-check` (no target), or `-control` exits `2` without writing a file, and `fuss shrink` does not accept `-junit-xml`. The destination path and parent directory are validated before any trial runs: a whitespace-only path, a trailing separator, an existing directory, or a missing, non-directory, or non-writable parent directory prints an error on stderr and exits `2` with no verdict, the same setup failure as an invalid flag. The write itself is atomic (a temporary file in that directory, `fsync`, close, then rename). A write that still fails exits `2` and removes the temporary file.
 
-The document is `<testsuites name="fuss">` with one `<testsuite>` named for the scenario. Its properties are `target`, `config`, `mode` (`live` or `replay`), `seed_start`, and `trials`. Each seed is `<testcase name="seed-<seed>">`, sorted by ascending seed. A replay is one `<testcase name="replay-<bundle_name>">`. `skipped` is `0`.
+The document is `<testsuites name="fuss">` with one `<testsuite>` named for the scenario. Its properties are `target`, `config`, `mode` (`live` or `replay`), `seed_start`, and `trials`. Each seed is `<testcase name="seed-<seed>">`, sorted by ascending seed. A replay is one `<testcase name="replay-<bundle_name>">`. The suite `skipped` attribute is `0` when no trial is a known failure. The root `skipped` attribute is omitted when it is `0`, so a report with no known failure matches a report from before known bugs.
 
 Each trial is classified by the same function that fills `correctness_fail` / `inconclusive` and `-strict-exit`. A `PASS` trial has no child element. A correctness failure is a `<failure>`: `NONLINEARIZABLE`, `LOST WRITE`, `FAIL` (including a bank invariant and post-fault `all_nodes_ready`), any other confirmed verdict, and a post-fault `eventually_available` miss (the cluster passed its initial ready check, a nemesis fault ran, and the quiet-window threshold was missed). An unmet `sometimes` check is also a `<failure>`. It is emitted only when it is unmet. It does not change the seed verdicts; it adds `<testcase name="sometimes-<name>">`, and `tests` counts that case. An inconclusive trial is an `<error>`: `UNAVAILABLE` without that post-fault recovery context, `UNKNOWN` (including a pre-fault startup `nodes_not_ready`, where the cluster never became ready before a fault ran, and `porcupine_timeout`), a vacuous `FAIL` (`bank_no_transfers` or `no_acknowledged_writes`), `all_nodes_ready` when the cluster never passed its initial ready check, and an empty verdict (`harness`). A replay that matches a correctness verdict is a passing testcase even when that verdict is not `PASS`. A replay whose trial is inconclusive is an `<error>` even when the saved bundle matches. For `-replay-bundle`, the process exit code is still the match result (`0` or `1`).
 
@@ -101,6 +101,47 @@ With `-strict-exit`, a live sweep uses the classes above:
 | `correctness_fail` = 0 and `inconclusive` = 0 | `0` |
 
 An unmet `sometimes` check still exits `1` in both modes. `-strict-exit` with `-replay-bundle`, `-shrink-bundle`, or `-self-check` prints an error on stderr and exits `2` before any trial or control runs. `-strict-exit` is allowed with `-control` and with a scenario's pre-seed controls; a broken one still exits `3`.
+
+## `known_bugs` (additive, v1.2.0)
+
+`known_bugs` is an optional top-level list. With no entries, or with `-no-known-bugs`, exit codes, `-json`, and `-junit-xml` match a run that has no known bugs. Field meaning for authors is in `skills/fuss/CONFIG.md`.
+
+```yaml
+known_bugs:
+  - name: liftbridge-empty-state-panic
+    issue: https://github.com/liftbridge-io/liftbridge/issues/569
+    verdict: FAIL
+    property: all_nodes_ready
+    reason_regex: "all_nodes_ready"
+    log_regex: "panic: failed to start Raft node: nats: invalid subject"
+```
+
+Load rejects the file (stderr, empty stdout, exit `2`) before any node starts when:
+
+- `name` is missing, blank, or duplicated, or is not a token of letters, digits, `_`, `.`, and `-`.
+- `issue` is missing, blank, or contains whitespace. A URL or an issue reference such as `#569` is accepted.
+- `verdict` or `property`, when set, is blank after trimming or is not a known value for the scenario. `verdict` accepts `NONLINEARIZABLE`, `LOST WRITE`, `FAIL`, `UNAVAILABLE`, or a custom non-`PASS`/non-`UNKNOWN` verdict declared in the scenario's check or `properties.always` rules (`PASS`, `UNKNOWN`, `porcupine_timeout`, and undeclared values fail at load with exit `2`). `property` accepts built-in check reasons and property names (`nonlinearizable`, `lost_write`, `eventually_available`, `all_nodes_ready`, `bank_conservation`, `bank_negative`, `bank_agreement`, `porcupine`, `set`, `bank`, `rules`) or a `properties.always`/`properties.eventually` name declared in the scenario; undeclared values fail at load with exit `2`.
+- Both `reason_regex` and `log_regex` are empty. An entry cannot match on `verdict` or `property` alone.
+- `reason_regex` or `log_regex` does not compile. An unknown key is the same strict-YAML setup error as any other unknown field.
+
+Matching runs only on a live sweep, and only after `ClassifyTrial` returns a correctness failure. A `PASS` trial and an inconclusive trial are never rewritten. `-no-known-bugs` skips matching without editing the YAML. Rules are tried in order. The first rule whose every non-empty constraint matches wins:
+
+- `verdict` equals the trial verdict.
+- `property` equals the check reason, or the name of a failed `always` or `eventually` property.
+- `reason_regex` matches the checker summary, the check reason, problem text, captured check values, or a failed property name.
+- `log_regex` matches one line of `node_<id>.log`, `coordinator.log`, or `coordinator/coordinator.log` in the trial directory. `target.log` is not scanned. A line longer than 1 MiB is skipped and the next line is read.
+
+A match is `ClassKnownFail`. The trial verdict in `-json` stays the real verdict. The trial object adds `known_bug` and `known_bug_issue`. `-save-failed-bundle` and `-save-bundle` still save the bundle and add those two keys to `bundle.json`. `-auto-shrink` selects only `ClassCorrectnessFail`, so a matched trial is not shrunk.
+
+`correctness_fail` and `inconclusive` count unmatched trials only. `fail` is their sum. On a live sweep with at least one `known_bugs` entry and without `-no-known-bugs`, the summary also has integer `known_fail` (`0` when nothing matched) and `known_bug_hits`, an object of every configured rule name to its match count, including `0`. Those two keys are omitted when matching is off, including `-no-known-bugs` and replay. `pass` + `fail` + `known_fail` equals `seeds` when the keys are present.
+
+Exit precedence for a live sweep is `130`/`143`, then `2`, then `3`, then `1`, then `4`, then `0`. Code `1` is an unmatched correctness failure, an unmet `sometimes` check, or any inconclusive trial when `-strict-exit` is off. Code `4` is `-strict-exit` with `correctness_fail` = 0 and `inconclusive` ≥ 1. Code `0` is every trial `PASS` or `ClassKnownFail`, with every `sometimes` check met. Replay and shrink exit codes are unchanged: they compare the saved verdict and do not reclassify.
+
+`-no-known-bugs` with `-replay-bundle`, `-shrink-bundle`, or `-self-check` (including the default self-check when no target is set) prints the error on stderr, writes nothing to stdout, and exits `2`.
+
+`-junit-xml` renders `ClassKnownFail` as `<skipped message="known bug: <name> (<issue>)"/>` inside the testcase, with no `<failure>` and no `<error>`. The `<testsuite>` and `<testsuites>` `skipped` counts include that trial. A replay report does not use `<skipped>` for this; a matched replay of a correctness verdict stays a passing testcase.
+
+`fuss explain` reads `known_bug` and `known_bug_issue` from `bundle.json`. Older bundles omit them. Text prints `known_bug: <name> (<issue>)` in the header (omitting ` (<issue>)` when `known_bug_issue` is empty). Markdown adds `- **Known bug:** <name> (<issue>)` to the metadata bullets (with the same guard). JSON adds the two fields, omitted when empty.
 
 ## `topology.crash_fs_io_mode` (additive, v1.1.0)
 

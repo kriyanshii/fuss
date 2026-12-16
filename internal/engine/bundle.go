@@ -40,10 +40,10 @@ var exportEDNPath string
 // replayBundle is the portable record of one seeded run.
 // format 1. scenario.yaml sits next to bundle.json.
 type replayBundle struct {
-	Format         int            `json:"format"`
-	FussRevision   string         `json:"fuss_revision"`
-	Target         bundleTarget   `json:"target"`
-	Seed           int64          `json:"seed"`
+	Format              int            `json:"format"`
+	FussRevision        string         `json:"fuss_revision"`
+	Target              bundleTarget   `json:"target"`
+	Seed                int64          `json:"seed"`
 	Scenario            string         `json:"scenario"`
 	ScenarioSHA256      string         `json:"scenario_sha256"`
 	NemesisEventsSHA256 string         `json:"nemesis_events_sha256,omitempty"`
@@ -55,6 +55,8 @@ type replayBundle struct {
 	Minimized           bool           `json:"minimized,omitempty"`
 	NoKill              bool           `json:"no_kill,omitempty"`
 	CheckReason         string         `json:"check_reason,omitempty"`
+	KnownBug            string         `json:"known_bug,omitempty"`
+	KnownBugIssue       string         `json:"known_bug_issue,omitempty"`
 	Evidence            bundleEvidence `json:"evidence,omitzero"`
 }
 
@@ -130,6 +132,8 @@ type replayFacts struct {
 	Minimized      bool
 	NoKill         bool
 	CheckReason    string
+	KnownBug       string
+	KnownBugIssue  string
 	Ack            bundleAck
 	Cut            bundleCut
 	Read           bundleRead
@@ -449,14 +453,16 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 			N:        1,
 			Scenario: "scenario.yaml",
 		},
-		Ack:         facts.Ack,
-		Cut:         facts.Cut,
-		Read:        facts.Read,
-		Verdict:     facts.Verdict,
-		Minimized:   facts.Minimized,
-		NoKill:      facts.NoKill,
-		CheckReason: facts.CheckReason,
-		Evidence:    bundleEvidence{Topology: facts.Topology},
+		Ack:           facts.Ack,
+		Cut:           facts.Cut,
+		Read:          facts.Read,
+		Verdict:       facts.Verdict,
+		Minimized:     facts.Minimized,
+		NoKill:        facts.NoKill,
+		CheckReason:   facts.CheckReason,
+		KnownBug:      facts.KnownBug,
+		KnownBugIssue: facts.KnownBugIssue,
+		Evidence:      bundleEvidence{Topology: facts.Topology},
 	}
 	body, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {

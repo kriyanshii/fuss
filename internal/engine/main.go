@@ -31,6 +31,9 @@ const (
 // strictExitModeError rejects -strict-exit outside a live sweep.
 const strictExitModeError = "fuss: -strict-exit is only supported for live sweeps (not -replay-bundle, -shrink-bundle, or -self-check)"
 
+// noKnownBugsModeError rejects -no-known-bugs outside a live sweep.
+const noKnownBugsModeError = "fuss: -no-known-bugs is only supported for live sweeps (not -replay-bundle, -shrink-bundle, or -self-check)"
+
 // BuildVersion is printed by -version. package main copies the GoReleaser
 // ldflags value into it. Local builds and tests keep dev.
 var BuildVersion = "dev"
@@ -66,6 +69,7 @@ func Main(args []string) int {
 	shape := fs.String("dag", "", "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	jsonFlag := fs.Bool("json", false, "print one JSON line per trial, control and summary instead of human output")
 	strictExit := fs.Bool("strict-exit", false, "exit 4 when every non-PASS trial is inconclusive; a correctness failure still exits 1")
+	noKnownBugs := fs.Bool("no-known-bugs", false, "do not match known_bugs; a matching trial stays a correctness failure")
 	junitXML := fs.String("junit-xml", "", "write a JUnit XML report to this path; stdout and -json stay unchanged")
 	target := fs.String("target", "", "path to the target binary to test; empty uses default from PATH")
 	replay := fs.Int("replay", 1, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
@@ -113,7 +117,11 @@ func Main(args []string) int {
 		fmt.Fprintln(os.Stderr, strictExitModeError)
 		return exitSetup
 	}
-	options := runOptions{jobs: *jobs, autoShrink: *autoShrink, shrinkAttempts: *shrinkAttempts, strictExit: *strictExit}
+	if *noKnownBugs && (*replayBundlePath != "" || *shrinkBundle != "") {
+		fmt.Fprintln(os.Stderr, noKnownBugsModeError)
+		return exitSetup
+	}
+	options := runOptions{jobs: *jobs, autoShrink: *autoShrink, shrinkAttempts: *shrinkAttempts, strictExit: *strictExit, noKnownBugs: *noKnownBugs}
 
 	if err := validateBundleFlags(*saveBundle, *saveFailedBundle, *replayBundlePath, *shrinkBundle, *n); err != nil {
 		fatal(err)
@@ -172,6 +180,10 @@ func Main(args []string) int {
 		}
 		if *strictExit {
 			fmt.Fprintln(os.Stderr, strictExitModeError)
+			return exitSetup
+		}
+		if *noKnownBugs {
+			fmt.Fprintln(os.Stderr, noKnownBugsModeError)
 			return exitSetup
 		}
 	case "zombie", "stranded":
@@ -333,6 +345,7 @@ type runOptions struct {
 	autoShrink     bool
 	shrinkAttempts int
 	strictExit     bool
+	noKnownBugs    bool
 }
 
 func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bool, control string, opts ...runOptions) int {
@@ -423,16 +436,29 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 
 func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string, seed int64, n int, doKill bool, tallies []propertyTally, options runOptions) int {
 	calibration := !doKill
+	passed := 0
 	failed := 0
 	correctness := 0
 	inconclusive := 0
+	known := 0
 	acks := 0
+	rules := liveKnownBugs(adapter, options.noKnownBugs, bundleRun.want != nil)
+	var knownHits map[string]int
+	if len(rules) > 0 {
+		knownHits = make(map[string]int, len(rules))
+		for _, rule := range rules {
+			knownHits[rule.Name] = 0
+		}
+	}
 	var failedBundles []string
 	var shrinkSeed int64
 	var shrinkResult *adapterTrialResult
 	var junitCases []junitTrial
 	err := runTrials(ctx, adapter, bin, seed, n, options.jobs, doKill, func(s int64, result *adapterTrialResult) error {
-		if options.autoShrink && shrinkResult == nil && correctnessFailure(result) {
+		class, matched := classifyKnown(result, rules)
+		// correctnessFailure is ClassCorrectnessFail only. A matched trial is
+		// ClassKnownFail, so -auto-shrink does not select it.
+		if options.autoShrink && shrinkResult == nil && class == ClassCorrectnessFail && correctnessFailure(result) {
 			shrinkSeed, shrinkResult = s, result
 		}
 		failedDest := failedBundleSeedDir(bundleRun.failedDir, s, result.verdict)
@@ -440,10 +466,19 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		if bundlePath == "" {
 			bundlePath = bundleRun.saveDir
 		}
-		junitCases = append(junitCases, junitTrialFrom(s, result, bundlePath))
+		jt := junitTrialFrom(s, result, bundlePath)
+		if matched.Name != "" {
+			jt.KnownBug = matched.Name
+			jt.KnownBugIssue = matched.Issue
+		}
+		junitCases = append(junitCases, jt)
 		var facts replayFacts
 		if bundleRun.saveDir != "" || bundleRun.want != nil || exportEDNPath != "" || failedDest != "" {
 			facts = collectReplayFacts(result, bin)
+			if matched.Name != "" {
+				facts.KnownBug = matched.Name
+				facts.KnownBugIssue = matched.Issue
+			}
 			if bundleRun.want != nil {
 				got := facts
 				bundleRun.got = &got
@@ -456,14 +491,20 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		}
 		acks += result.acks
 		observeProperties(tallies, result.properties)
-		switch ClassifyTrial(factsFromResult(result)) {
+		switch class {
+		case ClassPass:
+			passed++
 		case ClassCorrectnessFail:
 			correctness++
+			failed++
 		case ClassInconclusive:
 			inconclusive++
-		}
-		if result.verdict != "PASS" {
 			failed++
+		case ClassKnownFail:
+			known++
+			if knownHits != nil {
+				knownHits[matched.Name]++
+			}
 		}
 
 		say("seed=%d %s phase=%s killed=%v status=%s delay=%v took=%v\n",
@@ -522,6 +563,10 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		if strings.HasPrefix(result.reason, "bank_") {
 			record["reason"] = result.reason
 		}
+		if matched.Name != "" {
+			record["known_bug"] = matched.Name
+			record["known_bug_issue"] = matched.Issue
+		}
 		emit(record)
 
 		if bundleRun.saveDir != "" {
@@ -573,7 +618,7 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		return exitFail
 	}
 
-	say("%d/%d PASS\n", n-failed, n)
+	say("%d/%d PASS\n", passed, n)
 	if len(tallies) > 0 {
 		sayln(formatPropertySummary(tallies, calibration))
 	}
@@ -584,11 +629,15 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		"type":             "summary",
 		"mode":             adapter.Name(),
 		"seeds":            n,
-		"pass":             n - failed,
+		"pass":             passed,
 		"fail":             failed,
 		"correctness_fail": correctness,
 		"inconclusive":     inconclusive,
 		"acks":             acks,
+	}
+	if knownHits != nil {
+		summary["known_fail"] = known
+		summary["known_bug_hits"] = knownHits
 	}
 	if props := propertySummaries(tallies, calibration); len(props) > 0 {
 		summary["properties"] = props
@@ -932,6 +981,8 @@ func determinePhase(at AdapterTrial) string {
 
 // correctnessFailure is the auto-shrink predicate. It uses ClassifyTrial so
 // auto-shrink, JUnit, the summary counts, and -strict-exit agree.
+// ClassKnownFail is not ClassCorrectnessFail, so a matched known bug is
+// not selected.
 func correctnessFailure(result *adapterTrialResult) bool {
 	return ClassifyTrial(factsFromResult(result)) == ClassCorrectnessFail
 }

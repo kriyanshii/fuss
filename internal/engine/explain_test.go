@@ -13,6 +13,78 @@ import (
 	"github.com/kriyanshii/fuss/history"
 )
 
+func TestExplainKnownBugMetadata(t *testing.T) {
+	const (
+		name  = "liftbridge-empty-state-panic"
+		issue = "https://github.com/liftbridge-io/liftbridge/issues/569"
+	)
+	dir := saveExplainBundle(t, 4, "liftbridge", replayFacts{
+		Verdict:        "FAIL",
+		CheckReason:    "all_nodes_ready",
+		FailureSummary: "all_nodes_ready: 1/1 nodes not ready: node_0\n",
+		KnownBug:       name,
+		KnownBugIssue:  issue,
+	})
+	exp, err := ExplainBundle(dir, ExplainOptions{NoLogs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp.KnownBug != name || exp.KnownBugIssue != issue {
+		t.Fatalf("explanation %+v", exp)
+	}
+	text := formatAll(t, exp)
+	want := "known_bug: " + name + " (" + issue + ")"
+	md := "- **Known bug:** " + name + " (" + issue + ")"
+	if !strings.Contains(text.text, want) || !strings.Contains(text.md, md) {
+		t.Fatalf("text:\n%s\nmd:\n%s", text.text, text.md)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(text.json), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc["known_bug"] != name || doc["known_bug_issue"] != issue {
+		t.Fatalf("json %+v", doc)
+	}
+
+	legacy := saveExplainBundle(t, 4, "liftbridge", replayFacts{
+		Verdict:        "FAIL",
+		CheckReason:    "all_nodes_ready",
+		FailureSummary: "all_nodes_ready: 1/1 nodes not ready: node_0\n",
+	})
+	old, err := ExplainBundle(legacy, ExplainOptions{NoLogs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.KnownBug != "" || old.KnownBugIssue != "" {
+		t.Fatalf("legacy %+v", old)
+	}
+	plain := formatAll(t, old)
+	if strings.Contains(plain.text, "known_bug:") || strings.Contains(plain.md, "Known bug:") || strings.Contains(plain.json, "known_bug") {
+		t.Fatalf("legacy formats leaked known_bug\n%s\n%s\n%s", plain.text, plain.md, plain.json)
+	}
+
+	noIssueDir := saveExplainBundle(t, 4, "liftbridge", replayFacts{
+		Verdict:        "FAIL",
+		CheckReason:    "all_nodes_ready",
+		FailureSummary: "all_nodes_ready: 1/1 nodes not ready: node_0\n",
+		KnownBug:       name,
+	})
+	noIssue, err := ExplainBundle(noIssueDir, ExplainOptions{NoLogs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noIssue.KnownBug != name || noIssue.KnownBugIssue != "" {
+		t.Fatalf("noIssue %+v", noIssue)
+	}
+	noIssueOut := formatAll(t, noIssue)
+	if !strings.Contains(noIssueOut.text, "known_bug: "+name+"\n") || strings.Contains(noIssueOut.text, "()") {
+		t.Fatalf("noIssue text:\n%s", noIssueOut.text)
+	}
+	if !strings.Contains(noIssueOut.md, "- **Known bug:** "+name+"\n") || strings.Contains(noIssueOut.md, "()") {
+		t.Fatalf("noIssue md:\n%s", noIssueOut.md)
+	}
+}
+
 func TestExplainNonlinearizableFormats(t *testing.T) {
 	const (
 		oldReturn = int64(200_000_000)

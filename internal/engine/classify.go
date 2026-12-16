@@ -1,7 +1,18 @@
 package engine
 
+import (
+	"bufio"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
 // TrialClass is the shared class of one trial. -junit-xml, the -json
-// summary counts, and -strict-exit all call ClassifyTrial.
+// summary counts, and -strict-exit all call ClassifyTrial. Known-bug
+// matching runs only after that, and only on ClassCorrectnessFail.
 type TrialClass int
 
 const (
@@ -13,7 +24,32 @@ const (
 	// ClassInconclusive means the engine could not decide.
 	// -junit-xml emits an <error>. -strict-exit exits 4 when this is the only non-PASS class.
 	ClassInconclusive
+	// ClassKnownFail is a ClassCorrectnessFail that matched a known_bugs entry.
+	// It is not a correctness failure and not inconclusive. -junit-xml emits
+	// <skipped>. -auto-shrink skips it because correctnessFailure requires
+	// ClassCorrectnessFail.
+	ClassKnownFail
 )
+
+// knownBug is one validated known_bugs entry. Reason or Log is non-nil.
+type knownBug struct {
+	Name     string
+	Issue    string
+	Verdict  string
+	Property string
+	Reason   *regexp.Regexp
+	Log      *regexp.Regexp
+}
+
+// knownBugMatch is the first known_bugs entry that matched a trial.
+type knownBugMatch struct {
+	Name  string
+	Issue string
+}
+
+// knownBugLogLineMax is the longest log line log_regex will read.
+// A longer line is skipped and scanning continues at the next line.
+const knownBugLogLineMax = 1 << 20
 
 // TrialFacts is the trial state ClassifyTrial reads.
 type TrialFacts struct {
@@ -114,6 +150,192 @@ func trialFacts(tr junitTrial) TrialFacts {
 		Reason:       tr.Reason,
 		StartedReady: tr.StartedReady,
 		FaultsRan:    tr.FaultsRan,
+	}
+}
+
+// liveKnownBugs is the rule list for a live sweep. Replay, -no-known-bugs,
+// a non-YAML adapter, and a scenario with no entries all return nil so the
+// summary and JUnit stay identical to a run without known_bugs.
+func liveKnownBugs(adapter Adapter, disabled, replay bool) []knownBug {
+	if disabled || replay || adapter == nil {
+		return nil
+	}
+	y, ok := adapter.(*YAMLAdapter)
+	if !ok || len(y.knownBugs) == 0 {
+		return nil
+	}
+	return y.knownBugs
+}
+
+// classifyKnown classifies one trial and, only when that class is
+// ClassCorrectnessFail, applies known_bugs in declaration order.
+// ClassPass and ClassInconclusive are never rewritten.
+func classifyKnown(result *adapterTrialResult, rules []knownBug) (TrialClass, knownBugMatch) {
+	class := ClassifyTrial(factsFromResult(result))
+	if class != ClassCorrectnessFail || len(rules) == 0 || result == nil {
+		return class, knownBugMatch{}
+	}
+	if match, ok := matchKnownBug(rules, result); ok {
+		return ClassKnownFail, match
+	}
+	return class, knownBugMatch{}
+}
+
+// matchKnownBug returns the first rule whose every non-empty constraint
+// matches. A rule with neither regex is ignored.
+func matchKnownBug(rules []knownBug, result *adapterTrialResult) (knownBugMatch, bool) {
+	if result == nil {
+		return knownBugMatch{}, false
+	}
+	detail := knownBugDetail(result)
+	for i := range rules {
+		if knownBugRuleMatches(&rules[i], result, detail) {
+			return knownBugMatch{Name: rules[i].Name, Issue: rules[i].Issue}, true
+		}
+	}
+	return knownBugMatch{}, false
+}
+
+func knownBugRuleMatches(rule *knownBug, result *adapterTrialResult, detail string) bool {
+	if rule == nil || (rule.Reason == nil && rule.Log == nil) {
+		return false
+	}
+	if rule.Verdict != "" && result.verdict != rule.Verdict {
+		return false
+	}
+	if rule.Property != "" && !knownBugPropertyMatches(rule.Property, result) {
+		return false
+	}
+	if rule.Reason != nil && !rule.Reason.MatchString(detail) {
+		return false
+	}
+	if rule.Log != nil && !knownBugLogMatch(result.dir, rule.Log) {
+		return false
+	}
+	return true
+}
+
+// knownBugPropertyMatches is an exact match on the check reason or on a
+// failed always/eventually property name.
+func knownBugPropertyMatches(property string, result *adapterTrialResult) bool {
+	if result.reason == property {
+		return true
+	}
+	for _, prop := range result.properties {
+		if prop.Name == property && !prop.Hit && prop.Kind != "sometimes" {
+			return true
+		}
+	}
+	return false
+}
+
+// knownBugDetail is the text reason_regex searches: the checker summary,
+// the check reason, problem text, captured check values, and failed
+// property names.
+func knownBugDetail(result *adapterTrialResult) string {
+	var b strings.Builder
+	writeKnownBugDetail(&b, result.summary)
+	writeKnownBugDetail(&b, result.reason)
+	for _, p := range result.problems {
+		if p != nil {
+			writeKnownBugDetail(&b, p.Error())
+		}
+	}
+	if len(result.check) > 0 {
+		keys := make([]string, 0, len(result.check))
+		for k := range result.check {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			writeKnownBugDetail(&b, fmt.Sprint(result.check[k]))
+		}
+	}
+	for _, prop := range result.properties {
+		if prop.Hit || prop.Kind == "sometimes" {
+			continue
+		}
+		writeKnownBugDetail(&b, prop.Name)
+	}
+	return b.String()
+}
+
+func writeKnownBugDetail(b *strings.Builder, s string) {
+	if s == "" {
+		return
+	}
+	b.WriteString(s)
+	if !strings.HasSuffix(s, "\n") {
+		b.WriteByte('\n')
+	}
+}
+
+// knownBugLogMatch reports whether re matches a line of a node log or a
+// coordinator log. Lines longer than knownBugLogLineMax are skipped.
+func knownBugLogMatch(dir string, re *regexp.Regexp) bool {
+	if re == nil {
+		return false
+	}
+	for _, path := range knownBugLogFiles(dir) {
+		if knownBugFileMatch(path, re) {
+			return true
+		}
+	}
+	return false
+}
+
+// knownBugLogFiles is node_<id>.log in the trial directory, sorted by id,
+// then coordinator.log and coordinator/coordinator.log when those files exist.
+// target.log is not scanned.
+func knownBugLogFiles(dir string) []string {
+	if dir == "" {
+		return nil
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "node_*.log"))
+	if err != nil {
+		matches = nil
+	}
+	nodes := make([]string, 0, len(matches))
+	for _, p := range matches {
+		if _, ok := nodeLogID(filepath.Base(p)); ok {
+			nodes = append(nodes, p)
+		}
+	}
+	sort.Slice(nodes, func(i, j int) bool {
+		idi, _ := nodeLogID(filepath.Base(nodes[i]))
+		idj, _ := nodeLogID(filepath.Base(nodes[j]))
+		if idi != idj {
+			return idi < idj
+		}
+		return nodes[i] < nodes[j]
+	})
+	out := append([]string(nil), nodes...)
+	for _, rel := range []string{"coordinator.log", filepath.Join("coordinator", "coordinator.log")} {
+		p := filepath.Join(dir, rel)
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func knownBugFileMatch(path string, re *regexp.Regexp) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	r := bufio.NewReaderSize(f, 64*1024)
+	for {
+		raw, tooLong, readErr := readLogLine(r, knownBugLogLineMax)
+		if !tooLong && raw != "" && re.MatchString(raw) {
+			return true
+		}
+		if readErr != nil {
+			return false
+		}
 	}
 }
 

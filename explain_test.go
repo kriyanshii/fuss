@@ -108,6 +108,63 @@ func TestExplainFailReadySetAndLegacy(t *testing.T) {
 	}
 }
 
+func TestExplainKnownBugBanner(t *testing.T) {
+	const (
+		name  = "liftbridge-empty-state-panic"
+		issue = "https://github.com/liftbridge-io/liftbridge/issues/569"
+		want  = "known_bug: " + name + " (" + issue + ")"
+		md    = "- **Known bug:** " + name + " (" + issue + ")"
+	)
+	dir := writeCLIBundle(t, cliBundle{
+		verdict:       "FAIL",
+		reason:        "all_nodes_ready",
+		seed:          4,
+		target:        "liftbridge",
+		summary:       "all_nodes_ready: 1/1 nodes not ready: node_0\n",
+		knownBug:      name,
+		knownBugIssue: issue,
+	})
+	code, stdout, stderr := runExplainCapture(t, []string{dir})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, want) || !strings.Contains(stdout, "verdict: FAIL") {
+		t.Fatalf("text exit %d stderr %q\n%s", code, stderr, stdout)
+	}
+	code, stdout, stderr = runExplainCapture(t, []string{"--format", "md", dir})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, md) || !strings.Contains(stdout, "- **Reason:** all_nodes_ready") {
+		t.Fatalf("md exit %d stderr %q\n%s", code, stderr, stdout)
+	}
+	code, stdout, stderr = runExplainCapture(t, []string{"--format", "json", dir})
+	if code != 0 || stderr != "" {
+		t.Fatalf("json exit %d stderr %q\n%s", code, stderr, stdout)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(stdout), &doc); err != nil {
+		t.Fatalf("json: %v\n%s", err, stdout)
+	}
+	if doc["known_bug"] != name || doc["known_bug_issue"] != issue {
+		t.Fatalf("json known bug %+v", doc)
+	}
+
+	legacy := writeCLIBundle(t, cliBundle{
+		verdict: "FAIL",
+		reason:  "all_nodes_ready",
+		seed:    4,
+		target:  "liftbridge",
+		summary: "all_nodes_ready: 1/1 nodes not ready: node_0\n",
+	})
+	code, stdout, stderr = runExplainCapture(t, []string{legacy})
+	if code != 0 || stderr != "" || strings.Contains(stdout, "known_bug:") {
+		t.Fatalf("legacy text exit %d stderr %q\n%s", code, stderr, stdout)
+	}
+	code, stdout, stderr = runExplainCapture(t, []string{"--format", "md", legacy})
+	if code != 0 || stderr != "" || strings.Contains(stdout, "Known bug:") {
+		t.Fatalf("legacy md exit %d stderr %q\n%s", code, stderr, stdout)
+	}
+	code, stdout, stderr = runExplainCapture(t, []string{"--format", "json", legacy})
+	if code != 0 || stderr != "" || strings.Contains(stdout, "known_bug") {
+		t.Fatalf("legacy json exit %d stderr %q\n%s", code, stderr, stdout)
+	}
+}
+
 func TestExplainCLIErrors(t *testing.T) {
 	code, stdout, stderr := runExplainCapture(t, nil)
 	if code != 2 || stdout != "" || !strings.Contains(stderr, "missing bundle directory") {
@@ -242,6 +299,8 @@ type cliBundle struct {
 	logs          map[string]string
 	legacy        bool
 	tamperNemesis bool
+	knownBug      string
+	knownBugIssue string
 }
 
 func writeCLIBundle(t *testing.T, spec cliBundle) string {
@@ -291,6 +350,10 @@ func writeCLIBundle(t *testing.T, spec cliBundle) string {
 	}
 	if spec.reason != "" {
 		doc["check_reason"] = spec.reason
+	}
+	if spec.knownBug != "" {
+		doc["known_bug"] = spec.knownBug
+		doc["known_bug_issue"] = spec.knownBugIssue
 	}
 	if len(spec.topology) > 0 {
 		doc["evidence"] = map[string]any{"topology": spec.topology}

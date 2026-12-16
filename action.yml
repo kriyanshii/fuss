@@ -115,12 +115,17 @@ runs:
         echo "downloaded verified prebuilt fuss (${archive})"
         echo "downloaded=true" >> "$GITHUB_OUTPUT"
 
+    - id: action-paths
+      if: steps.download.outputs.downloaded != 'true'
+      shell: bash
+      run: echo "go_sum=$(cd "${{ github.action_path }}" && pwd)/go.sum" >> "$GITHUB_OUTPUT"
+
     - name: Set up Go (fallback)
       if: steps.download.outputs.downloaded != 'true'
       uses: actions/setup-go@v5
       with:
         go-version-file: ${{ github.action_path }}/go.mod
-        cache-dependency-path: ${{ github.action_path }}/go.sum
+        cache-dependency-path: ${{ steps.action-paths.outputs.go_sum }}
 
     - name: Build fuss (fallback)
       if: steps.download.outputs.downloaded != 'true'

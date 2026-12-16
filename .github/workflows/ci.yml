@@ -189,3 +189,15 @@ jobs:
           exit 1
         fi
         python3 scripts/assert_planted_bundle.py repkv-power-cut.json "LOST WRITE" 1 repkv-power-cut-bundle/seed-1 power_cut
+
+  docker:
+    name: Docker
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Build native image
+      run: docker build -t fuss:ci .

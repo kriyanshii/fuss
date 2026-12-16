@@ -23,6 +23,7 @@ func TestInitDefaultAndRaftParse(t *testing.T) {
 	if strings.Contains(stdout, "all_nodes_ready:") {
 		t.Fatalf("kv starter must not set all_nodes_ready:\n%s", stdout)
 	}
+	assertInflightCommented(t, stdout)
 	loadInitYAML(t, stdout)
 	assertStart(t, stdout, "./my-server")
 
@@ -36,6 +37,7 @@ func TestInitDefaultAndRaftParse(t *testing.T) {
 	if !strings.Contains(stdout, "eventually:") || !strings.Contains(stdout, "sometimes:") {
 		t.Fatalf("raft starter missing properties:\n%s", stdout)
 	}
+	assertInflightCommented(t, stdout)
 	loadInitYAML(t, stdout)
 	assertStart(t, stdout, "/tmp/my server")
 }
@@ -150,6 +152,85 @@ func loadInitYAML(t *testing.T, body string) {
 	if _, err := engine.LoadYAMLTarget(path); err != nil {
 		t.Fatalf("LoadYAMLTarget: %v\n%s", err, body)
 	}
+}
+
+func assertInflightCommented(t *testing.T, body string) {
+	t.Helper()
+	found := false
+	for _, line := range strings.Split(body, "\n") {
+		trim := strings.TrimSpace(line)
+		if !strings.Contains(trim, "fault_during_inflight") {
+			continue
+		}
+		found = true
+		if !strings.HasPrefix(trim, "#") {
+			t.Fatalf("fault_during_inflight must stay commented:\n%s", body)
+		}
+	}
+	if !found {
+		t.Fatalf("starter dropped fault_during_inflight:\n%s", body)
+	}
+}
+
+func TestRootRejectsUnknownPositionals(t *testing.T) {
+	for _, arg := range []string{"int", "expalin"} {
+		code, stdout, stderr := runMainCapture(t, arg)
+		if code != 2 || stdout != "" || !strings.Contains(stderr, arg) || !strings.Contains(stderr, "init") || !strings.Contains(stderr, "explain") || !strings.Contains(stderr, "shrink") {
+			t.Fatalf("%s exit %d stdout %q stderr %q", arg, code, stdout, stderr)
+		}
+	}
+	code, stdout, stderr := runMainCapture(t, "-version", "extra")
+	if code != 2 || stdout != "" || !strings.Contains(stderr, "extra") {
+		t.Fatalf("flag plus positional exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+
+	code, stdout, stderr = runMainCapture(t, "init", "--binary", "./my-server")
+	if code != 0 || stderr != "" || !strings.Contains(stdout, "porcupine: true") {
+		t.Fatalf("init exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	code, stdout, stderr = runMainCapture(t, "explain", "-h")
+	if code != 0 || stdout != "" || !strings.Contains(stderr, "fuss explain") {
+		t.Fatalf("explain -h exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	code, stdout, stderr = runMainCapture(t, "shrink")
+	if code != 2 || stdout != "" || !strings.Contains(stderr, "usage: fuss shrink") || strings.Contains(stderr, "unexpected argument") {
+		t.Fatalf("shrink exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+	code, stdout, stderr = runMainCapture(t, "-version")
+	if code != 0 || strings.TrimSpace(stdout) == "" || stderr != "" {
+		t.Fatalf("-version exit %d stdout %q stderr %q", code, stdout, stderr)
+	}
+}
+
+func runMainCapture(t *testing.T, args ...string) (int, string, string) {
+	t.Helper()
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldArgs, oldExit := os.Args, exitProcess
+	oldOut, oldErr := os.Stdout, os.Stderr
+	os.Args = append([]string{"fuss"}, args...)
+	os.Stdout, os.Stderr = outW, errW
+	code := -1
+	exitProcess = func(status int) { code = status }
+	main()
+	outW.Close()
+	errW.Close()
+	os.Args, exitProcess = oldArgs, oldExit
+	os.Stdout, os.Stderr = oldOut, oldErr
+	var outBuf, errBuf bytes.Buffer
+	if _, err := io.Copy(&outBuf, outR); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(&errBuf, errR); err != nil {
+		t.Fatal(err)
+	}
+	return code, outBuf.String(), errBuf.String()
 }
 
 func assertStart(t *testing.T, body, want string) {

@@ -1,7 +1,7 @@
 // Command fuss runs seeded, zero-root fault injection against an unmodified
 // program and checks the history with Porcupine.
 //
-//	go install github.com/kriyanshii/fuss@v1.1.0
+//	go install github.com/kriyanshii/fuss@v1.1.2
 //	fuss init [--template kv|raft] [--binary path] [-o path]
 //	fuss explain [--format text|md|json] [--max-ops N] [--no-logs] <bundle-dir>
 //	fuss shrink <bundle-dir> [-out dir] [-attempts N] [-max-steps N]

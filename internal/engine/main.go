@@ -81,6 +81,10 @@ func Main(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return exitSetup
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "fuss: unexpected argument %q (subcommands: init, explain, shrink)\n", fs.Arg(0))
+		return exitSetup
+	}
 	junitXMLPath = *junitXML
 	junitReplayName = ""
 	if *replayBundlePath != "" {

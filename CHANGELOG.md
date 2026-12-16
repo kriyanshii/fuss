@@ -2,10 +2,12 @@
 
 Release notes moved from the README. The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](STABILITY.md).
 
-## Unreleased
+## v1.2.0 (2026-12-16)
 
-Behavior that already shipped, recorded here because the release notes omitted it:
-
+- **Trial classifier and `-strict-exit`:** `internal/engine/classify.go` classifies each trial once. `-strict-exit` exits `4` when every non-PASS trial is inconclusive and `1` when any trial is a correctness failure. Without the flag, a non-PASS trial still exits `1`. The `-json` `summary` line adds integer `correctness_fail` and `inconclusive` counts.
+- **`known_bugs`:** A scenario can name an upstream bug. Each entry needs `reason_regex` or `log_regex`, so a verdict alone cannot mask a failure, and the verdict and property are checked against the scenario. `-no-known-bugs` turns matching off. When matching is on, the summary adds `known_fail` and `known_bug_hits`. JUnit writes `<skipped>` for a match. `fuss explain` prints the known-bug name and issue.
+- **CLI and docs:** An unexpected root positional (for example `fuss int`) exits `2` and names the valid subcommands. `fuss explain` ranks log clues from generic severity signals, prefers lines near the fault window, and says when `history.jsonl` was not recorded. `fuss init` leaves `fault_during_inflight` commented out until a basic run passes. `docs/quickstart.md`, `skills/fuss/SKILL.md`, and `STABILITY.md` match the current exit codes, `exec_op` contract, and additive `bundle.json` compatibility rules.
+- **CI:** The Docker image build is checked in CI, and `action.yml` caches `go.sum` on a normalized path.
 - **`power_cut` with nothing dropped** (`182f78d`, 2026-12-15, included in v1.1.0 and later): a cut that finishes restarting at least one node counts as fired for `fault_action_fired`, `fault_during_inflight`, and post-fault recovery classification even when `dropped_files`, `dropped_dir_ops`, and `torn_files` are all zero. It counts only when `nodes_cut` is at least 1, the detail has no `error=`, and it is not `cut_incomplete=true`. A missing or zero `nodes_cut`, `cut_incomplete=true`, or an `error=` with no drops or tears does not count, so an unexercised cut cannot turn an `eventually_available` miss into a correctness failure.
 - **Default `crashfs` I/O mode** (`87200d3`, 2026-12-14, v1.1.0): omitting `topology.crash_fs_io_mode` selects `write_through` instead of the v1.0.0 direct-I/O mode. `direct` remains opt-in.
 

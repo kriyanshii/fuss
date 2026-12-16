@@ -158,7 +158,8 @@ Compare the results with your prediction and say plainly if it was wrong.
   which fault was active, and the log clues from that output. Exit 0 means
   the bundle was read, including when the verdict is not PASS. Exit 2 means
   the bundle did not load. That exit code is not a verdict. The verdict is
-  still the `-json` `verdict` field. Explain does not replace it.
+  still the `-json` `verdict` field. Explain does not replace it. To shorten
+  that bundle's nemesis schedule, run `fuss shrink <bundle-dir>`.
 - Make only claims a log shows. Every number must point to a Fuss JSON line
   or a count the person can rerun (for example a `grep -c` over the log).
   Count from the log; do not round or remember.

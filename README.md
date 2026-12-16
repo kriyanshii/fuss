@@ -23,21 +23,21 @@ How a checker can report a pass that the history does not support: [Three ways c
 Go 1.27.2+. Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
 
 ```bash
-go install github.com/kriyanshii/fuss@v1.1.2
+go install github.com/kriyanshii/fuss@v1.2.0
 fuss init --binary ./my-server > my.yaml
 fuss init --template raft --binary ./my-cluster > my.yaml
 ```
 
 ```bash
-docker run --rm --device /dev/fuse --cap-add SYS_ADMIN ghcr.io/kriyanshii/fuss:v1.1.2 -self-check
-docker run --rm ghcr.io/kriyanshii/fuss:v1.1.2 init --binary ./my-server > my.yaml
-docker run --rm ghcr.io/kriyanshii/fuss:v1.1.2 init --template raft --binary ./my-cluster > my.yaml
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN ghcr.io/kriyanshii/fuss:v1.2.0 -self-check
+docker run --rm ghcr.io/kriyanshii/fuss:v1.2.0 init --binary ./my-server > my.yaml
+docker run --rm ghcr.io/kriyanshii/fuss:v1.2.0 init --template raft --binary ./my-cluster > my.yaml
 ```
 
 The image is multi-arch (`linux/amd64`, `linux/arm64`) and bundles `fuss` with `fuse3`/`fusermount3` and `bash`, `curl`, `jq`, and `procps`. `--device /dev/fuse --cap-add SYS_ADMIN` is required only for `crashfs` `power_cut` scenarios, and lets macOS users run Linux `crashfs` power-cut tests inside Docker without native Linux FUSE.
 
 ```bash
-docker run --rm --device /dev/fuse --cap-add SYS_ADMIN -v "$PWD:/work" ghcr.io/kriyanshii/fuss:v1.1.2 -target-config /work/target.yaml -n 5 -junit-xml /work/report.xml
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN -v "$PWD:/work" ghcr.io/kriyanshii/fuss:v1.2.0 -target-config /work/target.yaml -n 5 -junit-xml /work/report.xml
 ```
 
 ## Scenario
@@ -290,7 +290,7 @@ The etcd fault is a symmetric isolate of whichever member acknowledged the write
 Go 1.27.2+.
 
 ```bash
-go install github.com/kriyanshii/fuss@v1.1.2
+go install github.com/kriyanshii/fuss@v1.2.0
 ```
 
 ```bash
@@ -332,10 +332,10 @@ Do not write into the target's data dir. Fuss does not. The demo server is
 
 ## In CI
 
-Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v1.1.2` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
+Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v1.2.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
 
 ```yaml
-    - uses: kriyanshii/fuss@v1.1.2
+    - uses: kriyanshii/fuss@v1.2.0
       with:
         config: path/to/your.yaml
         target: ./your-binary

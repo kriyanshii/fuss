@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kriyanshii/fuss/history"
 )
@@ -653,15 +654,10 @@ func TestExplainIllegalValueCannotHijackTimestamps(t *testing.T) {
 func TestExplainLogSignalsAndHugeLine(t *testing.T) {
 	ranks := []string{
 		"panic: boom",
-		"nats: invalid subject",
 		"2024-01-01T00:00:00Z [ERROR] core: sealed",
-		"initialized: false",
-		"HTTP 501",
 		"rpc error: code = Unavailable",
 		"fatal: disk",
 		"corrupt: block",
-		"unrecognized name",
-		"remote error: eof",
 		"level=error msg=x",
 	}
 	prev := -1
@@ -672,7 +668,16 @@ func TestExplainLogSignalsAndHugeLine(t *testing.T) {
 		}
 		prev = got
 	}
-	for _, line := range []string{"uncorrupted block", "non-fatal warning", "pre-corrupt check", "corruption check passed", "listening on port"} {
+	if logSignalRank("level=warn msg=y") != explainRankLevelWarn || logSignalRank("[WARN] late") != explainRankLevelWarn {
+		t.Fatal("warn rank drifted")
+	}
+	if logSignalRank("level=warn msg=y") <= logSignalRank("level=error msg=x") {
+		t.Fatal("warn outranks level=error")
+	}
+	for _, line := range []string{
+		"uncorrupted block", "non-fatal warning", "pre-corrupt check", "corruption check passed", "listening on port",
+		"nats: invalid subject", "initialized: false", "HTTP 501", "unrecognized name", "remote error: eof",
+	} {
 		if got := logSignalRank(line); got >= 0 {
 			t.Fatalf("%q rank %d, want no match", line, got)
 		}
@@ -690,7 +695,7 @@ func TestExplainLogSignalsAndHugeLine(t *testing.T) {
 	if _, err := f.Write(bytes.Repeat([]byte("A"), explainLogLineMax+8)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.WriteString("\npanic: survived\n[ERROR] openbao down\nHTTP 501\nrpc error: code = Unavailable\nuncorrupted\nnon-fatal: ignore\n"); err != nil {
+	if _, err := f.WriteString("\npanic: survived\n[ERROR] sealed\nHTTP 501\nrpc error: code = Unavailable\nuncorrupted\nnon-fatal: ignore\ninitialized: false\n"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.Close(); err != nil {
@@ -702,12 +707,12 @@ func TestExplainLogSignalsAndHugeLine(t *testing.T) {
 		blob.WriteByte('\n')
 	}
 	body := blob.String()
-	for _, want := range []string{"panic: survived", "[ERROR] openbao down", "HTTP 501", "rpc error: code = Unavailable"} {
+	for _, want := range []string{"panic: survived", "[ERROR] sealed", "rpc error: code = Unavailable"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("missing %q in:\n%s", want, body)
 		}
 	}
-	if strings.Contains(body, "uncorrupted") || strings.Contains(body, "non-fatal") || strings.Contains(body, "AAAA") {
+	if strings.Contains(body, "uncorrupted") || strings.Contains(body, "non-fatal") || strings.Contains(body, "AAAA") || strings.Contains(body, "HTTP 501") || strings.Contains(body, "initialized: false") {
 		t.Fatalf("kept a rejected line:\n%s", body)
 	}
 
@@ -724,7 +729,7 @@ func TestExplainLogSignalsAndHugeLine(t *testing.T) {
 	}
 	write("node_0.log", "uncorrupted\nnon-fatal: skip\nlevel=error msg=noisy\n")
 	write("node_1.log", "panic: from-node-1\n")
-	write("node_2.log", "[ERROR] openbao\ninitialized: false\n")
+	write("node_2.log", "[ERROR] sealed\ninitialized: false\n")
 	exp, err := ExplainBundle(bundle, ExplainOptions{})
 	if err != nil {
 		t.Fatal(err)
@@ -735,11 +740,96 @@ func TestExplainLogSignalsAndHugeLine(t *testing.T) {
 		clues.WriteByte('\n')
 	}
 	got := clues.String()
-	if !strings.Contains(got, "panic: from-node-1") || !strings.Contains(got, "[ERROR] openbao") {
+	if !strings.Contains(got, "panic: from-node-1") || !strings.Contains(got, "[ERROR] sealed") {
 		t.Fatalf("clues:\n%s", got)
 	}
-	if strings.Contains(got, "level=error") || strings.Contains(got, "uncorrupted") || strings.Contains(got, "non-fatal") {
-		t.Fatalf("level=error or harmless line displaced a higher rank:\n%s", got)
+	if strings.Contains(got, "uncorrupted") || strings.Contains(got, "non-fatal") || strings.Contains(got, "initialized: false") {
+		t.Fatalf("harmless line became a clue:\n%s", got)
+	}
+	if level := strings.Index(got, "level=error"); level >= 0 && (strings.Index(got, "panic:") > level || strings.Index(got, "[ERROR]") > level) {
+		t.Fatalf("level=error preceded a stronger clue:\n%s", got)
+	}
+}
+
+func TestExplainFaultWindowProximity(t *testing.T) {
+	const start = "2024-01-01T00:00:00Z"
+	bundle := saveExplainBundle(t, 1, "window", replayFacts{
+		Verdict:        "FAIL",
+		CheckReason:    "all_nodes_ready",
+		FailureSummary: "all_nodes_ready: 1/1 nodes not ready: node_0 (down)\n",
+		HasNemesis:     true,
+		Nemesis: []NemesisEvent{
+			{TimestampNS: int64(10 * time.Second), Action: "kill_node", Targets: []string{"node_0"}},
+		},
+		Topology: []TopologyNode{{ID: "node_0", StartTime: start}},
+	})
+	body := strings.Join([]string{
+		"2024-01-01T00:00:00Z level=warn boot noise",
+		"2024-01-01T00:00:10Z level=warn during fault",
+		"level=warn no timestamp",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(bundle, "node_0.log"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	exp, err := ExplainBundle(bundle, ExplainOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(exp.LogClues) < 2 {
+		t.Fatalf("clues %+v", exp.LogClues)
+	}
+	if !strings.Contains(exp.LogClues[0].Line, "during fault") {
+		t.Fatalf("first clue %q, want the line on the fault window", exp.LogClues[0].Line)
+	}
+	var got strings.Builder
+	for _, c := range exp.LogClues {
+		got.WriteString(c.Line)
+		got.WriteByte('\n')
+	}
+	if strings.Contains(got.String(), "boot noise") {
+		t.Fatalf("boot noise outranked the fault window:\n%s", got.String())
+	}
+	if !strings.Contains(got.String(), "no timestamp") {
+		t.Fatalf("unparsed warning was dropped:\n%s", got.String())
+	}
+}
+
+func TestExplainMissingHistory(t *testing.T) {
+	dir := saveExplainBundle(t, 1, "lost", replayFacts{
+		Verdict:        "LOST WRITE",
+		CheckReason:    "set",
+		FailureSummary: "key k: acknowledged \"v\" missing\n",
+	})
+	if _, err := os.Stat(filepath.Join(dir, "history.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("history.jsonl err=%v, want absent", err)
+	}
+	exp, err := ExplainBundle(dir, ExplainOptions{NoLogs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := mustText(t, exp)
+	md := mustFormat(t, exp.FormatMarkdown)
+	for _, out := range []string{text, md} {
+		if !strings.Contains(out, "no operation history was recorded") {
+			t.Fatalf("missing history note:\n%s", out)
+		}
+	}
+	if strings.Contains(text, "(none)") {
+		t.Fatalf("bare timeline:\n%s", text)
+	}
+
+	present := saveExplainBundle(t, 1, "kept", replayFacts{
+		Verdict:    "PASS",
+		HasHistory: true,
+		History:    []history.OpRecord{{Op: history.OpPut, Key: "k", Value: "v", Status: history.StatusOK}},
+	})
+	exp, err = ExplainBundle(present, ExplainOptions{NoLogs: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(mustText(t, exp), "no operation history was recorded") {
+		t.Fatal("present history was described as missing")
 	}
 }
 

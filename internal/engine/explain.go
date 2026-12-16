@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/kriyanshii/fuss/history"
 )
@@ -24,6 +25,8 @@ const (
 	explainLogLineRunes   = 240
 	explainLogLineMax     = 1024 * 1024
 	explainRankLevelError = 10
+	explainRankLevelWarn  = 11
+	explainProxSlack      = time.Second
 )
 
 // faultBlame is how explain attributes a nemesis event to one read.
@@ -126,7 +129,7 @@ func ExplainBundle(dir string, opts ExplainOptions) (*BundleExplanation, error) 
 	if err != nil {
 		return nil, err
 	}
-	ops, err := readExplainHistory(clean)
+	ops, historyMissing, err := readExplainHistory(clean)
 	if err != nil {
 		return nil, err
 	}
@@ -164,13 +167,19 @@ func ExplainBundle(dir string, opts ExplainOptions) (*BundleExplanation, error) 
 		fillGeneric(exp, summary, events)
 	}
 	if !opts.NoLogs {
-		exp.LogClues = collectLogClues(clean, preferredNodes(focus, summary, events))
+		exp.LogClues = collectLogClues(clean, preferredNodes(focus, summary, events), events, b.Evidence.Topology)
 	}
 	if exp.LogClues == nil {
 		exp.LogClues = []ExplainLogClue{}
 	}
 	if exp.Timeline == nil {
 		exp.Timeline = []ExplainEvent{}
+	}
+	if historyMissing {
+		exp.Timeline = append([]ExplainEvent{{
+			Kind:    "note",
+			Summary: "no operation history was recorded",
+		}}, exp.Timeline...)
 	}
 	return exp, nil
 }
@@ -201,20 +210,20 @@ func readExplainNemesis(dir, checksum string) ([]NemesisEvent, error) {
 	return nil, err
 }
 
-func readExplainHistory(dir string) ([]history.OpRecord, error) {
+func readExplainHistory(dir string) ([]history.OpRecord, bool, error) {
 	f, err := os.Open(filepath.Join(dir, "history.jsonl"))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil, true, nil
 		}
-		return nil, fmt.Errorf("explain: history.jsonl: %w", err)
+		return nil, false, fmt.Errorf("explain: history.jsonl: %w", err)
 	}
 	defer f.Close()
 	ops, err := history.ReadJSONL(f)
 	if err != nil {
-		return nil, fmt.Errorf("explain: history.jsonl: %w", err)
+		return nil, false, fmt.Errorf("explain: history.jsonl: %w", err)
 	}
-	return ops, nil
+	return ops, false, nil
 }
 
 func readExplainSummary(dir string) (string, error) {
@@ -1208,7 +1217,7 @@ type explainSig struct {
 	line string
 }
 
-func collectLogClues(dir string, preferred []string) []ExplainLogClue {
+func collectLogClues(dir string, preferred []string, events []NemesisEvent, nodes []TopologyNode) []ExplainLogClue {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return []ExplainLogClue{}
@@ -1250,9 +1259,11 @@ func collectLogClues(dir string, preferred []string) []ExplainLogClue {
 		return files[i].name < files[j].name
 	})
 
+	winStart, winEnd, hasWin := explainFaultWindow(events, nodes)
 	type clue struct {
-		node, file, line string
-		rank, idx, pref  int
+		node, file, line      string
+		rank, idx, pref, prox int
+		dist                  int64
 	}
 	var clues []clue
 	seenLine := map[string]struct{}{}
@@ -1262,12 +1273,19 @@ func collectLogClues(dir string, preferred []string) []ExplainLogClue {
 				continue
 			}
 			seenLine[hit.line] = struct{}{}
-			clues = append(clues, clue{f.node, f.name, hit.line, hit.rank, hit.idx, f.pref})
+			prox, dist := logProximity(hit.line, winStart, winEnd, hasWin)
+			clues = append(clues, clue{f.node, f.name, hit.line, hit.rank, hit.idx, f.pref, prox, dist})
 		}
 	}
 	sort.SliceStable(clues, func(i, j int) bool {
 		if clues[i].rank != clues[j].rank {
 			return clues[i].rank < clues[j].rank
+		}
+		if clues[i].prox != clues[j].prox {
+			return clues[i].prox < clues[j].prox
+		}
+		if clues[i].dist != clues[j].dist {
+			return clues[i].dist < clues[j].dist
 		}
 		if clues[i].pref != clues[j].pref {
 			return clues[i].pref < clues[j].pref
@@ -1279,11 +1297,13 @@ func collectLogClues(dir string, preferred []string) []ExplainLogClue {
 	})
 	perNode := map[string]int{}
 	out := make([]ExplainLogClue, 0, explainMaxLogClues)
-	// Higher-ranked signatures fill the slots first. level=error is only
-	// used for whatever remains after every log has been considered.
-	take := func(levelError bool) {
+	// Stronger signatures fill the slots first. level=error fills whatever
+	// remains, then level=warn / [WARN]. Within one rank, a line whose
+	// timestamp falls on the fault window sorts ahead of an unparsed line,
+	// which sorts ahead of a line timestamped away from that window.
+	take := func(want func(rank int) bool) {
 		for _, c := range clues {
-			if (c.rank == explainRankLevelError) != levelError {
+			if !want(c.rank) {
 				continue
 			}
 			key := c.node
@@ -1300,8 +1320,9 @@ func collectLogClues(dir string, preferred []string) []ExplainLogClue {
 			out = append(out, ExplainLogClue{Node: c.node, File: c.file, Line: c.line})
 		}
 	}
-	take(false)
-	take(true)
+	take(func(rank int) bool { return rank < explainRankLevelError })
+	take(func(rank int) bool { return rank == explainRankLevelError })
+	take(func(rank int) bool { return rank >= explainRankLevelWarn })
 	return out
 }
 
@@ -1313,7 +1334,6 @@ func scanLogSignals(path string) []explainSig {
 	defer f.Close()
 	r := bufio.NewReaderSize(f, 64*1024)
 	var hits []explainSig
-	perRank := map[int]int{}
 	seen := map[string]struct{}{}
 	idx := 0
 	for {
@@ -1327,9 +1347,8 @@ func scanLogSignals(path string) []explainSig {
 				rank := logSignalRank(line)
 				if rank >= 0 {
 					line = truncateLine(line, explainLogLineRunes)
-					if _, ok := seen[line]; !ok && perRank[rank] < explainMaxPerNode {
+					if _, ok := seen[line]; !ok {
 						seen[line] = struct{}{}
-						perRank[rank]++
 						hits = append(hits, explainSig{rank: rank, idx: idx, line: line})
 					}
 				}
@@ -1389,29 +1408,116 @@ func logSignalRank(line string) int {
 	switch {
 	case strings.Contains(l, "panic:"):
 		return 0
-	case strings.Contains(l, "invalid subject"):
-		return 1
 	case strings.Contains(l, "[error]"):
-		return 2
-	case strings.Contains(l, "initialized: false"):
-		return 3
-	case strings.Contains(l, "http 501"):
-		return 4
+		return 1
 	case strings.Contains(l, "rpc error:"):
-		return 5
+		return 2
 	case fatalRE.MatchString(l):
-		return 6
+		return 3
 	case corruptRE.MatchString(l):
-		return 7
-	case strings.Contains(l, "unrecognized name"):
-		return 8
-	case strings.Contains(l, "remote error:"):
-		return 9
+		return 4
 	case strings.Contains(l, "level=error"):
 		return explainRankLevelError
+	case strings.Contains(l, "level=warn"), strings.Contains(l, "[warn]"):
+		return explainRankLevelWarn
 	default:
 		return -1
 	}
+}
+
+// explainFaultWindow is the wall-clock span of the last executed fault.
+// Node start_time is the anchor; nemesis timestamp_ns is schedule-relative.
+// A missing anchor or a log line with no timestamp leaves proximity unset.
+func explainFaultWindow(events []NemesisEvent, nodes []TopologyNode) (start, end time.Time, ok bool) {
+	anchor, ok := earliestNodeStart(nodes)
+	if !ok {
+		return time.Time{}, time.Time{}, false
+	}
+	faults := injectedFaults(events)
+	if len(faults) == 0 {
+		return time.Time{}, time.Time{}, false
+	}
+	fault := faults[len(faults)-1]
+	start = anchor.Add(time.Duration(fault.TimestampNS))
+	end = start
+	for _, ev := range events {
+		if ev.Action == "heal_all" && ev.TimestampNS >= fault.TimestampNS {
+			end = anchor.Add(time.Duration(ev.TimestampNS))
+			break
+		}
+	}
+	if !end.After(start) {
+		end = start.Add(2 * time.Second)
+	}
+	return start, end, true
+}
+
+func earliestNodeStart(nodes []TopologyNode) (time.Time, bool) {
+	var anchor time.Time
+	found := false
+	for _, n := range nodes {
+		t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(n.StartTime))
+		if err != nil {
+			t, err = time.Parse(time.RFC3339, strings.TrimSpace(n.StartTime))
+		}
+		if err != nil {
+			continue
+		}
+		if !found || t.Before(anchor) {
+			anchor = t
+			found = true
+		}
+	}
+	return anchor, found
+}
+
+// logProximity scores a line against the fault window.
+// 0 is on the window, 1 is unparsed or has no window, 2 is timestamped outside it.
+func logProximity(line string, winStart, winEnd time.Time, hasWin bool) (bucket int, dist int64) {
+	ts, ok := parseLogTimestamp(line)
+	if !hasWin || !ok {
+		return 1, 0
+	}
+	var d time.Duration
+	if ts.Before(winStart) {
+		d = winStart.Sub(ts)
+	} else if ts.After(winEnd) {
+		d = ts.Sub(winEnd)
+	}
+	if d <= explainProxSlack {
+		return 0, int64(d)
+	}
+	return 2, int64(d)
+}
+
+func parseLogTimestamp(line string) (time.Time, bool) {
+	fields := strings.Fields(strings.TrimSpace(line))
+	if len(fields) == 0 {
+		return time.Time{}, false
+	}
+	candidates := []string{strings.TrimRight(fields[0], ",;")}
+	if len(fields) >= 2 {
+		joined := strings.TrimRight(fields[0]+" "+fields[1], ",;")
+		candidates = append([]string{joined, strings.TrimRight(fields[0]+"T"+fields[1], ",;")}, candidates...)
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05.999999999Z07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05.999999999",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05.999999999",
+		"2006-01-02T15:04:05",
+	}
+	for _, c := range candidates {
+		for _, layout := range layouts {
+			if t, err := time.Parse(layout, c); err == nil {
+				return t, true
+			}
+		}
+	}
+	return time.Time{}, false
 }
 
 func truncateLine(s string, n int) string {
@@ -1472,6 +1578,10 @@ func writeTextTimeline(b *strings.Builder, events []ExplainEvent) {
 		return
 	}
 	for _, ev := range events {
+		if ev.Kind == "note" {
+			fmt.Fprintf(b, "  %s\n", ev.Summary)
+			continue
+		}
 		when := ev.Time
 		if when == "" {
 			when = "result"
@@ -1515,6 +1625,10 @@ func (e BundleExplanation) FormatMarkdown(w io.Writer) error {
 		b.WriteString("(none)\n\n")
 	} else {
 		for _, ev := range e.Timeline {
+			if ev.Kind == "note" {
+				fmt.Fprintf(&b, "- %s\n", ev.Summary)
+				continue
+			}
 			when := ev.Time
 			if when == "" {
 				when = "result"

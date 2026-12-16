@@ -357,6 +357,40 @@ func TestNemesisFaultsRanIgnoresNoOps(t *testing.T) {
 	}
 }
 
+func TestPowerCutZeroDropFiresOnlyWhenCompleted(t *testing.T) {
+	cases := []struct {
+		details string
+		fired   bool
+	}{
+		{"dropped_files=0 dropped_dir_ops=0 nodes_cut=1", true},
+		{"dropped_files=0 dropped_dir_ops=0 nodes_cut=0", false},
+		{"dropped_files=0", false},
+		{"dropped_files=0 nodes_cut=1 cut_incomplete=true", false},
+		{"dropped_files=0 nodes_cut=1 error=restart failed", false},
+		{"dropped_files=2 nodes_cut=1 error=partial", true},
+		{"fenced_ops_dropped=3 dropped_files=0 nodes_cut=0", false},
+	}
+	for _, tc := range cases {
+		ev := NemesisEvent{Action: "power_cut", Targets: []string{"node_0"}, Details: tc.details}
+		if nemesisActionFired(ev) != tc.fired || nemesisFaultsRan([]NemesisEvent{ev}, true) != tc.fired {
+			t.Fatalf("%s fired=%v want %v", tc.details, nemesisActionFired(ev), tc.fired)
+		}
+		got := ClassifyTrial(TrialFacts{
+			Verdict:      "UNAVAILABLE",
+			Reason:       "eventually_available",
+			StartedReady: true,
+			FaultsRan:    nemesisFaultsRan([]NemesisEvent{ev}, true),
+		})
+		want := ClassInconclusive
+		if tc.fired {
+			want = ClassCorrectnessFail
+		}
+		if got != want {
+			t.Fatalf("%s classified %v, want %v", tc.details, got, want)
+		}
+	}
+}
+
 const strictReverseScenario = `
 name: strict-reverse
 binary: {default: /bin/sh}

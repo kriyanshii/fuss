@@ -26,7 +26,7 @@ topology:
   object_store: { upstream: "127.0.0.1" }
   start: ["hold", "${data_dir}"]
 `)
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(bindHoldPath(t, string(body))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadYAMLTarget(path); err == nil || !strings.Contains(err.Error(), "object_store.upstream") {
@@ -48,7 +48,6 @@ func TestIsolateObjectStoreNoLinkIsVacuous(t *testing.T) {
 }
 
 func TestObjectStoreProxyBlackholeOneNode(t *testing.T) {
-	buildTopologyHold(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +87,7 @@ topology:
     timeout: 2s
   stop_grace: 200ms
 `)
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(bindHoldPath(t, string(body))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a, err := LoadYAMLTarget(path)
@@ -203,7 +202,6 @@ topology:
 }
 
 func TestObjectStoreStartCancelled(t *testing.T) {
-	buildTopologyHold(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "cancel.yaml")
 	body := []byte(`
@@ -220,7 +218,7 @@ topology:
     file: "${data_dir}/ready"
     timeout: 1s
 `)
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(bindHoldPath(t, string(body))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a, err := LoadYAMLTarget(path)

@@ -332,7 +332,6 @@ workload: {driver: exec_op, exec: {get: [/bin/true]}}
 }
 
 func TestSometimesUnmetAndHit(t *testing.T) {
-	buildTopologyHold(t)
 	restoreBundleGlobals(t)
 
 	code, stdout, stderr := captureOutput(t, func() int {
@@ -370,7 +369,6 @@ func TestSometimesUnmetAndHit(t *testing.T) {
 }
 
 func TestSometimesFaultCalibration(t *testing.T) {
-	buildTopologyHold(t)
 	restoreBundleGlobals(t)
 	body := `
 name: prop-fault

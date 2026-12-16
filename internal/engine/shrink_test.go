@@ -132,7 +132,6 @@ func TestShrinkBundleFlagExclusive(t *testing.T) {
 }
 
 func TestFixedNemesisScheduleReplaysTargets(t *testing.T) {
-	buildTopologyHold(t)
 	const body = `
 name: shrink-replay
 binary:
@@ -929,9 +928,9 @@ func TestActionForReplayKillNodeRestartDelay(t *testing.T) {
 
 func TestFussShrinkCancelStopsProcesses(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		sig    syscall.Signal
-		want   int
+		name string
+		sig  syscall.Signal
+		want int
 	}{
 		{"SIGINT", syscall.SIGINT, 128 + int(syscall.SIGINT)},
 		{"SIGTERM", syscall.SIGTERM, 128 + int(syscall.SIGTERM)},

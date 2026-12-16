@@ -18,24 +18,49 @@ import (
 	"github.com/kriyanshii/fuss/proxy"
 )
 
+var holdBuilt sync.Map
+
 func buildTopologyHold(t *testing.T) string {
 	t.Helper()
-	dir := filepath.Join("testdata", "yaml", "topology")
-	out := filepath.Join(dir, "hold")
-	cmd := exec.Command("go", "build", "-o", "hold", "hold.go")
-	cmd.Dir = dir
+	if v, ok := holdBuilt.Load(t); ok {
+		return v.(string)
+	}
+	out := filepath.Join(t.TempDir(), "hold")
+	cmd := exec.Command("go", "build", "-o", out, "hold.go")
+	cmd.Dir = filepath.Join("testdata", "yaml", "topology")
 	if b, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("build hold: %v\n%s", err, b)
 	}
-	t.Cleanup(func() { os.Remove(out) })
-	abs, err := filepath.Abs(out)
+	if _, err := os.Stat(out); err != nil {
+		t.Fatal(err)
+	}
+	holdBuilt.Store(t, out)
+	t.Cleanup(func() { holdBuilt.Delete(t) })
+	return out
+}
+
+// bindHoldPath points a scenario's hold extra at this test's binary.
+func bindHoldPath(t *testing.T, body string) string {
+	t.Helper()
+	const marker = `"./testdata/yaml/topology/hold"`
+	if !strings.Contains(body, marker) {
+		return body
+	}
+	return strings.ReplaceAll(body, marker, strconv.Quote(buildTopologyHold(t)))
+}
+
+// holdFixture rewrites a checked-in topology scenario onto this test's hold binary.
+func holdFixture(t *testing.T, rel string) string {
+	t.Helper()
+	body, err := os.ReadFile(rel)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(abs); err != nil {
+	path := filepath.Join(t.TempDir(), filepath.Base(rel))
+	if err := os.WriteFile(path, []byte(bindHoldPath(t, string(body))), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	return abs
+	return path
 }
 
 func pidAlive(pid int) bool {
@@ -44,8 +69,7 @@ func pidAlive(pid int) bool {
 }
 
 func TestYAMLTopologyThreeAliveThenStopped(t *testing.T) {
-	buildTopologyHold(t)
-	a, err := LoadYAMLTarget("testdata/yaml/topology/target.yaml")
+	a, err := LoadYAMLTarget(holdFixture(t, "testdata/yaml/topology/target.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,8 +166,7 @@ func TestYAMLTopologyThreeAliveThenStopped(t *testing.T) {
 }
 
 func TestYAMLTopologyNeverReadyUNKNOWN(t *testing.T) {
-	buildTopologyHold(t)
-	a, err := LoadYAMLTarget("testdata/yaml/topology/never_ready.yaml")
+	a, err := LoadYAMLTarget(holdFixture(t, "testdata/yaml/topology/never_ready.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,8 +248,7 @@ func readPings(dir string) map[string]bool {
 }
 
 func TestYAMLTopologyIsolateNode0(t *testing.T) {
-	buildTopologyHold(t)
-	a, err := LoadYAMLTarget("testdata/yaml/topology/isolate.yaml")
+	a, err := LoadYAMLTarget(holdFixture(t, "testdata/yaml/topology/isolate.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -380,8 +402,7 @@ func TestYAMLTopologyPerNodeBothRejected(t *testing.T) {
 }
 
 func TestYAMLTopologyPerNodeInboundIsolate(t *testing.T) {
-	buildTopologyHold(t)
-	a, err := LoadYAMLTarget("testdata/yaml/topology/isolate_per_node.yaml")
+	a, err := LoadYAMLTarget(holdFixture(t, "testdata/yaml/topology/isolate_per_node.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -510,8 +531,7 @@ func TestYAMLTopologyPerNodeInboundIsolate(t *testing.T) {
 }
 
 func TestYAMLTopologyIsolateTriggerNeverUNKNOWN(t *testing.T) {
-	buildTopologyHold(t)
-	a, err := LoadYAMLTarget("testdata/yaml/topology/isolate_never.yaml")
+	a, err := LoadYAMLTarget(holdFixture(t, "testdata/yaml/topology/isolate_never.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -556,7 +576,6 @@ func TestYAMLTopologyIsolateTriggerNeverUNKNOWN(t *testing.T) {
 }
 
 func TestIsolateScenarioUnknownReasonKept(t *testing.T) {
-	buildTopologyHold(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "unknown.yaml")
 	body := []byte(`
@@ -595,7 +614,7 @@ check:
       verdict: UNKNOWN
     - else: FAIL
 `)
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(bindHoldPath(t, string(body))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a, err := LoadYAMLTarget(path)
@@ -647,7 +666,6 @@ check:
 }
 
 func TestUnprovenCutKeepsALegalHistory(t *testing.T) {
-	buildTopologyHold(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "legal-history.yaml")
 	body := []byte(`
@@ -688,7 +706,7 @@ check:
       verdict: PASS
     - else: FAIL
 `)
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(bindHoldPath(t, string(body))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a, err := LoadYAMLTarget(path)
@@ -735,8 +753,7 @@ check:
 }
 
 func TestYAMLTopologyIsolateNodeFile(t *testing.T) {
-	buildTopologyHold(t)
-	a, err := LoadYAMLTarget("testdata/yaml/topology/isolate_node_file.yaml")
+	a, err := LoadYAMLTarget(holdFixture(t, "testdata/yaml/topology/isolate_node_file.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -801,7 +818,7 @@ func TestIsolateNodeAndNodeFileRejected(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "target.yaml")
 	body := []byte("name: both\nbinary: { default: true }\nfault:\n  isolate:\n    node: node_0\n    node_file: ${dir}/leader_node\n    direction: both\n")
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(bindHoldPath(t, string(body))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_, err := LoadYAMLTarget(path)
@@ -826,8 +843,7 @@ func assertIsolateAppliedFile(t *testing.T, dir string, wantCut int) {
 }
 
 func TestYAMLTopologyPauseNode0(t *testing.T) {
-	buildTopologyHold(t)
-	a, err := LoadYAMLTarget("testdata/yaml/topology/pause.yaml")
+	a, err := LoadYAMLTarget(holdFixture(t, "testdata/yaml/topology/pause.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1088,8 +1104,7 @@ func TestYAMLTopologyPerNodeOwnedUnknown(t *testing.T) {
 
 func startPerNodeOwnedTrial(t *testing.T) (*YAMLAdapter, AdapterTrial, *topologyRuntime, *exec.Cmd, string) {
 	t.Helper()
-	buildTopologyHold(t)
-	a, err := LoadYAMLTarget("testdata/yaml/topology/isolate_per_node_owned.yaml")
+	a, err := LoadYAMLTarget(holdFixture(t, "testdata/yaml/topology/isolate_per_node_owned.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1181,7 +1196,7 @@ fault:
 check:
   rules: [{ else: PASS }]
 `)
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(bindHoldPath(t, string(body))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	_, err := LoadYAMLTarget(path)
@@ -1371,7 +1386,6 @@ func readPortFile(t *testing.T, path string) string {
 }
 
 func TestClientViaProxyPartitionsOneNode(t *testing.T) {
-	buildTopologyHold(t)
 	dir := t.TempDir()
 	path := filepath.Join(dir, "client.yaml")
 	body := []byte(`
@@ -1395,7 +1409,7 @@ topology:
     timeout: 2s
   stop_grace: 200ms
 `)
-	if err := os.WriteFile(path, body, 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(bindHoldPath(t, string(body))), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	a, err := LoadYAMLTarget(path)

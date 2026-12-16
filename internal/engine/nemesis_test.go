@@ -279,7 +279,6 @@ nemesis:
 }
 
 func TestNemesisScheduleDeterministic(t *testing.T) {
-	buildTopologyHold(t)
 	const seed = int64(7)
 	a := runNemesisFixture(t, seed, nemesisMixYAML)
 	b := runNemesisFixture(t, seed, nemesisMixYAML)
@@ -296,7 +295,6 @@ func TestNemesisScheduleDeterministic(t *testing.T) {
 }
 
 func TestNemesisQuietRestartAndBundle(t *testing.T) {
-	buildTopologyHold(t)
 	a, trial, rt, _ := startNemesisYAML(t, 11, nemesisQuietYAML)
 	old := rt.Nodes[0].PID
 	if _, _, err := a.WaitBeforeKill(trial, 11); err != nil {
@@ -370,7 +368,6 @@ func TestNemesisQuietRestartAndBundle(t *testing.T) {
 }
 
 func TestNemesisDirectionAndClientFlow(t *testing.T) {
-	buildTopologyHold(t)
 	a, trial, rt, _ := startNemesisYAML(t, 3, nemesisProxyYAML)
 	rng := rand.New(rand.NewSource(3))
 	origin := time.Now()
@@ -470,7 +467,6 @@ properties:
 }
 
 func TestCutLinkBridgeAsymmetricAndHeal(t *testing.T) {
-	buildTopologyHold(t)
 	a, trial, rt, _ := startNemesisYAML(t, 3, cutLinkProxyYAML)
 	bt := trial.(*BaseTrial)
 	rng := rand.New(rand.NewSource(3))
@@ -691,7 +687,6 @@ func TestCutLinkSeedAndNoop(t *testing.T) {
 		t.Fatalf("leader collision from=%d to=%d err=%v", from, to, err)
 	}
 
-	buildTopologyHold(t)
 	const seed = int64(11)
 	aSig := runNemesisFixture(t, seed, cutLinkSeedYAML)
 	bSig := runNemesisFixture(t, seed, cutLinkSeedYAML)
@@ -766,7 +761,6 @@ func TestProcTrackerReapsRestart(t *testing.T) {
 }
 
 func TestNemesisSaveBundle(t *testing.T) {
-	buildTopologyHold(t)
 	path := writeYAML(t, nemesisHealYAML)
 	a, err := LoadYAMLTarget(path)
 	if err != nil {
@@ -1047,6 +1041,7 @@ check:
 
 func writeYAML(t *testing.T, body string) string {
 	t.Helper()
+	body = bindHoldPath(t, body)
 	path := filepath.Join(t.TempDir(), "nemesis.yaml")
 	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
 		t.Fatal(err)

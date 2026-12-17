@@ -146,6 +146,7 @@ type replayFacts struct {
 	PorcupineHTML  []byte
 	FailureSummary string
 	Properties     []PropertyOutcome
+	Invariants     []InvariantResult
 	// LogLines is the combined target.log, already split. writeTriage caps it.
 	LogLines     []string
 	LogTruncated bool
@@ -333,6 +334,7 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 	}
 	if result != nil {
 		facts.Properties = append([]PropertyOutcome(nil), result.properties...)
+		facts.Invariants = append([]InvariantResult(nil), result.invariants...)
 		facts.Topology = append([]TopologyNode(nil), result.topology...)
 		if result.dir != "" {
 			lines, trunc, err := readLogTail(filepath.Join(result.dir, "target.log"))
@@ -479,6 +481,11 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 	}
 	if len(facts.PorcupineHTML) > 0 {
 		if err := os.WriteFile(filepath.Join(dir, "porcupine.html"), facts.PorcupineHTML, 0o644); err != nil {
+			return err
+		}
+	}
+	if len(facts.Invariants) > 0 {
+		if err := writeInvariantsFile(dir, facts.Invariants); err != nil {
 			return err
 		}
 	}

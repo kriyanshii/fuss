@@ -715,9 +715,38 @@ successes interleaved with follower rejections.
 
 ## `check`
 
-Two modes. If `rules` is non-empty, or `file_count.glob` is non-empty, or
-`record_count.contains` is non-empty, or `command.command` is non-empty,
-`checkRules` runs and `for_each` is not used. Otherwise `checkAcks` runs.
+Three modes. Setting `kind: invariants` runs an external invariant checker that
+emits JSONL records. Otherwise, if `rules` is non-empty, or `file_count.glob` is
+non-empty, or `record_count.contains` is non-empty, or `command.command` is
+non-empty, `checkRules` runs and `for_each` is not used. Otherwise `checkAcks`
+runs.
+
+### Invariants check (`check.kind: invariants`)
+
+Runs a command after recovery and parses newline-delimited JSON objects from
+stdout. Each non-blank line must contain `name` (non-empty, unique per trial),
+`kind` (`"always"` or `"sometimes"`), boolean `passed`, and optional `detail`.
+Fuss flushes `nemesis_events.json` to the trial directory before starting the
+command and passes `FUSS_TRIAL_DIR`, `FUSS_DATA_DIR`, `FUSS_FAULT_EVENTS_PATH`,
+`FUSS_NODE_URLS`, `FUSS_SEED`, and `FUSS_IS_CONTROL`.
+
+**`check.kind`** (string, optional). Set to `invariants` to enable this mode.
+
+**`check.command`** (list of strings, required when `kind: invariants`). Argv
+list expanded with trial templates (e.g. `["./scripts/check-invariants.sh"]`).
+
+**`check.timeout`** (duration, default: `60s`). Maximum runtime for the
+invariants command; timeout classifies the trial as `UNKNOWN` (`Inconclusive`).
+
+**`check.env`** (map of string to string, optional). Extra environment
+variables expanded with trial templates before `FUSS_*` metadata vars are set.
+
+A non-zero exit, timeout, zero records, malformed JSONL, or duplicate `name`
+classifies as `UNKNOWN` (`Inconclusive`). Any `always` with `passed: false`
+classifies as `FAIL` (`CorrectnessFail`) with the first failed invariant's
+`name` as the check reason (matchable by `known_bugs.property` and
+`reason_regex`). `sometimes` records aggregate across live trials (`min_hits:
+1`). Saved bundles include `invariants.json`.
 
 ### Ack check
 

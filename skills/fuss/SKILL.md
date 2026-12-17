@@ -102,7 +102,9 @@ promise the person picked onto these parts:
 - **check**: what is read back from outside the target (its own output, a
   documented command or API, or the record Fuss writes outside it).
   `miss_verdict` names the broken promise. A rules check names that promise
-  with `rules[].verdict` instead.
+  with `rules[].verdict` instead. For custom domain invariants (such as
+  workflow/queue durability), use `check.kind: invariants` with a command that
+  prints JSONL `always` / `sometimes` records.
 - **controls**: a planted record the check must catch. `expect_verdict` is
   the verdict that planted case must produce. A check is trusted only after
   this catches a broken state.

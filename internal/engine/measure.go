@@ -69,6 +69,43 @@ func observeProperties(tallies []propertyTally, outcomes []PropertyOutcome) {
 	}
 }
 
+// observeTrialProperties updates existing static tallies and dynamically
+// registers new properties emitted by check.kind: invariants.
+func observeTrialProperties(tallies *[]propertyTally, outcomes []PropertyOutcome, trialNum int) {
+	observeProperties(*tallies, outcomes)
+	if len(outcomes) == 0 {
+		return
+	}
+	known := make(map[string]struct{}, len(*tallies))
+	for _, t := range *tallies {
+		known[t.Name] = struct{}{}
+	}
+	for _, o := range outcomes {
+		if o.Name == "" || (o.Kind != "always" && o.Kind != "sometimes" && o.Kind != "eventually") {
+			continue
+		}
+		if _, ok := known[o.Name]; ok {
+			continue
+		}
+		hits := 0
+		if o.Hit {
+			hits = 1
+		}
+		minHits := 0
+		if o.Kind == "sometimes" {
+			minHits = 1
+		}
+		*tallies = append(*tallies, propertyTally{
+			Name:    o.Name,
+			Kind:    o.Kind,
+			MinHits: minHits,
+			Hits:    hits,
+			Trials:  trialNum,
+		})
+		known[o.Name] = struct{}{}
+	}
+}
+
 func unmetSometimes(tallies []propertyTally, calibration bool) []propertyTally {
 	var out []propertyTally
 	for _, t := range tallies {

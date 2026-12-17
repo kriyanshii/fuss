@@ -876,6 +876,9 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 	if y.cfg.Workload.isBank() {
 		y.finalBankReads(t)
 	}
+	if y.cfg.Check.Kind == "invariants" {
+		return y.finishCheck(t, y.applyCheckAllNodesReady(t, y.checkInvariants(t, phase)))
+	}
 	if y.historyChecks() {
 		return y.finishCheck(t, y.applyCheckAllNodesReady(t, y.checkHistory(t)))
 	}

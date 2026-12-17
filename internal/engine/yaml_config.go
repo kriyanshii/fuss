@@ -439,17 +439,21 @@ type yamlStep struct {
 }
 
 type yamlCheck struct {
+	Kind          string               `yaml:"kind"`
 	ForEach       string               `yaml:"for_each"`
 	HTTP          yamlHTTP             `yaml:"http"`
 	MissVerdict   string               `yaml:"miss_verdict"`
 	FileCount     yamlFileCount        `yaml:"file_count"`
 	RecordCount   yamlRecCount         `yaml:"record_count"`
 	Command       yamlCmdCheck         `yaml:"command"`
+	Timeout       string               `yaml:"timeout"`
+	Env           map[string]string    `yaml:"env"`
 	Rules         []yamlRule           `yaml:"rules"`
 	Porcupine     *yamlPorcupineCheck  `yaml:"porcupine"`
 	Set           *yamlSetCheck        `yaml:"set"`
 	Eventually    *yamlEventuallyCheck `yaml:"eventually_available"`
 	AllNodesReady *yamlFlag            `yaml:"all_nodes_ready"`
+	timeout       time.Duration
 }
 
 // yamlProperties is optional coverage next to check:. always and eventually
@@ -598,6 +602,44 @@ type yamlCmdCheck struct {
 	Command  []string `yaml:"command"`
 	As       string   `yaml:"as"`
 	Contains string   `yaml:"contains"`
+	fromSeq  bool
+}
+
+// UnmarshalYAML accepts an argv list (for check.kind: invariants) or the
+// mapping form {command, as, contains}. Unknown mapping keys are rejected
+// because yaml.Node.Decode does not inherit KnownFields(true).
+func (c *yamlCmdCheck) UnmarshalYAML(n *yaml.Node) error {
+	if n == nil {
+		return nil
+	}
+	if n.Kind == yaml.AliasNode {
+		if n.Alias == nil {
+			return fmt.Errorf("command: empty alias")
+		}
+		return c.UnmarshalYAML(n.Alias)
+	}
+	switch n.Kind {
+	case yaml.SequenceNode:
+		var argv []string
+		if err := n.Decode(&argv); err != nil {
+			return err
+		}
+		*c = yamlCmdCheck{Command: argv, fromSeq: true}
+		return nil
+	case yaml.MappingNode:
+		if err := rejectUnknownKeys(n, "engine.yamlCmdCheck", "command", "as", "contains"); err != nil {
+			return err
+		}
+		type plain yamlCmdCheck
+		var tmp plain
+		if err := n.Decode(&tmp); err != nil {
+			return err
+		}
+		*c = yamlCmdCheck(tmp)
+		return nil
+	default:
+		return fmt.Errorf("line %d: command must be a list of strings or a mapping", n.Line)
+	}
 }
 
 type yamlRule struct {
@@ -723,6 +765,9 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	if err := validateNemesis(path, &cfg); err != nil {
 		return nil, err
 	}
+	if err := validateInvariantsCheck(path, &cfg.Check); err != nil {
+		return nil, err
+	}
 	if err := validateWorkload(path, &cfg); err != nil {
 		return nil, err
 	}
@@ -752,10 +797,11 @@ func validateKnownBugs(path string, cfg *yamlTarget) ([]knownBug, error) {
 	}
 	allowedVerdicts := knownBugAllowedVerdicts(cfg)
 	allowedProperties := knownBugAllowedProperties(cfg)
+	dynamicProperties := cfg.Check.Kind == "invariants"
 	seen := make(map[string]struct{}, len(cfg.KnownBugs))
 	out := make([]knownBug, 0, len(cfg.KnownBugs))
 	for i, item := range cfg.KnownBugs {
-		bug, err := validateKnownBug(path, i, item, allowedVerdicts, allowedProperties)
+		bug, err := validateKnownBug(path, i, item, allowedVerdicts, allowedProperties, dynamicProperties)
 		if err != nil {
 			return nil, err
 		}
@@ -768,7 +814,7 @@ func validateKnownBugs(path string, cfg *yamlTarget) ([]knownBug, error) {
 	return out, nil
 }
 
-func validateKnownBug(path string, index int, item yamlKnownBug, allowedVerdicts, allowedProperties map[string]struct{}) (knownBug, error) {
+func validateKnownBug(path string, index int, item yamlKnownBug, allowedVerdicts, allowedProperties map[string]struct{}, dynamicProperties bool) (knownBug, error) {
 	where := fmt.Sprintf("known_bugs[%d]", index)
 	name := strings.TrimSpace(item.Name)
 	if name == "" {
@@ -790,8 +836,10 @@ func validateKnownBug(path string, index int, item yamlKnownBug, allowedVerdicts
 		return knownBug{}, err
 	}
 	property, err := knownBugOptional(path, where, "property", item.Property, func(v string) bool {
-		_, ok := allowedProperties[v]
-		return ok
+		if _, ok := allowedProperties[v]; ok {
+			return true
+		}
+		return dynamicProperties && knownBugNameRE.MatchString(v)
 	})
 	if err != nil {
 		return knownBug{}, err
@@ -997,6 +1045,9 @@ func validateProperties(path string, cfg *yamlTarget) error {
 	bankChecks := 0
 	for i := range p.Always {
 		prop := &p.Always[i]
+		if prop.Kind != "" || prop.Timeout != "" || len(prop.Env) > 0 || prop.Command.fromSeq {
+			return fmt.Errorf("target-config %s: properties.always %q does not support check.kind, check.timeout, check.env, or argv command", path, prop.defaultName("always"))
+		}
 		prop.Name = prop.defaultName("always")
 		if err := claim(prop.Name); err != nil {
 			return err
@@ -1038,6 +1089,9 @@ func validateProperties(path string, cfg *yamlTarget) error {
 	}
 	for i := range p.Eventually {
 		prop := &p.Eventually[i]
+		if prop.Kind != "" || prop.Timeout != "" || len(prop.Env) > 0 || prop.Command.fromSeq {
+			return fmt.Errorf("target-config %s: properties.eventually %q does not support check.kind, check.timeout, check.env, or argv command", path, prop.defaultName("eventually"))
+		}
 		prop.Name = prop.defaultName("eventually")
 		if err := claim(prop.Name); err != nil {
 			return err
@@ -1058,6 +1112,9 @@ func validateProperties(path string, cfg *yamlTarget) error {
 	}
 	for i := range p.Sometimes {
 		prop := &p.Sometimes[i]
+		if prop.Kind != "" || prop.Timeout != "" || len(prop.Env) > 0 || prop.Command.fromSeq {
+			return fmt.Errorf("target-config %s: properties.sometimes %q does not support check.kind, check.timeout, check.env, or argv command", path, prop.defaultName("sometimes"))
+		}
 		if prop.MinHits < 0 {
 			return fmt.Errorf("target-config %s: properties.sometimes min_hits must be >= 0", path)
 		}

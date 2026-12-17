@@ -1,0 +1,85 @@
+# Single-node crashfs power_cut. Both data_dir and metadata_dir sit on the
+# mount. Promise: VaultS3 docs/UPGRADING.md, a write acknowledged with HTTP
+# 200 survives a power loss. Not run in CI. No known_bugs entry: an
+# unpatched 1794fa5c build is LOST WRITE and the process exits 1.
+name: vaults3-powercut
+binary:
+  default: vaults3
+env:
+  VAULTS3_ADDRESS: 127.0.0.1
+  VAULTS3_PORT: "${client_port}"
+  VAULTS3_DATA_DIR: "${data_dir}/data"
+  VAULTS3_METADATA_DIR: "${data_dir}/metadata"
+  VAULTS3_ACCESS_KEY: vaults3-admin
+  VAULTS3_SECRET_KEY: fuss-vaults3-secret-key
+  # Documented off switch. crashfs statfs may report 0 free bytes, and the
+  # default 100 MiB reserve would then refuse every put with 507.
+  VAULTS3_MIN_FREE_MB: "0"
+topology:
+  nodes: 1
+  crash_fs: true
+  crash_fs_io_mode: write_through
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/sh
+    - examples/vaults3/start.sh
+    - "${data_dir}"
+    - "${binary}"
+  ready:
+    command:
+      - curl
+      - -fsS
+      - --connect-timeout
+      - "1"
+      - --max-time
+      - "2"
+      - "http://127.0.0.1:${client_port}/ready"
+    contains: '"status":"ready"'
+    timeout: 90s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 16s
+  interval: 16s
+  quiet_period: 8s
+  actions:
+    - type: power_cut
+      scope: single
+      target: "0"
+      restart_delay: 500ms
+workload:
+  driver: exec_op
+  workers: 2
+  rate: 4
+  keyspace: 256
+  timeout: 8s
+  targets: "${client_addrs}"
+  exec:
+    put:
+      - examples/vaults3/bin/s3op
+      - put
+      - "http://${target}"
+      - "${key}"
+      - "${value}"
+      - vaults3-admin
+      - fuss-vaults3-secret-key
+    get:
+      - examples/vaults3/bin/s3op
+      - get
+      - "http://${target}"
+      - "${key}"
+      - ignored
+      - vaults3-admin
+      - fuss-vaults3-secret-key
+properties:
+  always:
+    - set: {}
+  eventually:
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired:
+        action: power_cut

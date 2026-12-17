@@ -1678,3 +1678,42 @@ func yamlUnmarshaler(t reflect.Type) bool {
 	u := reflect.TypeOf((*yaml.Unmarshaler)(nil)).Elem()
 	return t.Implements(u) || reflect.PointerTo(t).Implements(u)
 }
+
+func TestVaultS3YAMLLoads(t *testing.T) {
+	for _, tc := range []struct {
+		path, name, dataDir, metaDir string
+	}{
+		{"examples/vaults3/vaults3-powercut.yaml", "vaults3-powercut", "${data_dir}/data", "${data_dir}/metadata"},
+		{"examples/vaults3/vaults3-ab-meta.yaml", "vaults3-ab-meta", "${dir}/plain/data", "${data_dir}/metadata"},
+		{"examples/vaults3/vaults3-ab-data.yaml", "vaults3-ab-data", "${data_dir}/data", "${dir}/plain/metadata"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := LoadYAMLTarget(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.cfg.Name != tc.name || len(a.cfg.KnownBugs) != 0 {
+				t.Fatalf("name %q known_bugs %d", a.cfg.Name, len(a.cfg.KnownBugs))
+			}
+			if a.cfg.Env["VAULTS3_DATA_DIR"] != tc.dataDir || a.cfg.Env["VAULTS3_METADATA_DIR"] != tc.metaDir {
+				t.Fatalf("dirs data=%q meta=%q", a.cfg.Env["VAULTS3_DATA_DIR"], a.cfg.Env["VAULTS3_METADATA_DIR"])
+			}
+			topo := a.cfg.Topology
+			if topo.Nodes != 1 || !topo.CrashFS || topo.CrashFSIOMode != "write_through" || !topo.ClientViaProxy {
+				t.Fatalf("topology %+v", topo)
+			}
+			start := strings.Join(topo.Start, " ")
+			if !strings.Contains(start, "examples/vaults3/start.sh") || !strings.Contains(start, "${binary}") {
+				t.Fatalf("start %v", topo.Start)
+			}
+			put := strings.Join(a.cfg.Workload.Exec.Put, " ")
+			get := strings.Join(a.cfg.Workload.Exec.Get, " ")
+			if !strings.Contains(put, "examples/vaults3/bin/s3op") || !strings.Contains(get, "examples/vaults3/bin/s3op") {
+				t.Fatalf("put %v get %v", a.cfg.Workload.Exec.Put, a.cfg.Workload.Exec.Get)
+			}
+			if a.cfg.Workload.Driver != "exec_op" {
+				t.Fatalf("driver %s", a.cfg.Workload.Driver)
+			}
+		})
+	}
+}

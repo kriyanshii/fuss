@@ -38,6 +38,10 @@ The engine also uses the reason codes below internally. For a command-based chec
 | `nodes_not_ready` | At least one node failed the initial or post-recovery readiness check. |
 | `nemesis_not_finished` | The trial reached its check before the nemesis schedule had finished. |
 | `process_leftover` | The post-nemesis process audit found a leftover process and downgraded an otherwise passing trial. |
+| `invariants_timeout` | A `check.kind: invariants` command exceeded `check.timeout`. |
+| `invariants_exec_error` | A `check.kind: invariants` command failed to start or exited non-zero. |
+| `invariants_empty` | A `check.kind: invariants` command exited 0 but emitted zero JSONL records. |
+| `invariants_invalid_jsonl` | A `check.kind: invariants` command emitted malformed JSONL, unknown fields, missing `passed`, invalid `kind`, or a duplicate `name`. |
 
 ## Verdict precedence
 
@@ -49,6 +53,6 @@ A property verdict at `FAIL` or above overrides a base `UNAVAILABLE` or `UNKNOWN
 
 ## UNMET_SOMETIMES
 
-`UNMET_SOMETIMES` means a `properties.sometimes` condition hit fewer than `min_hits` times across the run. The default is one hit. For example, a run can pass every safety check and still exit 1 because no fault landed during an in-flight operation.
+`UNMET_SOMETIMES` means a `properties.sometimes` condition (or a `"kind": "sometimes"` record emitted by `check.kind: invariants`) hit fewer than `min_hits` times across the run. The default is one hit. For example, a run can pass every safety check and still exit 1 because no fault landed during an in-flight operation.
 
 Fuss reports the unmet condition on stderr and leaves the individual trial verdicts intact. With `-json`, the summary's `properties` array reports `hits`, `min_hits`, `total_trials`, and `passed`. During calibration with `-kill=false`, an unmet `fault_during_inflight` or `fault_action_fired` assertion is marked `"skipped": "calibration"`.

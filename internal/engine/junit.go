@@ -47,10 +47,11 @@ type junitTrial struct {
 	Bundle       string
 	Summary      string
 	FailedChecks []string
-	// StartedReady and FaultsRan feed ClassifyTrial. Zero values keep a
-	// bare UNAVAILABLE trial inconclusive.
-	StartedReady bool
-	FaultsRan    bool
+	// StartedReady, FaultsRan, and FromInvariants feed ClassifyTrial. Zero
+	// values keep a bare UNAVAILABLE trial inconclusive.
+	StartedReady   bool
+	FaultsRan      bool
+	FromInvariants bool
 	// KnownBug is set when the trial matched a known_bugs entry. The live
 	// report then emits <skipped> instead of <failure>.
 	KnownBug      string
@@ -160,8 +161,9 @@ func junitTrialFrom(seed int64, result *adapterTrialResult, bundle string) junit
 		Bundle:       bundle,
 		Summary:      result.summary,
 		FailedChecks: checks,
-		StartedReady: result.startedReady,
-		FaultsRan:    nemesisFaultsRan(result.nemesis, result.nemesisRan),
+		StartedReady:   result.startedReady,
+		FaultsRan:      nemesisFaultsRan(result.nemesis, result.nemesisRan),
+		FromInvariants: len(result.invariants) > 0,
 	}
 }
 

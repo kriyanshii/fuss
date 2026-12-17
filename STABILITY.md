@@ -47,6 +47,7 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 | `history.jsonl` | One operation per line: `process`, `op`, `key`, `value`, `call_ns`, `return_ns`, `status`. Optional: `old_value`, `expected_version`, `version`, `from`, `to`, `amount`, `balances`, `target`, `error`. `history.edn` is the same history. |
 | `nemesis_events.json` | A JSON array. Each event has `timestamp_ns` and `action`. Optional: `targets`, `mode`, `direction`, `flow`, `details`, and the `run_command` fields (`name`, `phase`, `target_node_id`, `target_index`, `cmd`, `heal_cmd`, `at_ms`, `duration_ms`, `timeout_ms`, `on_error`, `exit_code`, `timed_out`, `stdout_tail`, `stderr_tail`, `pair`). |
 | `summary.txt` | The non-PASS checker text, when there is any. |
+| `invariants.json` | When `check.kind: invariants` produced valid JSONL invariant records. |
 | `porcupine.html` | When Porcupine wrote a trace. |
 | `triage.json` | Non-PASS only. `format` is `1`, and the file is at most 64 KiB. Keys: `verdict`, `seed`, `target`, `config_path`, `replay_command`, `failed_checks`, `unobserved_sometimes`, `fault_window`, `fault_window_truncated`, `op_excerpt`, `op_excerpt_truncated`, `log_tails`. |
 | `target.log`, `node_<id>.log` | Combined trial output, and one file per node when the trial wrote node logs. |
@@ -148,3 +149,21 @@ Exit precedence for a live sweep is `130`/`143`, then `2`, then `3`, then `1`, t
 ## `topology.crash_fs_io_mode` (additive, v1.1.0)
 
 `topology.crash_fs_io_mode` selects the FUSE I/O mode for `crash_fs` mounts: `"write_through"` (default when omitted; cached reads and `MAP_SHARED` `mmap` with synchronous write-through `FUSE_WRITE` and `CAP_WRITEBACK_CACHE` disabled) or `"direct"` (opt-in v1.0.0 `FOPEN_DIRECT_IO` mode). Any other value—including whitespace-padded values—or setting `crash_fs_io_mode` when `topology.crash_fs` is `false` is a setup error (exit `2`). Existing v1.0.0 scenarios that omit `crash_fs_io_mode` default to `"write_through"` and remain valid unchanged.
+
+## `check.kind: invariants` (additive)
+
+`check.kind: invariants` runs an external checker command after post-fault recovery and evaluates structured JSONL invariant records from its stdout:
+
+```yaml
+check:
+  kind: invariants
+  command: ["./scripts/check-invariants.sh"]
+  timeout: 60s
+  env:
+    CHECK_EXTRA: "1"
+```
+
+- **Validation (exit `2`):** `check.kind` accepts `""` or `"invariants"`. `kind: invariants` requires a non-empty `command` (argv list or `{command: [...]}` without `as`/`contains`), optional positive `timeout` (default `60s`), and optional `env` map. It cannot be combined with `for_each`, `http`, `miss_verdict`, `file_count`, `record_count`, `rules`, `porcupine`, `set`, or `eventually_available`.
+- **Read-only environment variables:** Before running the command, Fuss writes `nemesis_events.json` into the trial directory and exports `FUSS_TRIAL_DIR`, `FUSS_DATA_DIR`, `FUSS_FAULT_EVENTS_PATH`, `FUSS_NODE_URLS`, `FUSS_SEED`, and `FUSS_IS_CONTROL` (`"1"` for control trials, `"0"` otherwise).
+- **Strict JSONL stdout protocol:** Blank lines are ignored; each non-blank line must be a JSON object with non-empty `name`, `kind` (`"always"` or `"sometimes"`), required boolean `passed`, and optional `detail` (unknown keys and duplicate `name`s are rejected). Non-zero exit, timeout, zero lines, or invalid JSONL classifies as `UNKNOWN` (`ClassInconclusive`, exit `4` under `-strict-exit`).
+- **Classification & sweep aggregation:** All `always` passing with exit `0` is `PASS` (subject to workload ack evidence when a workload driver ran). Any `always` with `passed: false` is `FAIL` (`ClassCorrectnessFail`) with `check_reason` set to the first failed invariant's `name` so `known_bugs` (`property` / `reason_regex` / `log_regex`), `-replay-bundle`, and `-auto-shrink` target it cleanly. When multiple `always` invariants fail in the same trial, `known_bugs` classifies the trial as `ClassKnownFail` only when every failed invariant is matched by a rule—an unmatched novel invariant keeps the trial as `ClassCorrectnessFail`. `sometimes` records aggregate across live trials (`min_hits: 1`), surfacing in `-json` `summary.properties`, `UNMET_SOMETIMES`, and `-junit-xml`. Saved bundles include `invariants.json` and `fuss explain` renders failed `always` invariants and unobserved `sometimes` entries.

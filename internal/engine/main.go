@@ -463,7 +463,9 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 	var shrinkSeed int64
 	var shrinkResult *adapterTrialResult
 	var junitCases []junitTrial
+	trialsSeen := 0
 	err := runTrials(ctx, adapter, bin, seed, n, options.jobs, doKill, func(s int64, result *adapterTrialResult) error {
+		trialsSeen++
 		class, matched := classifyKnown(result, rules)
 		// correctnessFailure is ClassCorrectnessFail only. A matched trial is
 		// ClassKnownFail, so -auto-shrink does not select it.
@@ -499,7 +501,7 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 			}
 		}
 		acks += result.acks
-		observeProperties(tallies, result.properties)
+		observeTrialProperties(&tallies, result.properties, trialsSeen)
 		switch class {
 		case ClassPass:
 			passed++
@@ -716,6 +718,7 @@ type adapterTrialResult struct {
 	hasHistory    bool
 	porcupineHTML []byte
 	properties    []PropertyOutcome
+	invariants    []InvariantResult
 	summary       string
 	unmountFailed bool
 }
@@ -951,6 +954,9 @@ func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, bi
 	}
 	if props, ok := at.Data()["properties"].([]PropertyOutcome); ok {
 		result.properties = append([]PropertyOutcome(nil), props...)
+	}
+	if inv, ok := at.Data()["invariants"].([]InvariantResult); ok {
+		result.invariants = append([]InvariantResult(nil), inv...)
 	}
 	if bt, ok := at.(*BaseTrial); ok {
 		if log, ok := bt.Data()["history"].(*history.Log); ok && log != nil {

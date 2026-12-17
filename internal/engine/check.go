@@ -547,10 +547,20 @@ func propertyNote(cr CheckResult) string {
 }
 
 func (y *YAMLAdapter) finishCheck(t *BaseTrial, base CheckResult) CheckResult {
+	invOutcomes, _ := t.Data()["invariant_properties"].([]PropertyOutcome)
 	if !y.propertiesActive() {
+		if len(invOutcomes) > 0 {
+			t.Data()["properties"] = append([]PropertyOutcome(nil), invOutcomes...)
+		}
+		if y.cfg.Check.Kind == "invariants" {
+			return applyWorkloadAcks(t, base)
+		}
 		return base
 	}
 	outcomes, prop := y.evalProperties(t)
+	if len(invOutcomes) > 0 {
+		outcomes = mergePropertyOutcomes(outcomes, invOutcomes)
+	}
 	t.Data()["properties"] = outcomes
 	var result CheckResult
 	switch {
@@ -573,6 +583,23 @@ func (y *YAMLAdapter) finishCheck(t *BaseTrial, base CheckResult) CheckResult {
 		result = base
 	}
 	return applyWorkloadAcks(t, result)
+}
+
+func mergePropertyOutcomes(base, extra []PropertyOutcome) []PropertyOutcome {
+	out := make([]PropertyOutcome, 0, len(base)+len(extra))
+	seen := make(map[string]struct{}, len(base))
+	for _, o := range base {
+		out = append(out, o)
+		seen[o.Name] = struct{}{}
+	}
+	for _, o := range extra {
+		if _, dup := seen[o.Name]; dup {
+			continue
+		}
+		out = append(out, o)
+		seen[o.Name] = struct{}{}
+	}
+	return out
 }
 
 // applyWorkloadAcks replaces the placeholder evidence on a workload trial

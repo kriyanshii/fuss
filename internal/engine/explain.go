@@ -86,8 +86,9 @@ type BundleExplanation struct {
 	KnownBugIssue string           `json:"known_bug_issue,omitempty"`
 	Target        string           `json:"target,omitempty"`
 	Seed          int64            `json:"seed"`
-	Explanation   string           `json:"explanation"`
-	Timeline      []ExplainEvent   `json:"timeline"`
+	Explanation   string            `json:"explanation"`
+	Invariants    []InvariantResult `json:"invariants,omitempty"`
+	Timeline      []ExplainEvent    `json:"timeline"`
 	LogClues      []ExplainLogClue `json:"log_clues"`
 	ReplayCommand string           `json:"replay_command"`
 
@@ -137,6 +138,10 @@ func ExplainBundle(dir string, opts ExplainOptions) (*BundleExplanation, error) 
 	if err != nil {
 		return nil, err
 	}
+	invariants, err := loadInvariantsFile(clean)
+	if err != nil {
+		return nil, fmt.Errorf("explain: %w", err)
+	}
 	index := BuildAddrNodeIndex(b.Evidence.Topology)
 	exp := &BundleExplanation{
 		Dir:           clean,
@@ -146,6 +151,7 @@ func ExplainBundle(dir string, opts ExplainOptions) (*BundleExplanation, error) 
 		KnownBugIssue: b.KnownBugIssue,
 		Target:        b.Target.Name,
 		Seed:          b.Seed,
+		Invariants:    invariants,
 		ReplayCommand: replayCommand(clean),
 		Timeline:      []ExplainEvent{},
 		LogClues:      []ExplainLogClue{},
@@ -161,6 +167,8 @@ func ExplainBundle(dir string, opts ExplainOptions) (*BundleExplanation, error) 
 		fillLiveness(exp, "all_nodes_ready", summary, events)
 	case isEventuallyFailure(b, summary):
 		fillLiveness(exp, "eventually_available", summary, events)
+	case len(invariants) > 0 && b.Verdict != "PASS":
+		fillInvariants(exp, invariants, summary, events)
 	case b.Verdict == "PASS":
 		fillPass(exp, ops, events)
 	default:
@@ -367,6 +375,76 @@ func fillPass(exp *BundleExplanation, ops []history.OpRecord, events []NemesisEv
 	faults := injectedFaults(events)
 	exp.Explanation = explainPass(acks, faults)
 	exp.Timeline = faultEventsOnly(faults)
+}
+
+func fillInvariants(exp *BundleExplanation, invariants []InvariantResult, summary string, events []NemesisEvent) {
+	faults := injectedFaults(events)
+	var failedAlways []InvariantResult
+	var unobservedSometimes []InvariantResult
+	for _, inv := range invariants {
+		switch {
+		case inv.Kind == "always" && !inv.Passed:
+			failedAlways = append(failedAlways, inv)
+		case inv.Kind == "sometimes" && !inv.Passed:
+			unobservedSometimes = append(unobservedSometimes, inv)
+		}
+	}
+	formatInv := func(inv InvariantResult) string {
+		if inv.Detail != "" {
+			return fmt.Sprintf("%s (%s)", inv.Name, inv.Detail)
+		}
+		return inv.Name
+	}
+	var b strings.Builder
+	if len(faults) > 0 {
+		fmt.Fprintf(&b, "After %s, ", faultSentence(faults))
+	}
+	if len(failedAlways) > 0 {
+		parts := make([]string, 0, len(failedAlways))
+		for _, inv := range failedAlways {
+			parts = append(parts, formatInv(inv))
+		}
+		if len(faults) > 0 {
+			fmt.Fprintf(&b, "invariants failed: %s.", strings.Join(parts, "; "))
+		} else {
+			fmt.Fprintf(&b, "Invariants failed: %s.", strings.Join(parts, "; "))
+		}
+	} else {
+		detail := firstNonEmptyLine(summary)
+		if detail == "" {
+			detail = fmt.Sprintf("verdict %s", exp.Verdict)
+		}
+		if len(faults) > 0 {
+			fmt.Fprintf(&b, "the trial ended as %s: %s", exp.Verdict, ensurePeriod(detail))
+		} else {
+			b.WriteString(ensurePeriod(detail))
+		}
+	}
+	if len(unobservedSometimes) > 0 {
+		parts := make([]string, 0, len(unobservedSometimes))
+		for _, inv := range unobservedSometimes {
+			parts = append(parts, formatInv(inv))
+		}
+		fmt.Fprintf(&b, " Unobserved sometimes: %s.", strings.Join(parts, "; "))
+	}
+	exp.Explanation = b.String()
+
+	timeline := faultEventsOnly(faults)
+	for _, inv := range failedAlways {
+		s := fmt.Sprintf("invariant %s failed", inv.Name)
+		if inv.Detail != "" {
+			s += ": " + inv.Detail
+		}
+		timeline = append(timeline, ExplainEvent{TimeNS: math.MaxInt64, Kind: "illegal", Summary: s})
+	}
+	for _, inv := range unobservedSometimes {
+		s := fmt.Sprintf("sometimes %s not observed", inv.Name)
+		if inv.Detail != "" {
+			s += ": " + inv.Detail
+		}
+		timeline = append(timeline, ExplainEvent{TimeNS: math.MaxInt64, Kind: "note", Summary: s})
+	}
+	exp.Timeline = timeline
 }
 
 func fillGeneric(exp *BundleExplanation, summary string, events []NemesisEvent) {

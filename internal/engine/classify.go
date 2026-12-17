@@ -61,6 +61,10 @@ type TrialFacts struct {
 	// FaultsRan is true when a nemesis fault action actually fired. Skipped,
 	// errored, and no-op events do not count.
 	FaultsRan bool
+	// FromInvariants is true when the trial result came from check.kind: invariants.
+	// Built-in vacuous FAIL reasons (bank_no_transfers, no_acknowledged_writes,
+	// pre-fault all_nodes_ready) do not downgrade an invariant failure.
+	FromInvariants bool
 }
 
 // ClassifyTrial maps one trial onto ClassPass, ClassCorrectnessFail, or
@@ -94,7 +98,7 @@ func ClassifyTrial(f TrialFacts) TrialClass {
 // workload produced no evidence, or all_nodes_ready fired before the cluster
 // passed its initial ready check.
 func vacuousOrPreFaultFailure(f TrialFacts) bool {
-	if f.Verdict != "FAIL" {
+	if f.Verdict != "FAIL" || f.FromInvariants {
 		return false
 	}
 	switch f.Reason {
@@ -137,19 +141,21 @@ func factsFromResult(result *adapterTrialResult) TrialFacts {
 		return TrialFacts{}
 	}
 	return TrialFacts{
-		Verdict:      result.verdict,
-		Reason:       result.reason,
-		StartedReady: result.startedReady,
-		FaultsRan:    nemesisFaultsRan(result.nemesis, result.nemesisRan),
+		Verdict:        result.verdict,
+		Reason:         result.reason,
+		StartedReady:   result.startedReady,
+		FaultsRan:      nemesisFaultsRan(result.nemesis, result.nemesisRan),
+		FromInvariants: len(result.invariants) > 0,
 	}
 }
 
 func trialFacts(tr junitTrial) TrialFacts {
 	return TrialFacts{
-		Verdict:      tr.Verdict,
-		Reason:       tr.Reason,
-		StartedReady: tr.StartedReady,
-		FaultsRan:    tr.FaultsRan,
+		Verdict:        tr.Verdict,
+		Reason:         tr.Reason,
+		StartedReady:   tr.StartedReady,
+		FaultsRan:      tr.FaultsRan,
+		FromInvariants: tr.FromInvariants,
 	}
 }
 
@@ -182,10 +188,18 @@ func classifyKnown(result *adapterTrialResult, rules []knownBug) (TrialClass, kn
 }
 
 // matchKnownBug returns the first rule whose every non-empty constraint
-// matches. A rule with neither regex is ignored.
+// matches. A rule with neither regex is ignored. For check.kind: invariants
+// trials with failed always/eventually properties, every failed property must
+// be matched by at least one rule so a known bug cannot silently mask a second
+// novel invariant failure in the same trial.
 func matchKnownBug(rules []knownBug, result *adapterTrialResult) (knownBugMatch, bool) {
 	if result == nil {
 		return knownBugMatch{}, false
+	}
+	if len(result.invariants) > 0 {
+		if match, handled, ok := matchKnownBugInvariants(rules, result); handled {
+			return match, ok
+		}
 	}
 	detail := knownBugDetail(result)
 	for i := range rules {
@@ -194,6 +208,61 @@ func matchKnownBug(rules []knownBug, result *adapterTrialResult) (knownBugMatch,
 		}
 	}
 	return knownBugMatch{}, false
+}
+
+func matchKnownBugInvariants(rules []knownBug, result *adapterTrialResult) (knownBugMatch, bool, bool) {
+	var failed []PropertyOutcome
+	for _, prop := range result.properties {
+		if prop.Kind != "sometimes" && !prop.Hit {
+			failed = append(failed, prop)
+		}
+	}
+	if len(failed) == 0 {
+		return knownBugMatch{}, false, false
+	}
+	bestIdx := -1
+	for _, prop := range failed {
+		invDetail := prop.Name
+		if prop.Note != "" {
+			invDetail += "\n" + prop.Note
+		}
+		matched := false
+		for i := range rules {
+			if knownBugRuleMatchesProperty(&rules[i], result, prop.Name, invDetail) {
+				matched = true
+				if bestIdx < 0 || i < bestIdx {
+					bestIdx = i
+				}
+				break
+			}
+		}
+		if !matched {
+			return knownBugMatch{}, true, false
+		}
+	}
+	if bestIdx < 0 {
+		return knownBugMatch{}, true, false
+	}
+	return knownBugMatch{Name: rules[bestIdx].Name, Issue: rules[bestIdx].Issue}, true, true
+}
+
+func knownBugRuleMatchesProperty(rule *knownBug, result *adapterTrialResult, propName, propDetail string) bool {
+	if rule == nil || (rule.Reason == nil && rule.Log == nil) {
+		return false
+	}
+	if rule.Verdict != "" && result.verdict != rule.Verdict {
+		return false
+	}
+	if rule.Property != "" && propName != rule.Property {
+		return false
+	}
+	if rule.Reason != nil && !rule.Reason.MatchString(propDetail) {
+		return false
+	}
+	if rule.Log != nil && !knownBugLogMatch(result.dir, rule.Log) {
+		return false
+	}
+	return true
 }
 
 func knownBugRuleMatches(rule *knownBug, result *adapterTrialResult, detail string) bool {

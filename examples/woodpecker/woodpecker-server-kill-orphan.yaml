@@ -1,46 +1,85 @@
 # Woodpecker v3.21.0 abrupt woodpecker-server SIGKILL reproducer.
-# Node 0 = woodpecker-server (SQLite), Node 1 = woodpecker-agent (local), Node 2 = mockforge.
+# Roles: forge (sidecar mockforge), server (woodpecker-server + SQLite), agent (local backend).
 # Simulates 100ms forge API latency so kill_node lands between SQLite CreatePipeline
 # (status=created) and queue TaskInsert, exposing permanently orphaned created pipelines.
 # No known_bugs entry: an unpatched v3.21.0 build fails no_orphaned_workflows and exits 1.
 name: woodpecker-server-kill-orphan
-binary:
-  default: woodpecker-server
 env:
-  WOODPECKER_PROBE_FORGE_DELAY: "100ms"
-  WOODPECKER_PROBE_STEP_SLEEP: "0.5"
   WOODPECKER_PROBE_DRAIN_SEC: "30"
 topology:
-  nodes: 3
-  client_via_proxy: true
-  peers:
-    via_proxy: true
-  proxy_mode: per_pair
-  data_dir: "${dir}/node${i}"
-  ports:
-    base: 0
-    client_base: 0
-  start:
-    - /bin/bash
-    - examples/woodpecker/scripts/start-node.sh
-    - "${i}"
-    - "${data_dir}"
-    - "${port}"
-    - "${client_port}"
-    - "${dir}"
-    - "${peer_addr_0}"
-    - "${client_addr_2}"
-    - "${binary}"
+  roles:
+    - name: forge
+      sidecar: true
+      binary: "${MOCKFORGE_BIN}"
+      ports: { base: 0 }
+      start:
+        - "${binary}"
+        - -addr
+        - "127.0.0.1:${port}"
+        - -markers-file
+        - "${dir}/markers.log"
+        - -step-sleep
+        - "0.5"
+        - -api-delay
+        - "100ms"
+      ready:
+        - curl
+        - -fsS
+        - --connect-timeout
+        - "1"
+        - --max-time
+        - "2"
+        - "http://127.0.0.1:${port}/healthz"
+    - name: server
+      count: 1
+      binary: "${WOODPECKER_SERVER_BIN}"
+      ports: { base: 0, client_base: 0 }
+      client_via_proxy: false
+      env:
+        WOODPECKER_SERVER_ADDR: "127.0.0.1:${client_port}"
+        WOODPECKER_GRPC_ADDR: "127.0.0.1:${port}"
+        WOODPECKER_HOST: "http://127.0.0.1:${client_port}"
+        WOODPECKER_AGENT_SECRET: "probe-secret-1234567890"
+        WOODPECKER_GRPC_SECRET: "probe-grpc-secret-1234567890"
+        WOODPECKER_DATABASE_DRIVER: "sqlite3"
+        WOODPECKER_DATABASE_DATASOURCE: "${data_dir}/woodpecker.sqlite"
+        WOODPECKER_GITEA: "true"
+        WOODPECKER_GITEA_URL: "http://${addr_forge}"
+        WOODPECKER_GITEA_CLIENT: "probe"
+        WOODPECKER_GITEA_SECRET: "probe"
+        WOODPECKER_OPEN: "true"
+        WOODPECKER_ADMIN: "probe"
+        WOODPECKER_KEEPALIVE_MIN_TIME: "2s"
+        WOODPECKER_LOG_LEVEL: "info"
+      start: ["${binary}"]
+      ready:
+        - /bin/bash
+        - examples/woodpecker/scripts/ready-server.sh
+        - "${client_addr_server}"
+        - "${dir}"
+    - name: agent
+      count: 1
+      binary: "${WOODPECKER_AGENT_BIN}"
+      ports: { base: 0 }
+      env:
+        WOODPECKER_SERVER: "${peer_proxy_to_server}"
+        WOODPECKER_AGENT_SECRET: "probe-secret-1234567890"
+        WOODPECKER_BACKEND: "local"
+        WOODPECKER_AGENT_CONFIG_FILE: "${data_dir}/agent.conf"
+        WOODPECKER_MAX_WORKFLOWS: "2"
+        WOODPECKER_CONNECT_RETRY_DELAY: "1s"
+        WOODPECKER_CONNECT_RETRY_COUNT: "30"
+        WOODPECKER_KEEPALIVE_TIME: "5s"
+        WOODPECKER_KEEPALIVE_TIMEOUT: "3s"
+        WOODPECKER_HEALTHCHECK: "true"
+        WOODPECKER_HEALTHCHECK_ADDR: "127.0.0.1:${port}"
+        WOODPECKER_LOG_LEVEL: "info"
+      start: ["${binary}"]
+      ready:
+        - /bin/sh
+        - -c
+        - 'test -s "${data_dir}/agent.conf" && curl -fsS --connect-timeout 1 --max-time 2 "http://127.0.0.1:${port}/healthz" >/dev/null'
   ready:
-    command:
-      - /bin/bash
-      - examples/woodpecker/scripts/ready.sh
-      - "${i}"
-      - "${data_dir}"
-      - "${client_port}"
-      - "${dir}"
-      - "${client_addr_2}"
-    contains: READY
     timeout: 30s
   stop_grace: 2s
 nemesis:
@@ -50,7 +89,7 @@ nemesis:
   quiet_period: 3s
   actions:
     - type: kill_node
-      target: "0"
+      target: server
       restart_delay: 1s
       weight: 1
 workload:
@@ -59,7 +98,7 @@ workload:
   rate: 4
   keyspace: 1
   timeout: 4000ms
-  targets: "${client_addr_0}"
+  targets: "${client_addr_server}"
   exec:
     put:
       - /bin/bash

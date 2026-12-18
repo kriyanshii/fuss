@@ -1734,19 +1734,27 @@ func TestWoodpeckerYAMLLoads(t *testing.T) {
 				t.Fatalf("name %q known_bugs %d", a.cfg.Name, len(a.cfg.KnownBugs))
 			}
 			topo := a.cfg.Topology
-			if topo.Nodes != 3 || topo.CrashFS || !topo.Peers.ViaProxy || topo.ProxyMode != "per_pair" {
+			if !topo.isRoleBased() || len(topo.Roles) != 3 || topo.CrashFS || !topo.peerProxiesEnabled() || topo.ProxyMode != "per_pair" {
 				t.Fatalf("topology %+v", topo)
 			}
-			start := strings.Join(topo.Start, " ")
-			if !strings.Contains(start, "examples/woodpecker/scripts/start-node.sh") || !strings.Contains(start, "${binary}") {
-				t.Fatalf("start %v", topo.Start)
+			forge, server, agent := topo.Roles[0], topo.Roles[1], topo.Roles[2]
+			if forge.Name != "forge" || !forge.Sidecar || forge.Binary != "${MOCKFORGE_BIN}" {
+				t.Fatalf("forge role %+v", forge)
 			}
-			ready := strings.Join(topo.Ready.Command, " ")
-			if !strings.Contains(ready, "examples/woodpecker/scripts/ready.sh") || topo.Ready.Contains != "READY" {
-				t.Fatalf("ready %+v", topo.Ready)
+			if server.Name != "server" || server.Sidecar || server.Binary != "${WOODPECKER_SERVER_BIN}" || server.ClientViaProxy || !server.Ports.hasClientBase() {
+				t.Fatalf("server role %+v", server)
+			}
+			if server.Env["WOODPECKER_GITEA_URL"] != "http://${addr_forge}" {
+				t.Fatalf("server WOODPECKER_GITEA_URL = %q", server.Env["WOODPECKER_GITEA_URL"])
+			}
+			if !strings.Contains(strings.Join(server.Ready.Command, " "), "examples/woodpecker/scripts/ready-server.sh") {
+				t.Fatalf("server ready %+v", server.Ready)
+			}
+			if agent.Name != "agent" || agent.Sidecar || agent.Binary != "${WOODPECKER_AGENT_BIN}" || agent.Env["WOODPECKER_SERVER"] != "${peer_proxy_to_server}" {
+				t.Fatalf("agent role %+v", agent)
 			}
 			w := a.cfg.Workload
-			if w.Driver != "exec_op" || w.Targets != "${client_addr_0}" || !strings.Contains(strings.Join(w.Exec.Put, " "), "examples/woodpecker/scripts/trigger-op.sh") {
+			if w.Driver != "exec_op" || w.Targets != "${client_addr_server}" || !strings.Contains(strings.Join(w.Exec.Put, " "), "examples/woodpecker/scripts/trigger-op.sh") {
 				t.Fatalf("workload %+v", w)
 			}
 			if a.cfg.Check.Kind != "invariants" || !strings.Contains(strings.Join(a.cfg.Check.Command.Command, " "), "examples/woodpecker/scripts/check-invariants.sh") {
@@ -1754,9 +1762,15 @@ func TestWoodpeckerYAMLLoads(t *testing.T) {
 			}
 			foundAction := false
 			for _, act := range a.cfg.Nemesis.Actions {
-				if act.Type == tc.action {
-					foundAction = true
-					break
+				if act.Type != tc.action {
+					continue
+				}
+				foundAction = true
+				if tc.action == "kill_node" && act.Target != "server" {
+					t.Fatalf("kill_node target = %q, want server", act.Target)
+				}
+				if tc.action == "cut_link" && (act.From != "agent" || act.To != "server") {
+					t.Fatalf("cut_link endpoints = %q -> %q, want agent -> server", act.From, act.To)
 				}
 			}
 			if !foundAction {

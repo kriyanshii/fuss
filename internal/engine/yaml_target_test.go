@@ -546,7 +546,7 @@ func TestDgraphYAMLLoads(t *testing.T) {
 	if a.cfg.Name != "dgraph" || topo.Nodes != 3 || !topo.ClientViaProxy || !topo.Peers.ViaProxy || topo.ProxyMode != "per_node_owned" {
 		t.Fatalf("topology %+v", topo)
 	}
-	if topo.Ports.Base != 7080 || topo.Ports.ClientBase != 8080 || topo.Peers.PortName != "" || len(topo.Ports.Names) != 0 {
+	if topo.Ports.Base != 7080 || topo.Ports.clientBase() != 8080 || !topo.Ports.hasClientBase() || topo.Peers.PortName != "" || len(topo.Ports.Names) != 0 {
 		t.Fatalf("ports %+v, peer port %q", topo.Ports, topo.Peers.PortName)
 	}
 	wantStart := []string{"/bin/sh", "examples/dgraph/start-node.sh", "${i}", "${dir}", "${data_dir}", "${binary}", "${port}", "${client_port}", "${node_proxy_addr_0}", "${node_proxy_addr_1}", "${node_proxy_addr_2}"}
@@ -589,7 +589,7 @@ func TestSeaweedfsYAMLLoads(t *testing.T) {
 	if topo.ProxyMode != "per_pair" {
 		t.Fatalf("proxy_mode %s", topo.ProxyMode)
 	}
-	if topo.Ports.ClientBase != 0 || len(topo.Ports.Names) != 5 ||
+	if topo.Ports.clientBase() != 0 || !topo.Ports.hasClientBase() || len(topo.Ports.Names) != 5 ||
 		topo.Ports.Names[0] != "master" || topo.Ports.Names[1] != "master_grpc" ||
 		topo.Ports.Names[2] != "volume" || topo.Ports.Names[3] != "volume_grpc" ||
 		topo.Ports.Names[4] != "filer_grpc" {

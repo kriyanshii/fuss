@@ -31,6 +31,10 @@ name is still scanned for a later name. Any other `${...}` is left as written.
 | `${key}` | see below | During the workload, the expanded `workload.ack.key`, or `<seed>-<n>` when that field is empty and `${n}` is non-empty. During an ack check, each key parsed from an `ack ` line. Otherwise empty. |
 | `${i}` | node index as decimal | While expanding topology fields for one node (`0` .. `nodes-1`). Empty on every other expansion. |
 | `${port}` | that node's listen port | Same topology expansion. From `topology.ports.base`, or a free port when that base is `0`. |
+| `${client_port}` | that node's client listen port | Topology expansion when `topology.ports.client_base` is set (including `0`) or `topology.client_via_proxy` is true. Distinct from `${port}`. |
+| `${client_addr_<j>}` | node `j`'s client address (`host:port`) | Same expansion (and workload templates). Points to node `j`'s client proxy when `client_via_proxy` is true, or `127.0.0.1:${client_port}` directly when `client_base` is set without `client_via_proxy`. |
+| `${client_addrs}` | comma-joined client addresses | Same; every `${client_addr_<j>}` for `j = 0 .. nodes-1`. |
+| `${client_proxy}` | that node's client proxy listen addr | Topology expansion when `topology.client_via_proxy` is true. Empty when `client_via_proxy` is false. |
 | `${port_<name>}` | named listen port | Set when `topology.ports.names` lists `<name>`. `${port}` is still set. |
 | `${addr_<name>}` | `127.0.0.1:${port_<name>}` | Same expansion. The direct address for that listener. |
 | `${data_dir}` | that node's data directory | Same topology expansion. The expanded `topology.data_dir`. |
@@ -435,7 +439,27 @@ given any other value. Example: `crash_fs_io_mode: direct`
 
 **`topology.ports.base`** (int, default: `0`). When `0`, each node gets a
 free `127.0.0.1` port. When greater than zero, node `i` uses `base + i`.
+Negative values or ranges exceeding `65535` are rejected at load.
 Example: `ports: { base: 0 }`
+
+**`topology.ports.client_base`** (optional int, default: omitted). When
+explicitly set (including `0`) or when `topology.client_via_proxy` is true,
+each node gets a distinct client listen port (`${client_port}`, `ClientAddr`),
+non-colliding with `${port}` and named ports: `0` allocates a free ephemeral
+port per node, and a positive value assigns `client_base + i`. Setting
+`client_base` with `client_via_proxy: false` exposes `${client_port}`,
+`${client_addr_<j>}`, and `${client_addrs}` directly on `127.0.0.1:<client_port>`
+without spinning up client TCP proxies. Omitting `client_base` with
+`client_via_proxy: false` preserves single-port behavior (`ClientAddr` aliases
+`${port}`). Negative values, ranges exceeding `65535`, or static ranges
+overlapping `ports.base` (including `ports.names` slots) are rejected at load.
+Example: `ports: { base: 0, client_base: 0 }`
+
+**`topology.client_via_proxy`** (bool, default: `false`). When true, Fuss
+allocates a distinct client port per node (using `ports.client_base`, or
+ephemeral ports when omitted or `0`) and fronts each one with a client
+`proxy.Link` (`${client_proxy}`, `ClientProxyAddr`, `${client_addrs}`).
+Required by `isolate_client`. Example: `client_via_proxy: true`
 
 **`topology.ports.names`** (list of strings, default: empty). Extra listen
 ports for each node, beside `${port}`. A name is a lowercase letter followed

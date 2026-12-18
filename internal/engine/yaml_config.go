@@ -288,8 +288,21 @@ type NemesisEvent struct {
 
 type yamlTopoPorts struct {
 	Base       int      `yaml:"base"`        // 0 means pick a free port per node
-	ClientBase int      `yaml:"client_base"` // 0 means a free client port per node when client_via_proxy is set
+	ClientBase *int     `yaml:"client_base"` // nil = omitted; 0 = free client port per node; >0 = fixed client_base + i
 	Names      []string `yaml:"names"`       // extra per-node ports; ${port} stays the original listen port
+}
+
+func (p yamlTopoPorts) hasClientBase() bool { return p.ClientBase != nil }
+
+func (p yamlTopoPorts) clientBase() int {
+	if p.ClientBase == nil {
+		return 0
+	}
+	return *p.ClientBase
+}
+
+func (t yamlTopology) hasClientPorts() bool {
+	return t.ClientViaProxy || t.Ports.hasClientBase()
 }
 
 // yamlTopoReady is a per-node readiness check. File (path exists, optional
@@ -709,9 +722,24 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 		}
 		cfg.Topology.ObjectStore.Upstream = up
 	}
-	if cfg.Topology.ClientViaProxy && cfg.Topology.Nodes > 0 && cfg.Topology.Ports.Base > 0 && cfg.Topology.Ports.ClientBase > 0 {
-		if portRangesOverlap(cfg.Topology.Ports.Base, cfg.Topology.Ports.ClientBase, cfg.Topology.Nodes) {
-			return nil, fmt.Errorf("target-config %s: topology.ports.base and topology.ports.client_base ranges overlap", path)
+	if cfg.Topology.Ports.Base < 0 || cfg.Topology.Ports.Base > 65535 {
+		return nil, fmt.Errorf("target-config %s: topology.ports.base must be between 0 and 65535", path)
+	}
+	if cfg.Topology.Ports.hasClientBase() && (cfg.Topology.Ports.clientBase() < 0 || cfg.Topology.Ports.clientBase() > 65535) {
+		return nil, fmt.Errorf("target-config %s: topology.ports.client_base must be between 0 and 65535", path)
+	}
+	if cfg.Topology.Nodes > 0 {
+		baseSlots := cfg.Topology.Nodes * (len(cfg.Topology.Ports.Names) + 1)
+		if cfg.Topology.Ports.Base > 0 && cfg.Topology.Ports.Base+baseSlots-1 > 65535 {
+			return nil, fmt.Errorf("target-config %s: topology.ports.base range exceeds 65535", path)
+		}
+		if cfg.Topology.hasClientPorts() && cfg.Topology.Ports.clientBase() > 0 {
+			if cfg.Topology.Ports.clientBase()+cfg.Topology.Nodes-1 > 65535 {
+				return nil, fmt.Errorf("target-config %s: topology.ports.client_base range exceeds 65535", path)
+			}
+			if cfg.Topology.Ports.Base > 0 && portSpansOverlap(cfg.Topology.Ports.Base, baseSlots, cfg.Topology.Ports.clientBase(), cfg.Topology.Nodes) {
+				return nil, fmt.Errorf("target-config %s: topology.ports.base and topology.ports.client_base ranges overlap", path)
+			}
 		}
 	}
 

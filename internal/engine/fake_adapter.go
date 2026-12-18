@@ -255,9 +255,10 @@ func (f *FakeAdapter) RunControl(name string, seed int64, binaryPath string) err
 			return err
 		}
 
-		time.Sleep(50 * time.Millisecond)
-		cmd.Process.Kill()
-		cmd.Wait()
+		markerPath := t.Data()["markerPath"].(string)
+		waitForFile(markerPath, 2*time.Second)
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
 
 		problems := fa.Check(t, true, "middle")
 		if len(problems) == 0 {

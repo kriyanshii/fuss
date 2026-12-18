@@ -154,7 +154,7 @@ type topologyRuntime struct {
 	backingDirs   []string
 	triggerWG     sync.WaitGroup
 	triggerCancel context.CancelFunc
-	ports         []int
+	portLeases    []portLease
 	procs         *procTracker
 	stopOnce      sync.Once
 	stopErr       error
@@ -553,12 +553,6 @@ func (rt *topologyRuntime) cutObserved() bool {
 	return false
 }
 
-var (
-	reservedPortMu sync.Mutex
-	reservedPorts  = map[int]struct{}{}
-	nextPort       = firstDynamicPort + int(time.Now().UnixNano()%dynamicPortCount)
-)
-
 func portRangesOverlap(a, b, n int) bool {
 	return portSpansOverlap(a, n, b, n)
 }
@@ -572,83 +566,24 @@ func portSpansOverlap(aStart, aCount, bStart, bCount int) bool {
 	return aStart <= bEnd && bStart <= aEnd
 }
 
-const (
-	firstDynamicPort = 49152
-	lastDynamicPort  = 65535
-	dynamicPortCount = lastDynamicPort - firstDynamicPort + 1
-)
-
-// freePort skips reserved ports before binding. A kernel-selected port would
-// briefly bind a reserved address if its node was starting or restarting.
-func freePort() (int, net.Listener, error) {
-	reservedPortMu.Lock()
-	defer reservedPortMu.Unlock()
-	for range dynamicPortCount {
-		port := nextPort
-		nextPort--
-		if nextPort < firstDynamicPort {
-			nextPort = lastDynamicPort
-		}
-		if _, used := reservedPorts[port]; used {
-			continue
-		}
-		ln, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
-		if errors.Is(err, syscall.EADDRINUSE) {
-			continue
-		}
-		if err != nil {
-			return 0, nil, err
-		}
-		reservedPorts[port] = struct{}{}
-		return port, ln, nil
-	}
-	return 0, nil, fmt.Errorf("no free topology port in %d-%d", firstDynamicPort, lastDynamicPort)
-}
-
-const maxProxyStartAttempts = 8
-
-// Reserve proxy ports until teardown finishes. A node can still be using
-// them while another trial starts, even after its own listeners close.
+// Reserve proxy ports until teardown finishes. The listener is bound directly
+// inside [20000, 32767] and handed to proxy.Link without a close/rebind gap.
 func (rt *topologyRuntime) startProxy(upstream string) (*proxy.Link, error) {
-	var lastErr error
-	for range maxProxyStartAttempts {
-		port, probe, err := freePort()
-		if err != nil {
-			return nil, err
-		}
-		addr := probe.Addr().String()
-		_ = probe.Close()
-		link, err := proxy.New(addr, upstream)
-		if err == nil {
-			err = link.Start()
-		}
-		if err == nil {
-			rt.ports = append(rt.ports, port)
-			return link, nil
-		}
-		releaseReservedPorts([]int{port})
-		lastErr = err
-		if !errors.Is(err, syscall.EADDRINUSE) {
-			return nil, err
-		}
+	lease, ln, err := freePort()
+	if err != nil {
+		return nil, err
 	}
-	return nil, lastErr
-}
-
-func releaseReservedPorts(ports []int) {
-	reservedPortMu.Lock()
-	defer reservedPortMu.Unlock()
-	for _, port := range ports {
-		delete(reservedPorts, port)
+	link, err := proxy.New(ln.Addr().String(), upstream)
+	if err == nil {
+		err = link.StartListener(ln)
 	}
-}
-
-func listenerPorts(lns []net.Listener) []int {
-	ports := make([]int, 0, len(lns))
-	for _, ln := range lns {
-		ports = append(ports, ln.Addr().(*net.TCPAddr).Port)
+	if err != nil {
+		_ = ln.Close()
+		lease.release()
+		return nil, err
 	}
-	return ports
+	rt.portLeases = append(rt.portLeases, lease)
+	return link, nil
 }
 
 func closeListeners(lns []net.Listener) {
@@ -674,7 +609,7 @@ func validPortName(name string) bool {
 	return true
 }
 
-func (y *YAMLAdapter) reserveFixedTopologyPorts() ([]int, error) {
+func (y *YAMLAdapter) reserveFixedTopologyPorts() ([]portLease, error) {
 	topo := y.cfg.Topology
 	var ports []int
 	if !topo.isRoleBased() {
@@ -707,20 +642,10 @@ func (y *YAMLAdapter) reserveFixedTopologyPorts() ([]int, error) {
 			}
 		}
 	}
-	reservedPortMu.Lock()
-	defer reservedPortMu.Unlock()
-	for _, port := range ports {
-		if _, used := reservedPorts[port]; used {
-			return nil, fmt.Errorf("topology: port %d is already reserved", port)
-		}
-	}
-	for _, port := range ports {
-		reservedPorts[port] = struct{}{}
-	}
-	return ports, nil
+	return defaultPortAllocator.reserveFixed(ports)
 }
 
-func (y *YAMLAdapter) allocateNodePorts(n int) ([]int, map[string][]int, []net.Listener, error) {
+func (y *YAMLAdapter) allocateNodePorts(n int) ([]int, map[string][]int, []net.Listener, []portLease, error) {
 	specs := y.cfg.Topology.nodeSpecs()
 	if len(specs) != n {
 		specs = make([]topologyNodeSpec, n)
@@ -739,10 +664,10 @@ func (y *YAMLAdapter) allocateNodePorts(n int) ([]int, map[string][]int, []net.L
 		seen := map[string]bool{}
 		for _, name := range spec.Ports.Names {
 			if !validPortName(name) {
-				return nil, nil, nil, fmt.Errorf("topology.ports.names: invalid name %q", name)
+				return nil, nil, nil, nil, fmt.Errorf("topology.ports.names: invalid name %q", name)
 			}
 			if seen[name] {
-				return nil, nil, nil, fmt.Errorf("topology.ports.names: duplicate %q", name)
+				return nil, nil, nil, nil, fmt.Errorf("topology.ports.names: duplicate %q", name)
 			}
 			seen[name] = true
 			if _, ok := named[name]; !ok {
@@ -752,50 +677,52 @@ func (y *YAMLAdapter) allocateNodePorts(n int) ([]int, map[string][]int, []net.L
 	}
 	legacy := make([]int, n)
 	var held []net.Listener
+	var leases []portLease
 	cleanupHeld := func() {
-		heldPorts := listenerPorts(held)
 		closeListeners(held)
-		releaseReservedPorts(heldPorts)
+		releasePortLeases(leases)
 	}
 	for i, spec := range specs {
-		p, ln, err := onePortForSpec(spec, 0)
+		p, ln, lease, err := onePortForSpec(spec, 0)
 		if err != nil {
 			cleanupHeld()
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		if ln != nil {
 			held = append(held, ln)
+			leases = append(leases, lease)
 		}
 		legacy[i] = p
 		for slot, name := range spec.Ports.Names {
-			p, ln, err := onePortForSpec(spec, slot+1)
+			p, ln, lease, err := onePortForSpec(spec, slot+1)
 			if err != nil {
 				cleanupHeld()
-				return nil, nil, nil, err
+				return nil, nil, nil, nil, err
 			}
 			if ln != nil {
 				held = append(held, ln)
+				leases = append(leases, lease)
 			}
 			named[name][i] = p
 		}
 	}
-	return legacy, named, held, nil
+	return legacy, named, held, leases, nil
 }
 
-func onePortForSpec(spec topologyNodeSpec, slot int) (int, net.Listener, error) {
+func onePortForSpec(spec topologyNodeSpec, slot int) (int, net.Listener, portLease, error) {
 	base := spec.Ports.Base
 	if base == 0 {
-		p, ln, err := freePort()
+		lease, ln, err := freePort()
 		if err != nil {
-			return 0, nil, fmt.Errorf("topology: free port: %w", err)
+			return 0, nil, portLease{}, fmt.Errorf("topology: free port: %w", err)
 		}
-		return p, ln, nil
+		return lease.port, ln, lease, nil
 	}
 	count := spec.RoleCount
 	if count <= 0 {
 		count = 1
 	}
-	return base + count*slot + spec.RoleIndex, nil, nil
+	return base + count*slot + spec.RoleIndex, nil, portLease{}, nil
 }
 
 func setNodePortVars(vars map[string]string, port int, named map[string][]int, i int) {
@@ -847,13 +774,13 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 	if err != nil {
 		return nil, err
 	}
-	fixedPorts, err := y.reserveFixedTopologyPorts()
+	fixedLeases, err := y.reserveFixedTopologyPorts()
 	if err != nil {
 		return nil, err
 	}
-	ports, namedPorts, heldListeners, err := y.allocateNodePorts(n)
+	ports, namedPorts, heldListeners, dynamicLeases, err := y.allocateNodePorts(n)
 	if err != nil {
-		releaseReservedPorts(fixedPorts)
+		releasePortLeases(fixedLeases)
 		return nil, err
 	}
 	releaseHeldPorts := func() {
@@ -863,7 +790,7 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 	defer releaseHeldPorts()
 
 	rt := &topologyRuntime{
-		ports:        append(fixedPorts, listenerPorts(heldListeners)...),
+		portLeases:   append(fixedLeases, dynamicLeases...),
 		procs:        newProcTracker(),
 		Nodes:        make([]*topologyNode, n),
 		ProxyMode:    topo.ProxyMode,
@@ -1038,13 +965,13 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			clientBase := spec.Ports.clientBase()
 			p := clientBase + spec.RoleIndex
 			if clientBase == 0 {
-				fp, ln, err := freePort()
+				lease, ln, err := freePort()
 				if err != nil {
 					return nil, fmt.Errorf("topology: free client port: %w", err)
 				}
 				heldListeners = append(heldListeners, ln)
-				rt.ports = append(rt.ports, fp)
-				p = fp
+				rt.portLeases = append(rt.portLeases, lease)
+				p = lease.port
 			}
 			clientPorts[i] = p
 			if spec.ClientViaProxy && !spec.Sidecar {
@@ -1542,7 +1469,10 @@ func (y *YAMLAdapter) stopTopology(rt *topologyRuntime) error {
 }
 
 func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
-	defer releaseReservedPorts(rt.ports)
+	defer func() {
+		releasePortLeases(rt.portLeases)
+		rt.portLeases = nil
+	}()
 	rt.captureProxyListeners()
 	if rt.triggerCancel != nil {
 		rt.triggerCancel()

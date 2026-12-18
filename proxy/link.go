@@ -124,6 +124,28 @@ func (l *Link) Start() error {
 	return nil
 }
 
+// StartListener begins accepting connections on an already-bound listener,
+// avoiding any close-and-rebind window when the caller probes a port first.
+// Close takes ownership of ln once StartListener returns nil.
+func (l *Link) StartListener(ln net.Listener) error {
+	if ln == nil {
+		return fmt.Errorf("proxy: nil listener")
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return fmt.Errorf("proxy: link closed")
+	}
+	if l.ln != nil {
+		return fmt.Errorf("proxy: already started")
+	}
+	l.ln = ln
+	l.listen = ln.Addr().String()
+	l.wg.Add(1)
+	go l.acceptLoop()
+	return nil
+}
+
 // Addr returns the actual listen address (useful when listen was ":0").
 func (l *Link) Addr() net.Addr {
 	l.mu.Lock()

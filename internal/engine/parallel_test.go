@@ -405,12 +405,13 @@ check:
 }
 
 func TestParallelFixedPortSerialization(t *testing.T) {
-	basePort, probe, err := freePort()
+	lease, probe, err := freePort()
 	if err != nil {
 		t.Fatal(err)
 	}
+	basePort := lease.port
 	_ = probe.Close()
-	releaseReservedPorts([]int{basePort})
+	lease.release()
 
 	lockDir := filepath.Join(t.TempDir(), "active-lock")
 	t.Setenv("FUSS_FIXED_LOCK", lockDir)

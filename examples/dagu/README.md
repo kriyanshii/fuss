@@ -31,6 +31,25 @@ Queue items are counted by nested `dagRun.id`, not the filename.
 
 The built-in `-dag` and `-adapter=dagu` paths have been removed. Run the YAML fixture above. `-self-check` with no target uses the fake adapter and does not need `dagu` on `PATH`.
 
+## Power-cut durability (`crashfs`, Linux `/dev/fuse`)
+
+These scenarios run `dagu start-all` with `DAGU_HOME` mounted on `crashfs` (`write_through`), enqueue runs via `POST /api/v1/dags/probe/enqueue`, inject `power_cut` faults (dropping un-`fsync`ed data and directory entries), and verify post-recovery invariants (`dagu status --format json`, corrupt `status.jsonl`, duplicate step execution, and stuck runs):
+
+- `examples/dagu/dagu-powercut-warm.yaml` — warm steady-state scenario (runs one warmup DAG and recursively `fsync`s every baseline file and directory in `DAGU_HOME` before faults begin).
+- `examples/dagu/dagu-powercut.yaml` — cold-boot scenario (fresh `DAGU_HOME` without pre-syncing baseline directories).
+
+Reproduce with a Linux `dagu` binary (for example built from `dagucloud/dagu` `v2.30.1` and placed at `./dagu` in the repo root) using the published `fuss` container:
+
+```bash
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN \
+  -v "$PWD:/work" -w /work \
+  ghcr.io/kriyanshii/fuss:v1.2.0 \
+  -target-config examples/dagu/dagu-powercut-warm.yaml \
+  -target /work/dagu -seed 1 -n 3
+```
+
+Swap `dagu-powercut-warm.yaml` for `dagu-powercut.yaml` to run the cold-boot variant.
+
 ## Limits
 
 ### Reading Dagu's files

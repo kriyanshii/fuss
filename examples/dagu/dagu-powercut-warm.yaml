@@ -1,0 +1,89 @@
+# Dagu start-all warm steady-state crashfs write_through power_cut scenario.
+# Pre-initializes and fsyncs DAGU_HOME on first boot before faults begin so
+# only steady-state enqueue/run/status/lock operations occur during power cuts.
+name: dagu-powercut-warm
+binary:
+  default: dagu
+  extra: ["./dagu"]
+topology:
+  nodes: 1
+  crash_fs: true
+  crash_fs_io_mode: write_through
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/bash
+    - examples/dagu/start-node-warm.sh
+    - "${data_dir}"
+    - "${binary}"
+    - "${client_port}"
+    - "${dir}"
+  ready:
+    command:
+      - /bin/bash
+      - examples/dagu/ready-warm.sh
+      - "127.0.0.1:${client_port}"
+      - "${dir}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 5s
+  duration: 12s
+  interval: 6s
+  quiet_period: 5s
+  actions:
+    - type: power_cut
+      target: "0"
+      scope: single
+      restart_delay: 1s
+      weight: 1
+workload:
+  driver: exec_op
+  workers: 2
+  rate: 3
+  keyspace: 1
+  timeout: 3000ms
+  targets: "${client_addrs}"
+  exec:
+    put:
+      - /bin/bash
+      - examples/dagu/enqueue-op.sh
+      - "${target}"
+      - "${value}"
+      - "${dir}"
+check:
+  command:
+    command:
+      - /bin/bash
+      - examples/dagu/check-invariants.sh
+      - "${binary}"
+      - "${dir}/node0"
+      - "${dir}"
+    as: probe
+  rules:
+    - if: { probe_contains: "RESULT=NO_ACKS" }
+      verdict: UNKNOWN
+    - if: { probe_contains: "VERDICT=VIOLATION_CORRUPT" }
+      verdict: CORRUPT_STATUS
+    - if: { probe_contains: "VERDICT=VIOLATION_MISSING" }
+      verdict: LOST_RUN
+    - if: { probe_contains: "VERDICT=VIOLATION_DUP_EXEC" }
+      verdict: DUP_EXEC
+    - if: { probe_contains: "VERDICT=VIOLATION_STUCK_QUEUE" }
+      verdict: STUCK_QUEUE
+    - if: { probe_contains: "VERDICT=VIOLATION_STUCK_RUNNING" }
+      verdict: STUCK_RUNNING
+    - if: { probe_contains: "VERDICT=OK" }
+      verdict: PASS
+    - else: FAIL
+properties:
+  sometimes:
+    - fault_action_fired:
+        action: power_cut
+      min_hits: 1
+    - fault_during_inflight: {}
+      min_hits: 1

@@ -12,9 +12,11 @@ purpose they do not have: `workload.until` and `kill.signal`.
 ## Template variables
 
 `expandTemplates` replaces these names, once, in this order: `run_id`,
-`binary`, `home`, `addr`, `seed`, `dir`, `key`, `n`, `i`, `port`,
-`data_dir`, `peers`, `peers_via_proxy`, `name`, `object_store_addr`,
-`object_store_url`. Then any `${peer_addr_<j>}`, `${node_proxy_addr_<k>}`,
+`binary`, `home`, `addr`, `seed`, `dir`, `key`, `n`, `i`, `id`, `role`, `port`,
+`data_dir`, `peers`, `peers_via_proxy`, `name`, `client_port`, `client_proxy`,
+`client_addrs`, `object_store_addr`, `object_store_url`. Then any
+`${peer_addr_<j>}`, `${peer_proxy_to_<id>}`, `${node_proxy_addr_<k>}`,
+`${client_addr_<j>}`, `${port_<name>}`, `${addr_<name>}`, `${addr_<id>}`,
 `${object_store_addr_<j>}`, or `${object_store_url_<j>}` present in `vars`.
 Text inserted for an earlier
 name is still scanned for a later name. Any other `${...}` is left as written.
@@ -30,6 +32,11 @@ name is still scanned for a later name. Any other `${...}` is left as written.
 | `${n}` | the string passed into `vars` | The workload request index (`0`, `1`, `2`, ...) while expanding `workload.http` url and body, `workload.ack.key`, and `workload.ack.record`. Empty on every other expansion. |
 | `${key}` | see below | During the workload, the expanded `workload.ack.key`, or `<seed>-<n>` when that field is empty and `${n}` is non-empty. During an ack check, each key parsed from an `ack ` line. Otherwise empty. |
 | `${i}` | node index as decimal | While expanding topology fields for one node (`0` .. `nodes-1`). Empty on every other expansion. |
+| `${id}` | node ID (`node_0`, `server`, `worker_0`) | Topology expansion. `node_<i>` for `topology.nodes`, `<role>` (`count: 1`) or `<role>_<k>` (`count > 1`) for `topology.roles`. |
+| `${role}` | role name (`server`, `agent`, `forge`) | Topology expansion when `topology.roles` is used. Empty for `topology.nodes`. |
+| `${addr_<id>}` | `127.0.0.1:<port>` for node `<id>` | Topology and workload/invariants expansion (includes sidecars). |
+| `${client_addr_<id>}` | client address (`host:port`) for node `<id>` | Topology and workload/invariants expansion when `topology.roles` is used. |
+| `${peer_proxy_to_<id>}` | peer proxy listen addr to node `<id>` | Topology expansion for non-sidecar nodes when peer proxies are active (empty for self or sidecars). |
 | `${port}` | that node's listen port | Same topology expansion. From `topology.ports.base`, or a free port when that base is `0`. |
 | `${client_port}` | that node's client listen port | Topology expansion when `topology.ports.client_base` is set (including `0`) or `topology.client_via_proxy` is true. Distinct from `${port}`. |
 | `${client_addr_<j>}` | node `j`'s client address (`host:port`) | Same expansion (and workload templates). Points to node `j`'s client proxy when `client_via_proxy` is true, or `127.0.0.1:${client_port}` directly when `client_base` is set without `client_via_proxy`. |
@@ -410,8 +417,45 @@ includes `topology`: each node's `i`, `pid`, `port`, `data_dir`,
 `start_time`, `ready`, `stop`, and `exit_status` (plus `backing_dir` when
 `topology.crash_fs` is true).
 
-**`topology.nodes`** (int, default: `0`). Count of peer processes. `0` or
-absent disables topology. Example: `nodes: 3`
+**`topology.nodes`** (int, default: `0`). Count of homogeneous peer processes. `0` or
+absent disables homogeneous topology. Mutually exclusive with `topology.roles`. Example: `nodes: 3`
+
+**`topology.roles`** (list of role objects, default: empty). Defines a heterogeneous multi-role cluster (for example a `sidecar` mock forge, a `server`, and an `agent`) without shell `case "${NODE_IDX}"` wrappers. Mutually exclusive with `topology.nodes`, top-level `topology.start`, and top-level `topology.ports`. At least one non-sidecar role is required.
+
+Each entry in `topology.roles` accepts:
+
+- `name` (string, required): lowercase identifier matching `^[a-z][a-z0-9_-]*$` (unique, non-reserved). Node IDs are `<name>` when `count == 1`, or `<name>_0`, `<name>_1`, ... when `count > 1`.
+- `count` (int, default: `1`): number of instances for this role (must be `>= 1`).
+- `sidecar` (bool, default: `false`): marks a helper service (such as a mock API/forge). Sidecars start and must pass their `ready` probe before any non-sidecar role starts, and stop after non-sidecar roles during teardown. Sidecars receive zero peer/client/object-store proxies and no `crash_fs` mounts, and are excluded from `target: random`, `majority`/`all` scopes, `partition_halves`, `${client_addrs}`, and `FUSS_NODE_URLS`.
+- `binary` (string, optional): per-role binary path or command name (supports `$VAR`/`${VAR}` environment expansion). Inherits the top-level resolved binary when omitted. Per-role SHA-256 checksums are stored in `bundle.json` under `role_binaries`.
+- `data_dir` (string, default: `${dir}/${id}`): per-node data directory template.
+- `ports` (object): per-role `{ base, client_base, names }`, validated for non-overlapping static ranges across all roles.
+- `client_via_proxy` (bool, default: `false`): fronts this role's client port with a client `proxy.Link` (rejected on `sidecar: true`).
+- `start` (list of strings, required): command argv for each instance.
+- `ready` (mapping or argv list): supports either `{ file, contains, command, timeout }` or a shorthand argv list `["./ready.sh", "127.0.0.1:${port}"]` where exit `0` passes even with empty stdout.
+- `env` (map of strings): role-specific environment variables merged over top-level `env`.
+- `stop_grace` (duration, default: `topology.stop_grace` or `2s`): per-role shutdown grace period.
+
+When `topology.roles` has two or more non-sidecar nodes, peer proxies are enabled automatically between non-sidecar nodes (default `per_pair`), exposing `${peer_proxy_to_<id>}` and enabling `cut_link`, `isolate_node`, and `partition_halves` by role name or node ID (e.g. `target: server`, `from: agent`, `to: server`, or `target: worker` to deterministically pick an instance of a multi-instance role). Per-node logs are written to `<id>.log` (`server.log`, `agent.log`, `forge.log`). `check.kind: invariants` also receives `FUSS_ROLE_ADDRS` (`<id>=<addr>,...` in declaration order, including sidecars). Example:
+
+```yaml
+topology:
+  roles:
+    - name: forge
+      sidecar: true
+      ports: { base: 0 }
+      start: ["./mockforge/run.sh", "127.0.0.1:${port}"]
+      ready: ["./scripts/ready-forge.sh", "127.0.0.1:${port}"]
+    - name: server
+      binary: "${SERVER_BIN}"
+      ports: { base: 0, client_base: 0 }
+      start: ["${binary}", "--grpc", "127.0.0.1:${port}", "--http", "127.0.0.1:${client_port}", "--forge", "http://${addr_forge}"]
+      ready: ["./scripts/ready-server.sh", "127.0.0.1:${client_port}"]
+    - name: agent
+      binary: "${AGENT_BIN}"
+      ports: { base: 0 }
+      start: ["${binary}", "--server", "${peer_proxy_to_server}"]
+```
 
 **`topology.data_dir`** (string, default: `${dir}/node${i}`). Expanded per
 node and created before start. When `topology.crash_fs` is true, each node's

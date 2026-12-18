@@ -24,6 +24,7 @@ const (
 	EnvDataDir         = "FUSS_DATA_DIR"
 	EnvFaultEventsPath = "FUSS_FAULT_EVENTS_PATH"
 	EnvNodeURLs        = "FUSS_NODE_URLS"
+	EnvRoleAddrs       = "FUSS_ROLE_ADDRS"
 	EnvSeed            = "FUSS_SEED"
 	EnvIsControl       = "FUSS_IS_CONTROL"
 
@@ -179,8 +180,16 @@ func (y *YAMLAdapter) checkInvariants(t *BaseTrial, phase string) CheckResult {
 		for k, v := range clientTrialVars(rt) {
 			vars[k] = v
 		}
-		if len(rt.Nodes) > 0 && rt.Nodes[0].DataDir != "" {
-			vars["data_dir"] = rt.Nodes[0].DataDir
+		if len(rt.Nodes) > 0 {
+			for _, n := range rt.Nodes {
+				if n != nil && !n.Sidecar && n.DataDir != "" {
+					vars["data_dir"] = n.DataDir
+					break
+				}
+			}
+			if vars["data_dir"] == "" && rt.Nodes[0] != nil && rt.Nodes[0].DataDir != "" {
+				vars["data_dir"] = rt.Nodes[0].DataDir
+			}
 		}
 	}
 	args := y.expandSlice(y.cfg.Check.Command.Command, vars)
@@ -347,6 +356,9 @@ func (y *YAMLAdapter) invariantsEnv(t *BaseTrial, rt *topologyRuntime, vars map[
 	env = setEnvVar(env, EnvDataDir, invariantsDataDir(t, rt))
 	env = setEnvVar(env, EnvFaultEventsPath, faultEventsPath)
 	env = setEnvVar(env, EnvNodeURLs, invariantsNodeURLs(t, rt))
+	if roleAddrs := invariantsRoleAddrs(rt); roleAddrs != "" {
+		env = setEnvVar(env, EnvRoleAddrs, roleAddrs)
+	}
 	env = setEnvVar(env, EnvSeed, strconv.FormatInt(t.Seed(), 10))
 	env = setEnvVar(env, EnvIsControl, isControl)
 	return env
@@ -369,7 +381,7 @@ func invariantsDataDir(t *BaseTrial, rt *topologyRuntime) string {
 		if nodes := rt.evidence(); len(nodes) > 0 {
 			dirs := make([]string, 0, len(nodes))
 			for _, n := range nodes {
-				if n.DataDir != "" {
+				if !n.Sidecar && n.DataDir != "" {
 					dirs = append(dirs, n.DataDir)
 				}
 			}
@@ -389,13 +401,10 @@ func invariantsNodeURLs(t *BaseTrial, rt *topologyRuntime) string {
 		if nodes := rt.evidence(); len(nodes) > 0 {
 			urls := make([]string, 0, len(nodes))
 			for _, n := range nodes {
-				addr := n.ClientProxyAddr
-				if addr == "" {
-					addr = n.ClientAddr
+				if n.Sidecar {
+					continue
 				}
-				if addr == "" && n.Port > 0 {
-					addr = "127.0.0.1:" + strconv.Itoa(n.Port)
-				}
+				addr := topologyNodeEffectiveAddr(n)
 				if addr == "" {
 					continue
 				}
@@ -412,6 +421,42 @@ func invariantsNodeURLs(t *BaseTrial, rt *topologyRuntime) string {
 		}
 	}
 	return ""
+}
+
+// invariantsRoleAddrs returns a deterministic comma-separated list of
+// "<id>=<addr>" entries in topology declaration order (including sidecars).
+func invariantsRoleAddrs(rt *topologyRuntime) string {
+	if rt == nil {
+		return ""
+	}
+	nodes := rt.evidence()
+	if len(nodes) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(nodes))
+	for _, n := range nodes {
+		id := n.ID
+		if id == "" {
+			id = nodeName(n.I)
+		}
+		addr := topologyNodeEffectiveAddr(n)
+		if addr == "" {
+			continue
+		}
+		parts = append(parts, id+"="+addr)
+	}
+	return strings.Join(parts, ",")
+}
+
+func topologyNodeEffectiveAddr(n TopologyNode) string {
+	addr := n.ClientProxyAddr
+	if addr == "" {
+		addr = n.ClientAddr
+	}
+	if addr == "" && n.Port > 0 {
+		addr = "127.0.0.1:" + strconv.Itoa(n.Port)
+	}
+	return addr
 }
 
 func ensureHTTPURL(addr string) string {

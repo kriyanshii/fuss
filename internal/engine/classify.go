@@ -259,7 +259,7 @@ func knownBugRuleMatchesProperty(rule *knownBug, result *adapterTrialResult, pro
 	if rule.Reason != nil && !rule.Reason.MatchString(propDetail) {
 		return false
 	}
-	if rule.Log != nil && !knownBugLogMatch(result.dir, rule.Log) {
+	if rule.Log != nil && !knownBugLogMatchFor(result.dir, result.topology, rule.Log) {
 		return false
 	}
 	return true
@@ -278,7 +278,7 @@ func knownBugRuleMatches(rule *knownBug, result *adapterTrialResult, detail stri
 	if rule.Reason != nil && !rule.Reason.MatchString(detail) {
 		return false
 	}
-	if rule.Log != nil && !knownBugLogMatch(result.dir, rule.Log) {
+	if rule.Log != nil && !knownBugLogMatchFor(result.dir, result.topology, rule.Log) {
 		return false
 	}
 	return true
@@ -342,10 +342,14 @@ func writeKnownBugDetail(b *strings.Builder, s string) {
 // knownBugLogMatch reports whether re matches a line of a node log or a
 // coordinator log. Lines longer than knownBugLogLineMax are skipped.
 func knownBugLogMatch(dir string, re *regexp.Regexp) bool {
+	return knownBugLogMatchFor(dir, nil, re)
+}
+
+func knownBugLogMatchFor(dir string, nodes []TopologyNode, re *regexp.Regexp) bool {
 	if re == nil {
 		return false
 	}
-	for _, path := range knownBugLogFiles(dir) {
+	for _, path := range knownBugLogFilesFor(dir, nodes) {
 		if knownBugFileMatch(path, re) {
 			return true
 		}
@@ -357,8 +361,32 @@ func knownBugLogMatch(dir string, re *regexp.Regexp) bool {
 // then coordinator.log and coordinator/coordinator.log when those files exist.
 // target.log is not scanned.
 func knownBugLogFiles(dir string) []string {
+	return knownBugLogFilesFor(dir, nil)
+}
+
+func knownBugLogFilesFor(dir string, topoNodes []TopologyNode) []string {
 	if dir == "" {
 		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	if len(topoNodes) > 0 {
+		ordered := append([]TopologyNode(nil), topoNodes...)
+		sort.Slice(ordered, func(i, j int) bool { return ordered[i].I < ordered[j].I })
+		for _, n := range ordered {
+			if n.ID == "" {
+				continue
+			}
+			p := filepath.Join(dir, n.ID+".log")
+			st, err := os.Stat(p)
+			if err != nil || st.IsDir() {
+				continue
+			}
+			if !seen[p] {
+				seen[p] = true
+				out = append(out, p)
+			}
+		}
 	}
 	matches, err := filepath.Glob(filepath.Join(dir, "node_*.log"))
 	if err != nil {
@@ -366,6 +394,9 @@ func knownBugLogFiles(dir string) []string {
 	}
 	nodes := make([]string, 0, len(matches))
 	for _, p := range matches {
+		if seen[p] {
+			continue
+		}
 		if _, ok := nodeLogID(filepath.Base(p)); ok {
 			nodes = append(nodes, p)
 		}
@@ -378,14 +409,17 @@ func knownBugLogFiles(dir string) []string {
 		}
 		return nodes[i] < nodes[j]
 	})
-	out := append([]string(nil), nodes...)
+	out = append(out, nodes...)
 	for _, rel := range []string{"coordinator.log", filepath.Join("coordinator", "coordinator.log")} {
 		p := filepath.Join(dir, rel)
 		st, err := os.Stat(p)
 		if err != nil || st.IsDir() {
 			continue
 		}
-		out = append(out, p)
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
 	}
 	return out
 }

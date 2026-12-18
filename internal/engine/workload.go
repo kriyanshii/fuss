@@ -206,23 +206,53 @@ func clientTrialVars(rt *topologyRuntime) map[string]string {
 	if len(rt.ClientProxies) > n {
 		n = len(rt.ClientProxies)
 	}
+	if len(rt.specs) > n {
+		n = len(rt.specs)
+	}
 	m := map[string]string{}
 	for i, addr := range rt.NodeProxies {
 		m["node_proxy_addr_"+strconv.Itoa(i)] = addr
 	}
+	roleBased := false
+	for _, s := range rt.specs {
+		if s.Role != "" {
+			roleBased = true
+			break
+		}
+	}
 	addrs := make([]string, 0, n)
 	for i := 0; i < n; i++ {
+		var spec topologyNodeSpec
+		if i < len(rt.specs) {
+			spec = rt.specs[i]
+		}
+		nodePort := 0
+		if i < len(rt.NodePorts) {
+			nodePort = rt.NodePorts[i]
+		} else if i < len(rt.Nodes) && rt.Nodes[i] != nil {
+			nodePort = rt.Nodes[i].Port
+		}
+		if spec.ID != "" && nodePort > 0 {
+			m["addr_"+spec.ID] = "127.0.0.1:" + strconv.Itoa(nodePort)
+		}
 		addr := ""
 		if i < len(rt.ClientProxies) && rt.ClientProxies[i] != "" {
 			addr = rt.ClientProxies[i]
-		} else if i < len(rt.ClientPorts) {
+		} else if i < len(rt.ClientPorts) && rt.ClientPorts[i] > 0 {
 			addr = "127.0.0.1:" + strconv.Itoa(rt.ClientPorts[i])
+		} else if roleBased && nodePort > 0 {
+			addr = "127.0.0.1:" + strconv.Itoa(nodePort)
 		}
 		if addr == "" {
 			continue
 		}
 		m["client_addr_"+strconv.Itoa(i)] = addr
-		addrs = append(addrs, addr)
+		if spec.ID != "" {
+			m["client_addr_"+spec.ID] = addr
+		}
+		if !spec.Sidecar {
+			addrs = append(addrs, addr)
+		}
 	}
 	m["client_addrs"] = strings.Join(addrs, ",")
 	return m

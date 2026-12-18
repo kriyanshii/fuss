@@ -124,9 +124,13 @@ func triageLogTails(facts replayFacts) []triageLogTail {
 			if n.Truncated {
 				trunc = true
 			}
+			name := n.Name
+			if name == "" {
+				name = nodeName(n.ID)
+			}
 			tails = append(tails, triageLogTail{
-				Source:    fmt.Sprintf("node_%d.log", n.ID),
-				Node:      nodeName(n.ID),
+				Source:    name + ".log",
+				Node:      name,
 				Truncated: trunc,
 				Lines:     lines,
 			})

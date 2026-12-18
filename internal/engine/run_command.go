@@ -145,7 +145,7 @@ func buildFussCommandEnv(base []string, nodes []TopologyNode, target int, phase 
 	}
 	var all, other []string
 	for _, n := range ordered {
-		if n.ClientAddr == "" {
+		if n.Sidecar || n.ClientAddr == "" {
 			continue
 		}
 		all = append(all, n.ClientAddr)
@@ -331,7 +331,7 @@ func (y *YAMLAdapter) fireRunCommand(t *BaseTrial, rt *topologyRuntime, action y
 }
 
 func (y *YAMLAdapter) replayRunCommand(t *BaseTrial, rt *topologyRuntime, ev NemesisEvent, origin time.Time) {
-	action, target := actionFromRunEvent(ev)
+	action, target := actionFromRunEventFor(ev, y.cfg.Topology)
 	phase := ev.Phase
 	if phase == "" {
 		phase = "inject"
@@ -440,7 +440,7 @@ func (y *YAMLAdapter) recordRunEvent(rt *topologyRuntime, origin time.Time, acti
 		ev.ExitCode = intPtr(res.ExitCode)
 	}
 	if target >= 0 {
-		ev.TargetNodeID = nodeName(target)
+		ev.TargetNodeID = rt.nodeID(target)
 		ev.TargetIndex = intPtr(target)
 		ev.Targets = []string{ev.TargetNodeID}
 	}
@@ -630,6 +630,10 @@ func (y *YAMLAdapter) abortRunCommand(t *BaseTrial, rt *topologyRuntime, reason 
 }
 
 func actionFromRunEvent(ev NemesisEvent) (yamlNemesisAction, int) {
+	return actionFromRunEventFor(ev, yamlTopology{})
+}
+
+func actionFromRunEventFor(ev NemesisEvent, topo yamlTopology) (yamlNemesisAction, int) {
 	action := yamlNemesisAction{
 		Type:       "run_command",
 		Name:       ev.Name,
@@ -643,21 +647,27 @@ func actionFromRunEvent(ev NemesisEvent) (yamlNemesisAction, int) {
 		action.cmdTimeout = time.Duration(ev.TimeoutMS) * time.Millisecond
 	}
 	normalizeRunAction(&action)
+	resolve := func(raw string) (int, error) {
+		if topo.isRoleBased() {
+			return topo.resolveNodeID(raw)
+		}
+		return parseNodeRef(raw)
+	}
 	target := -1
 	switch {
 	case ev.TargetIndex != nil:
 		target = *ev.TargetIndex
 	case ev.TargetNodeID != "":
-		if idx, err := parseNodeRef(ev.TargetNodeID); err == nil {
+		if idx, err := resolve(ev.TargetNodeID); err == nil {
 			target = idx
 		}
 	case len(ev.Targets) == 1:
-		if idx, err := parseNodeRef(ev.Targets[0]); err == nil {
+		if idx, err := resolve(ev.Targets[0]); err == nil {
 			target = idx
 		}
 	}
 	if target >= 0 {
-		action.Target = nodeName(target)
+		action.Target = topo.nodeID(target)
 	}
 	return action, target
 }

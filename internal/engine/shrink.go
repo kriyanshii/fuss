@@ -307,7 +307,7 @@ func executeShrink(in shrinkInput, attempts int, run shrinkRunner) (shrinkReport
 		return shrinkReport{}, err
 	}
 	if obs.dir != "" {
-		if err := copyTrialLog(in.out, obs.dir); err != nil {
+		if err := copyTrialLogs(in.out, obs.dir, obs.facts.Topology); err != nil {
 			return shrinkReport{}, err
 		}
 	}

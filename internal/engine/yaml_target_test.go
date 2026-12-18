@@ -1717,3 +1717,51 @@ func TestVaultS3YAMLLoads(t *testing.T) {
 		})
 	}
 }
+
+func TestWoodpeckerYAMLLoads(t *testing.T) {
+	for _, tc := range []struct {
+		path, name, action string
+	}{
+		{"examples/woodpecker/woodpecker-server-kill-orphan.yaml", "woodpecker-server-kill-orphan", "kill_node"},
+		{"examples/woodpecker/woodpecker-grpc-partition.yaml", "woodpecker-grpc-partition", "cut_link"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := LoadYAMLTarget(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.cfg.Name != tc.name || len(a.cfg.KnownBugs) != 0 {
+				t.Fatalf("name %q known_bugs %d", a.cfg.Name, len(a.cfg.KnownBugs))
+			}
+			topo := a.cfg.Topology
+			if topo.Nodes != 3 || topo.CrashFS || !topo.Peers.ViaProxy || topo.ProxyMode != "per_pair" {
+				t.Fatalf("topology %+v", topo)
+			}
+			start := strings.Join(topo.Start, " ")
+			if !strings.Contains(start, "examples/woodpecker/scripts/start-node.sh") || !strings.Contains(start, "${binary}") {
+				t.Fatalf("start %v", topo.Start)
+			}
+			ready := strings.Join(topo.Ready.Command, " ")
+			if !strings.Contains(ready, "examples/woodpecker/scripts/ready.sh") || topo.Ready.Contains != "READY" {
+				t.Fatalf("ready %+v", topo.Ready)
+			}
+			w := a.cfg.Workload
+			if w.Driver != "exec_op" || w.Targets != "${client_addr_0}" || !strings.Contains(strings.Join(w.Exec.Put, " "), "examples/woodpecker/scripts/trigger-op.sh") {
+				t.Fatalf("workload %+v", w)
+			}
+			if a.cfg.Check.Kind != "invariants" || !strings.Contains(strings.Join(a.cfg.Check.Command.Command, " "), "examples/woodpecker/scripts/check-invariants.sh") {
+				t.Fatalf("check %+v", a.cfg.Check)
+			}
+			foundAction := false
+			for _, act := range a.cfg.Nemesis.Actions {
+				if act.Type == tc.action {
+					foundAction = true
+					break
+				}
+			}
+			if !foundAction {
+				t.Fatalf("nemesis actions %+v missing %q", a.cfg.Nemesis.Actions, tc.action)
+			}
+		})
+	}
+}

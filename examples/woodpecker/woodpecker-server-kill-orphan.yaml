@@ -1,0 +1,80 @@
+# Woodpecker v3.21.0 abrupt woodpecker-server SIGKILL reproducer.
+# Node 0 = woodpecker-server (SQLite), Node 1 = woodpecker-agent (local), Node 2 = mockforge.
+# Simulates 100ms forge API latency so kill_node lands between SQLite CreatePipeline
+# (status=created) and queue TaskInsert, exposing permanently orphaned created pipelines.
+# No known_bugs entry: an unpatched v3.21.0 build fails no_orphaned_workflows and exits 1.
+name: woodpecker-server-kill-orphan
+binary:
+  default: woodpecker-server
+env:
+  WOODPECKER_PROBE_FORGE_DELAY: "100ms"
+  WOODPECKER_PROBE_STEP_SLEEP: "0.5"
+  WOODPECKER_PROBE_DRAIN_SEC: "30"
+topology:
+  nodes: 3
+  client_via_proxy: true
+  peers:
+    via_proxy: true
+  proxy_mode: per_pair
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/bash
+    - examples/woodpecker/scripts/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${port}"
+    - "${client_port}"
+    - "${dir}"
+    - "${peer_addr_0}"
+    - "${client_addr_2}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/bash
+      - examples/woodpecker/scripts/ready.sh
+      - "${i}"
+      - "${data_dir}"
+      - "${client_port}"
+      - "${dir}"
+      - "${client_addr_2}"
+    contains: READY
+    timeout: 30s
+  stop_grace: 2s
+nemesis:
+  warmup: 3s
+  duration: 12s
+  interval: 6s
+  quiet_period: 3s
+  actions:
+    - type: kill_node
+      target: "0"
+      restart_delay: 1s
+      weight: 1
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 4
+  keyspace: 1
+  timeout: 4000ms
+  targets: "${client_addr_0}"
+  exec:
+    put:
+      - /bin/bash
+      - examples/woodpecker/scripts/trigger-op.sh
+      - "${target}"
+      - "${value}"
+      - "${dir}"
+check:
+  kind: invariants
+  command:
+    - /bin/bash
+    - examples/woodpecker/scripts/check-invariants.sh
+  timeout: 90s
+properties:
+  sometimes:
+    - fault_action_fired:
+        action: kill_node
+      min_hits: 1

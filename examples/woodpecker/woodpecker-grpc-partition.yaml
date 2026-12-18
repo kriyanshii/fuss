@@ -1,0 +1,88 @@
+# Woodpecker v3.21.0 gRPC partition/drop/delay baseline (agent <-> server via fuss TCP proxy).
+# Node 0 = woodpecker-server (SQLite), Node 1 = woodpecker-agent (local), Node 2 = mockforge.
+name: woodpecker-grpc-partition
+binary:
+  default: woodpecker-server
+topology:
+  nodes: 3
+  client_via_proxy: true
+  peers:
+    via_proxy: true
+  proxy_mode: per_pair
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/bash
+    - examples/woodpecker/scripts/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${port}"
+    - "${client_port}"
+    - "${dir}"
+    - "${peer_addr_0}"
+    - "${client_addr_2}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/bash
+      - examples/woodpecker/scripts/ready.sh
+      - "${i}"
+      - "${data_dir}"
+      - "${client_port}"
+      - "${dir}"
+      - "${client_addr_2}"
+    contains: READY
+    timeout: 30s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 18s
+  interval: 4s
+  quiet_period: 5s
+  actions:
+    - type: cut_link
+      from: "1"
+      to: "0"
+      mode: blackhole
+      weight: 2
+    - type: cut_link
+      from: "1"
+      to: "0"
+      mode: reset
+      weight: 2
+    - type: cut_link
+      from: "1"
+      to: "0"
+      mode: degraded
+      latency: 400ms
+      drop_rate: 0.25
+      weight: 1
+    - type: heal_all
+      weight: 2
+workload:
+  driver: exec_op
+  workers: 2
+  rate: 1
+  keyspace: 1
+  timeout: 4000ms
+  targets: "${client_addr_0}"
+  exec:
+    put:
+      - /bin/bash
+      - examples/woodpecker/scripts/trigger-op.sh
+      - "${target}"
+      - "${value}"
+      - "${dir}"
+check:
+  kind: invariants
+  command:
+    - /bin/bash
+    - examples/woodpecker/scripts/check-invariants.sh
+  timeout: 120s
+properties:
+  sometimes:
+    - fault_action_fired:
+        action: cut_link
+      min_hits: 1

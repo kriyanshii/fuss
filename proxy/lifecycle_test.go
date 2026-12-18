@@ -50,6 +50,82 @@ func TestLinkLifecycle(t *testing.T) {
 	}
 }
 
+func TestLinkStartListener(t *testing.T) {
+	upstream, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	go func() {
+		for {
+			c, err := upstream.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = c.Write([]byte("pong"))
+			_ = c.Close()
+		}
+	}()
+
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantAddr := ln.Addr().String()
+
+	link, err := proxy.New(wantAddr, upstream.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+	if err := link.StartListener(nil); err == nil {
+		_ = ln.Close()
+		t.Fatal("StartListener(nil) succeeded")
+	}
+	if err := link.StartListener(ln); err != nil {
+		_ = ln.Close()
+		t.Fatalf("StartListener: %v", err)
+	}
+	t.Cleanup(func() { _ = link.Close() })
+
+	if got := link.Addr().String(); got != wantAddr {
+		t.Fatalf("Addr() = %q, want %q", got, wantAddr)
+	}
+	if err := link.Start(); err == nil {
+		t.Fatal("Start after StartListener succeeded")
+	}
+	if err := link.StartListener(ln); err == nil {
+		t.Fatal("second StartListener succeeded")
+	}
+
+	conn, err := net.DialTimeout("tcp4", wantAddr, time.Second)
+	if err != nil {
+		t.Fatalf("dial proxy: %v", err)
+	}
+	buf := make([]byte, 4)
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := conn.Read(buf); err != nil {
+		_ = conn.Close()
+		t.Fatalf("read via proxy: %v", err)
+	}
+	_ = conn.Close()
+	if string(buf) != "pong" {
+		t.Fatalf("got %q, want pong", string(buf))
+	}
+
+	if err := link.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	ln2, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln2.Close()
+	if err := link.StartListener(ln2); err == nil {
+		t.Fatal("StartListener after Close succeeded")
+	}
+}
+
 func TestDirectionalHealPreservesOppositeProfile(t *testing.T) {
 	link, err := proxy.New("127.0.0.1:0", "127.0.0.1:1")
 	if err != nil {

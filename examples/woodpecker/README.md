@@ -2,7 +2,7 @@
 
 Native macOS/Linux fault-injection scenarios for unmodified [Woodpecker CI](https://github.com/woodpecker-ci/woodpecker) `v3.21.0` (`ba33b167`) using Fuss's `check.kind: invariants` JSONL checker and TCP proxy (no Docker, root, or `crashfs` required). Not run in CI.
 
-Upstream report: <https://github.com/woodpecker-ci/woodpecker/issues/REPLACE_ME>.
+Upstream report: <https://github.com/woodpecker-ci/woodpecker/issues/7760>.
 
 ## Topology
 

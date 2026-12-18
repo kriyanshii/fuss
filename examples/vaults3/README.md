@@ -1,6 +1,6 @@
 # VaultS3
 
-One-node [VaultS3](https://github.com/Kodiqa-Solutions/VaultS3) crashfs `power_cut`. Tested commit `1794fa5c`. Upstream report: <https://github.com/Kodiqa-Solutions/VaultS3/issues/REPLACE_ME>. That issue was not published when this example was added, so the number is still a placeholder. Not run in CI. Leave the VaultS3 binary unmodified.
+One-node [VaultS3](https://github.com/Kodiqa-Solutions/VaultS3) crashfs `power_cut`. Tested commit `1794fa5c`. Upstream report: <https://github.com/Kodiqa-Solutions/VaultS3/issues/66>. Not run in CI. Leave the VaultS3 binary unmodified.
 
 `docs/UPGRADING.md` at that commit says a write acknowledged with HTTP 200 survives a power loss, because the object file is fsynced and its directory is fsynced after the rename. On `1794fa5c` the acknowledged nested object is missing after the cut. Fuss's `-json` verdict is `LOST WRITE`, and these scenarios have no `known_bugs` entry, so the process exits 1.
 

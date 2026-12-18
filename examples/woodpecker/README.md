@@ -1,23 +1,23 @@
 # Woodpecker CI
 
-Native macOS/Linux fault-injection scenarios for unmodified [Woodpecker CI](https://github.com/woodpecker-ci/woodpecker) `v3.21.0` (`ba33b167`) using Fuss's `check.kind: invariants` JSONL checker and TCP proxy (no Docker, root, or `crashfs` required). Not run in CI.
+Native macOS/Linux fault-injection scenarios for unmodified [Woodpecker CI](https://github.com/woodpecker-ci/woodpecker) `v3.21.0` (`ba33b167`) using Fuss's `topology.roles`, `check.kind: invariants` JSONL checker, and TCP proxy (no Docker, root, or `crashfs` required). Not run in CI.
 
 Upstream report: <https://github.com/woodpecker-ci/woodpecker/issues/7760>.
 
-## Topology
+## Topology (`topology.roles`)
 
-Both scenarios run three processes managed by Fuss:
+Both scenarios declare three named roles directly in YAML (with per-role binaries recorded in `bundle.json` under `role_binaries` and per-role logs written to `forge.log`, `server.log`, and `agent.log`):
 
-- **Node 0 (`woodpecker-server`)**: SQLite backend with persisted `WOODPECKER_GRPC_SECRET`.
-- **Node 1 (`woodpecker-agent`)**: `WOODPECKER_BACKEND=local`, connected to Node 0's gRPC port through Fuss's TCP proxy (`peer_addr_0`).
-- **Node 2 (`mockforge`)**: stdlib-only mock Gitea forge (`examples/woodpecker/mockforge/`) serving OAuth, repo activation, and a `skip_clone: true` `.woodpecker.yaml` whose step appends execution records to `${dir}/markers.log`.
+- **`forge` (`sidecar: true`, `MOCKFORGE_BIN`)**: stdlib-only mock Gitea forge (`examples/woodpecker/mockforge/`) serving OAuth, repo activation, and a `skip_clone: true` `.woodpecker.yaml` whose step appends execution records to `${dir}/markers.log`. Starts and passes `/healthz` before `server`/`agent` launch, stops last, has zero proxies, and is excluded from fault targeting.
+- **`server` (`WOODPECKER_SERVER_BIN`)**: SQLite backend with persisted `WOODPECKER_GRPC_SECRET`, direct HTTP (`${client_port}` / `${client_addr_server}`) and gRPC (`${port}`), pointing at `http://${addr_forge}`.
+- **`agent` (`WOODPECKER_AGENT_BIN`)**: `WOODPECKER_BACKEND=local`, connected to `server`'s gRPC port through Fuss's TCP proxy (`${peer_proxy_to_server}`).
 
 ## Scenarios
 
 | Scenario | Fault | Observed on `v3.21.0` (`ba33b167`) |
 | --- | --- | --- |
-| `woodpecker-server-kill-orphan.yaml` | `kill_node` (`SIGKILL`) on `woodpecker-server` with `100ms` forge API latency (`4 req/s`) | **3/3 FAIL (`no_orphaned_workflows`)**: `4–5` pipelines/seed permanently stranded in `status=created` with `tasks=0`; `POST /api/repos/1/pipelines/<n>/cancel` returns `HTTP 400`. Deterministic replay (`-replay-bundle`) matches. |
-| `woodpecker-grpc-partition.yaml` | `cut_link` (`blackhole`, `reset`, `degraded`) between `woodpecker-agent` and `woodpecker-server` gRPC | **5/5 PASS**: `130` workload pipelines + `10` post-heal canaries drained cleanly (`0` orphans, `0` duplicates). |
+| `woodpecker-server-kill-orphan.yaml` | `kill_node` (`SIGKILL`) on `target: server` with `100ms` forge API latency (`4 req/s`) | **3/3 FAIL (`no_orphaned_workflows`)**: `4–5` pipelines/seed permanently stranded in `status=created` with `tasks=0`; `POST /api/repos/1/pipelines/<n>/cancel` returns `HTTP 400`. Deterministic replay (`-replay-bundle`) matches. |
+| `woodpecker-grpc-partition.yaml` | `cut_link` (`from: agent`, `to: server`; `blackhole`, `reset`, `degraded`) on gRPC | **PASS**: workload pipelines and post-heal canaries drain cleanly (`0` orphans, `0` duplicates). |
 
 ### Root cause (`woodpecker-server-kill-orphan.yaml`)
 
@@ -41,7 +41,7 @@ CGO_ENABLED=0 go build \
   -o ../woodpecker-agent ./cmd/agent
 ```
 
-Optionally prebuild the stdlib mock forge from the Fuss repository root (otherwise `start-node.sh` falls back to `go run ./examples/woodpecker/mockforge`):
+Build the stdlib mock forge from the Fuss repository root (`examples/woodpecker/bin/` is gitignored):
 
 ```sh
 go build -o examples/woodpecker/bin/mockforge ./examples/woodpecker/mockforge
@@ -49,18 +49,20 @@ go build -o examples/woodpecker/bin/mockforge ./examples/woodpecker/mockforge
 
 ## Run
 
-Run from the Fuss repository root (requires `bash`, `curl`, and `jq`). Pass `woodpecker-server` via `-target`; `start-node.sh` finds `woodpecker-agent` alongside it (or via `WOODPECKER_AGENT_BIN` / `PATH`):
+Run from the Fuss repository root (requires `bash`, `curl`, and `jq`) with all three role binary env vars set so Fuss records per-role SHA-256 digests in `bundle.json`:
 
 ```sh
+export MOCKFORGE_BIN="$PWD/examples/woodpecker/bin/mockforge"
+export WOODPECKER_SERVER_BIN="/path/to/woodpecker-server"
+export WOODPECKER_AGENT_BIN="/path/to/woodpecker-agent"
+
 # Primary reproducer (exits 1 on unpatched v3.21.0)
 go run . \
-  -target /path/to/woodpecker-server \
   -target-config examples/woodpecker/woodpecker-server-kill-orphan.yaml \
   -seed 1 -n 3 -strict-exit -json
 
 # Passing gRPC partition baseline
 go run . \
-  -target /path/to/woodpecker-server \
   -target-config examples/woodpecker/woodpecker-grpc-partition.yaml \
   -seed 1 -n 3 -strict-exit -json
 ```

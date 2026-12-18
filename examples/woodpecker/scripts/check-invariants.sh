@@ -5,7 +5,20 @@ TRIAL_DIR="${FUSS_TRIAL_DIR}"
 FAULT_EVENTS="${FUSS_FAULT_EVENTS_PATH:-}"
 DRAIN_TIMEOUT="${WOODPECKER_PROBE_DRAIN_SEC:-60}"
 
-SERVER_ADDR=$(cat "${TRIAL_DIR}/server_addr" 2>/dev/null || true)
+role_addr() {
+  local want="$1" entry
+  local -a entries=()
+  IFS=',' read -r -a entries <<< "${FUSS_ROLE_ADDRS:-}"
+  for entry in "${entries[@]+"${entries[@]}"}"; do
+    if [ "${entry%%=*}" = "${want}" ]; then
+      printf '%s' "${entry#*=}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+SERVER_ADDR="${1:-$(role_addr server || true)}"
 TOKEN=$(cat "${TRIAL_DIR}/api_token" 2>/dev/null || true)
 REPO_ID=$(cat "${TRIAL_DIR}/repo_id" 2>/dev/null || true)
 TRIG_FILE="${TRIAL_DIR}/triggered.log"

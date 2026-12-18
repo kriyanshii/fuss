@@ -51,9 +51,11 @@ type yamlKnownBug struct {
 	LogRegex    string `yaml:"log_regex"`
 }
 
-// yamlTopology starts N peer processes for one trial. Empty Nodes means no topology.
+// yamlTopology starts N peer processes (nodes:) or named heterogeneous roles
+// (roles:) for one trial. Empty Nodes and empty Roles means no topology.
 type yamlTopology struct {
 	Nodes          int             `yaml:"nodes"`
+	Roles          []yamlTopoRole  `yaml:"roles"`
 	CrashFS        bool            `yaml:"crash_fs"`
 	CrashFSIOMode  string          `yaml:"crash_fs_io_mode"` // "write_through" (default) or "direct"
 	DataDir        string          `yaml:"data_dir"`
@@ -65,6 +67,8 @@ type yamlTopology struct {
 	Start          []string        `yaml:"start"`
 	Ready          yamlTopoReady   `yaml:"ready"`
 	StopGrace      string          `yaml:"stop_grace"`
+
+	specs []topologyNodeSpec
 }
 
 // yamlObjectStore fronts one shared upstream with a proxy.Link per node.
@@ -306,13 +310,14 @@ func (t yamlTopology) hasClientPorts() bool {
 }
 
 // yamlTopoReady is a per-node readiness check. File (path exists, optional
-// contains) and command (stdout contains) are both accepted; file is tried
-// first when set.
+// contains), command mapping (stdout contains), or shorthand command list
+// (exit 0 means ready) are accepted; file is tried first when set.
 type yamlTopoReady struct {
 	File     string   `yaml:"file"`
 	Contains string   `yaml:"contains"`
 	Command  []string `yaml:"command"`
 	Timeout  string   `yaml:"timeout"`
+	fromSeq  bool
 }
 
 type yamlBinary struct {
@@ -703,6 +708,9 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	if cfg.PortBase <= 0 {
 		cfg.PortBase = 18700
 	}
+	if err := compileAndValidateTopology(path, &cfg.Topology); err != nil {
+		return nil, err
+	}
 	mode := strings.TrimSpace(cfg.Topology.ProxyMode)
 	if mode == "" {
 		mode = "per_pair"
@@ -712,7 +720,7 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	default:
 		return nil, fmt.Errorf("target-config %s: topology.proxy_mode %q not supported (per_pair, per_node, or per_node_owned)", path, cfg.Topology.ProxyMode)
 	}
-	if (mode == "per_node" || mode == "per_node_owned") && !cfg.Topology.Peers.ViaProxy {
+	if (mode == "per_node" || mode == "per_node_owned") && !cfg.Topology.peerProxiesEnabled() {
 		return nil, fmt.Errorf("target-config %s: topology.proxy_mode %s requires topology.peers.via_proxy", path, mode)
 	}
 	cfg.Topology.ProxyMode = mode
@@ -721,26 +729,6 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 			return nil, fmt.Errorf("target-config %s: topology.object_store.upstream %q: %w", path, up, err)
 		}
 		cfg.Topology.ObjectStore.Upstream = up
-	}
-	if cfg.Topology.Ports.Base < 0 || cfg.Topology.Ports.Base > 65535 {
-		return nil, fmt.Errorf("target-config %s: topology.ports.base must be between 0 and 65535", path)
-	}
-	if cfg.Topology.Ports.hasClientBase() && (cfg.Topology.Ports.clientBase() < 0 || cfg.Topology.Ports.clientBase() > 65535) {
-		return nil, fmt.Errorf("target-config %s: topology.ports.client_base must be between 0 and 65535", path)
-	}
-	if cfg.Topology.Nodes > 0 {
-		baseSlots := cfg.Topology.Nodes * (len(cfg.Topology.Ports.Names) + 1)
-		if cfg.Topology.Ports.Base > 0 && cfg.Topology.Ports.Base+baseSlots-1 > 65535 {
-			return nil, fmt.Errorf("target-config %s: topology.ports.base range exceeds 65535", path)
-		}
-		if cfg.Topology.hasClientPorts() && cfg.Topology.Ports.clientBase() > 0 {
-			if cfg.Topology.Ports.clientBase()+cfg.Topology.Nodes-1 > 65535 {
-				return nil, fmt.Errorf("target-config %s: topology.ports.client_base range exceeds 65535", path)
-			}
-			if cfg.Topology.Ports.Base > 0 && portSpansOverlap(cfg.Topology.Ports.Base, baseSlots, cfg.Topology.Ports.clientBase(), cfg.Topology.Nodes) {
-				return nil, fmt.Errorf("target-config %s: topology.ports.base and topology.ports.client_base ranges overlap", path)
-			}
-		}
 	}
 
 	dir := cfg.Fault.Isolate.direction()
@@ -1335,7 +1323,7 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.Weight <= 0 {
 		a.Weight = 1
 	}
-	if a.Type == "isolate_client" && !cfg.Topology.ClientViaProxy {
+	if a.Type == "isolate_client" && !cfg.Topology.anyClientViaProxy() {
 		return fmt.Errorf("target-config %s: isolate_client requires topology.client_via_proxy", path)
 	}
 	if a.Type == "isolate_object_store" && strings.TrimSpace(cfg.Topology.ObjectStore.Upstream) == "" {
@@ -1483,12 +1471,8 @@ func validateRunCommand(path string, cfg *yamlTarget, a *yamlNemesisAction) erro
 	case "random", "none":
 		return nil
 	default:
-		idx, err := parseNodeRef(a.Target)
-		if err != nil {
-			return fmt.Errorf("target-config %s: run_command target %q is not supported", path, a.Target)
-		}
-		if idx < 0 || idx >= cfg.Topology.Nodes {
-			return fmt.Errorf("target-config %s: run_command target %q is outside topology.nodes", path, a.Target)
+		if _, _, err := cfg.Topology.resolveTargetCandidates(a.Target); err != nil {
+			return fmt.Errorf("target-config %s: run_command target %q: %w", path, a.Target, err)
 		}
 		return nil
 	}
@@ -1527,14 +1511,17 @@ func validateCutEndpoint(path string, cfg *yamlTarget, a *yamlNemesisAction, fie
 		}
 		return -1, false, nil
 	default:
-		idx, err = parseNodeRef(spec)
-		if err != nil {
-			return -1, false, fmt.Errorf("target-config %s: nemesis cut_link %s %q: %w", path, field, spec, err)
+		candidates, _, rerr := cfg.Topology.resolveTargetCandidates(spec)
+		if rerr != nil {
+			return -1, false, fmt.Errorf("target-config %s: nemesis cut_link %s %q: %w", path, field, spec, rerr)
 		}
-		if idx < 0 || idx >= cfg.Topology.Nodes {
-			return -1, false, fmt.Errorf("target-config %s: nemesis cut_link %s %q is outside topology.nodes", path, field, spec)
+		if cfg.Topology.allSidecar(candidates) {
+			return -1, false, fmt.Errorf("target-config %s: nemesis cut_link %s %q: sidecar role has no peer proxy links", path, field, spec)
 		}
-		return idx, true, nil
+		if len(candidates) == 1 {
+			return candidates[0], true, nil
+		}
+		return -1, false, nil
 	}
 }
 
@@ -1564,12 +1551,18 @@ func validateNemesisTarget(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	case "":
 		return fmt.Errorf("target-config %s: nemesis %s requires target", path, a.Type)
 	default:
-		idx, err := parseNodeRef(a.Target)
+		candidates, _, err := cfg.Topology.resolveTargetCandidates(a.Target)
 		if err != nil {
 			return fmt.Errorf("target-config %s: nemesis target %q: %w", path, a.Target, err)
 		}
-		if idx < 0 || idx >= cfg.Topology.Nodes {
-			return fmt.Errorf("target-config %s: nemesis target %q is outside topology.nodes", path, a.Target)
+		if cfg.Topology.allSidecar(candidates) {
+			switch a.Type {
+			case "isolate_node", "isolate_client", "isolate_object_store", "power_cut":
+				return fmt.Errorf("target-config %s: nemesis %s cannot target sidecar %q", path, a.Type, a.Target)
+			}
+		}
+		if a.Type == "isolate_client" && !cfg.Topology.allClientViaProxy(candidates) {
+			return fmt.Errorf("target-config %s: nemesis isolate_client target %q does not enable client_via_proxy", path, a.Target)
 		}
 		return nil
 	}
@@ -1596,12 +1589,12 @@ func (y *YAMLAdapter) vars(t *BaseTrial, n string) map[string]string {
 }
 
 func expandTemplates(s string, vars map[string]string) string {
-	keys := []string{"run_id", "binary", "home", "addr", "seed", "dir", "key", "n", "i", "port", "data_dir", "peers", "peers_via_proxy", "name", "client_port", "client_proxy", "client_addrs", "object_store_addr", "object_store_url"}
+	keys := []string{"run_id", "binary", "home", "addr", "seed", "dir", "key", "n", "i", "id", "role", "port", "data_dir", "peers", "peers_via_proxy", "name", "client_port", "client_proxy", "client_addrs", "object_store_addr", "object_store_url"}
 	for _, k := range keys {
 		s = strings.ReplaceAll(s, "${"+k+"}", vars[k])
 	}
 	for k, v := range vars {
-		if strings.HasPrefix(k, "peer_addr_") || strings.HasPrefix(k, "node_proxy_addr_") || strings.HasPrefix(k, "client_addr_") || strings.HasPrefix(k, "port_") || strings.HasPrefix(k, "addr_") || strings.HasPrefix(k, "object_store_addr_") || strings.HasPrefix(k, "object_store_url_") {
+		if strings.HasPrefix(k, "peer_addr_") || strings.HasPrefix(k, "peer_proxy_to_") || strings.HasPrefix(k, "node_proxy_addr_") || strings.HasPrefix(k, "client_addr_") || strings.HasPrefix(k, "port_") || strings.HasPrefix(k, "addr_") || strings.HasPrefix(k, "object_store_addr_") || strings.HasPrefix(k, "object_store_url_") {
 			s = strings.ReplaceAll(s, "${"+k+"}", v)
 		}
 	}
@@ -1617,12 +1610,19 @@ func (y *YAMLAdapter) expandSlice(in []string, vars map[string]string) []string 
 }
 
 func (y *YAMLAdapter) applyEnv(cmd *exec.Cmd, vars map[string]string) {
-	if len(y.cfg.Env) == 0 {
+	y.applyEnvWithExtra(cmd, vars, nil)
+}
+
+func (y *YAMLAdapter) applyEnvWithExtra(cmd *exec.Cmd, vars map[string]string, extra map[string]string) {
+	if len(y.cfg.Env) == 0 && len(extra) == 0 {
 		return
 	}
 	env := append([]string{}, os.Environ()...)
 	for k, v := range y.cfg.Env {
-		env = append(env, k+"="+expandTemplates(v, vars))
+		env = setEnvVar(env, k, expandTemplates(v, vars))
+	}
+	for k, v := range extra {
+		env = setEnvVar(env, k, expandTemplates(v, vars))
 	}
 	cmd.Env = env
 }

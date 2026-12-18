@@ -98,7 +98,7 @@ type BundleExplanation struct {
 var (
 	nlKeyRE     = regexp.MustCompile(`NONLINEARIZABLE key=(\S+)`)
 	setReasonRE = regexp.MustCompile(`key (\S+): acknowledged ("(?:[^"\\]|\\.)*") missing(?:, read ("(?:[^"\\]|\\.)*"))?`)
-	nodeAnnotRE = regexp.MustCompile(`\s+\((node_\d+)\)\s*$`)
+	nodeAnnotRE = regexp.MustCompile(`\s+\(([a-z][a-z0-9_-]*)\)\s*$`)
 	nodeRefRE   = regexp.MustCompile(`node_\d+`)
 	// Hyphen is not a boundary before the word, so non-fatal does not match.
 	// The line is already lowercased.
@@ -175,7 +175,7 @@ func ExplainBundle(dir string, opts ExplainOptions) (*BundleExplanation, error) 
 		fillGeneric(exp, summary, events)
 	}
 	if !opts.NoLogs {
-		exp.LogClues = collectLogClues(clean, preferredNodes(focus, summary, events), events, b.Evidence.Topology)
+		exp.LogClues = collectLogClues(clean, preferredNodes(focus, summary, events, b.Evidence.Topology), events, b.Evidence.Topology)
 	}
 	if exp.LogClues == nil {
 		exp.LogClues = []ExplainLogClue{}
@@ -1081,7 +1081,12 @@ func opSummary(op history.OpRecord, node string) string {
 func faultSummary(ev NemesisEvent) string {
 	var b strings.Builder
 	b.WriteString(ev.Action)
-	if len(ev.Targets) > 0 {
+	if ev.Action == "cut_link" && len(ev.Targets) == 2 {
+		b.WriteByte(' ')
+		b.WriteString(ev.Targets[0])
+		b.WriteString(" -> ")
+		b.WriteString(ev.Targets[1])
+	} else if len(ev.Targets) > 0 {
 		b.WriteByte(' ')
 		b.WriteString(strings.Join(ev.Targets, ","))
 	}
@@ -1158,6 +1163,9 @@ func dedupeTimeline(in []ExplainEvent) []ExplainEvent {
 
 func faultClause(ev NemesisEvent) string {
 	when := explainSecs(ev.TimestampNS)
+	if ev.Action == "cut_link" && len(ev.Targets) == 2 {
+		return fmt.Sprintf("cut_link %s -> %s at %s", ev.Targets[0], ev.Targets[1], when)
+	}
 	if len(ev.Targets) == 0 {
 		return fmt.Sprintf("%s ran at %s", ev.Action, when)
 	}
@@ -1165,6 +1173,9 @@ func faultClause(ev NemesisEvent) string {
 }
 
 func shortFault(ev NemesisEvent) string {
+	if ev.Action == "cut_link" && len(ev.Targets) == 2 {
+		return fmt.Sprintf("cut_link %s -> %s", ev.Targets[0], ev.Targets[1])
+	}
 	if len(ev.Targets) == 0 {
 		return ev.Action
 	}
@@ -1252,11 +1263,17 @@ func capitalize(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-func preferredNodes(focus, summary string, events []NemesisEvent) []string {
+func preferredNodes(focus, summary string, events []NemesisEvent, nodes []TopologyNode) []string {
+	known := make(map[string]bool, len(nodes))
+	for _, n := range nodes {
+		if n.ID != "" {
+			known[n.ID] = true
+		}
+	}
 	var out []string
 	seen := map[string]struct{}{}
 	add := func(s string) {
-		s = canonicalNodeRef(s)
+		s = canonicalNodeRefFor(s, known)
 		if s == "" {
 			return
 		}
@@ -1270,6 +1287,11 @@ func preferredNodes(focus, summary string, events []NemesisEvent) []string {
 	for _, m := range nodeRefRE.FindAllString(summary, -1) {
 		add(m)
 	}
+	for _, n := range nodes {
+		if n.ID != "" && summaryMentionsID(summary, n.ID) {
+			add(n.ID)
+		}
+	}
 	for _, ev := range events {
 		for _, t := range ev.Targets {
 			add(t)
@@ -1278,13 +1300,50 @@ func preferredNodes(focus, summary string, events []NemesisEvent) []string {
 	return out
 }
 
+func summaryMentionsID(summary, id string) bool {
+	if summary == "" || id == "" {
+		return false
+	}
+	isIdent := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+	}
+	start := 0
+	for {
+		idx := strings.Index(summary[start:], id)
+		if idx < 0 {
+			return false
+		}
+		abs := start + idx
+		leftOK := abs == 0 || !isIdent(summary[abs-1])
+		rightPos := abs + len(id)
+		rightOK := rightPos == len(summary) || !isIdent(summary[rightPos])
+		if leftOK && rightOK {
+			return true
+		}
+		start = abs + len(id)
+	}
+}
+
 func canonicalNodeRef(s string) string {
+	return canonicalNodeRefFor(s, nil)
+}
+
+func canonicalNodeRefFor(s string, known map[string]bool) string {
 	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if known[s] {
+		return s
+	}
 	if nodeRefRE.FindString(s) == s {
 		return s
 	}
 	if id, err := strconv.Atoi(s); err == nil && id >= 0 && strconv.Itoa(id) == s {
 		return nodeName(id)
+	}
+	if roleNameRE.MatchString(s) && !reservedRoleNames[s] {
+		return s
 	}
 	return ""
 }
@@ -1304,6 +1363,12 @@ func collectLogClues(dir string, preferred []string, events []NemesisEvent, node
 	for i, n := range preferred {
 		prefIndex[n] = i
 	}
+	topoByLog := make(map[string]TopologyNode, len(nodes))
+	for _, n := range nodes {
+		if n.ID != "" {
+			topoByLog[n.ID+".log"] = n
+		}
+	}
 	type logFile struct {
 		name string
 		node string
@@ -1320,12 +1385,24 @@ func collectLogClues(dir string, preferred []string, events []NemesisEvent, node
 		}
 		node := ""
 		pref := 2000
-		if id, ok := nodeLogID(name); ok {
+		if tn, ok := topoByLog[name]; ok {
+			node = tn.ID
+			if p, ok := prefIndex[node]; ok {
+				pref = p
+			} else {
+				pref = 100 + tn.I
+			}
+		} else if id, ok := nodeLogID(name); ok {
 			node = nodeName(id)
 			if p, ok := prefIndex[node]; ok {
 				pref = p
 			} else {
 				pref = 100 + id
+			}
+		} else if base := strings.TrimSuffix(name, ".log"); base != "target" && base != "coordinator" {
+			if p, ok := prefIndex[base]; ok {
+				node = base
+				pref = p
 			}
 		}
 		files = append(files, logFile{name: name, node: node, pref: pref})

@@ -25,6 +25,19 @@ import (
 func (y *YAMLAdapter) Name() string { return y.cfg.Name }
 
 func (y *YAMLAdapter) ResolveBinary(targetFlag string) (string, string, error) {
+	primary, source, err := y.resolvePrimaryBinary(targetFlag)
+	if err != nil {
+		return "", "", err
+	}
+	if y.cfg.Topology.isRoleBased() {
+		if _, _, rerr := y.resolveAllRoleBinaries(primary); rerr != nil {
+			return "", "", rerr
+		}
+	}
+	return primary, source, nil
+}
+
+func (y *YAMLAdapter) resolvePrimaryBinary(targetFlag string) (string, string, error) {
 	if targetFlag != "" {
 		p, err := exec.LookPath(targetFlag)
 		if err != nil {
@@ -44,6 +57,23 @@ func (y *YAMLAdapter) ResolveBinary(targetFlag string) (string, string, error) {
 		st, err := os.Stat(p)
 		if err == nil && !st.IsDir() {
 			return p, extra, nil
+		}
+	}
+	if y.cfg.Topology.isRoleBased() && y.cfg.Binary.Default == "" {
+		// Prefer the first non-sidecar role that declares a binary, then any
+		// role that declares one, so role-based scenarios do not require a
+		// top-level binary matching cfg.Name on PATH.
+		for _, pass := range []bool{false, true} {
+			for _, r := range y.cfg.Topology.Roles {
+				if r.Sidecar != pass || strings.TrimSpace(r.Binary) == "" {
+					continue
+				}
+				p, err := resolveRoleBinary(r.Name, r.Binary, "")
+				if err != nil {
+					return "", "", err
+				}
+				return p, "role:" + r.Name, nil
+			}
 		}
 	}
 	name := y.cfg.Binary.Default
@@ -288,7 +318,7 @@ func (y *YAMLAdapter) watchIsolate(ctx context.Context, t *BaseTrial, rt *topolo
 	}
 	rt.mu.Unlock()
 
-	idx, perr := parseIsolateNode(target)
+	idx, perr := y.resolveIsolateTarget(target)
 	if perr != nil {
 		rt.mu.Lock()
 		rt.Isolate.Fault = perr.Error()
@@ -341,11 +371,18 @@ func (y *YAMLAdapter) watchPause(ctx context.Context, t *BaseTrial, rt *topology
 	rt.Pause.Resume = resume
 	rt.mu.Unlock()
 
-	idx, perr := parseIsolateNode(target)
+	idx, perr := y.resolveIsolateTarget(target)
 	if perr != nil {
 		return
 	}
 	y.pauseNode(rt, idx)
+}
+
+func (y *YAMLAdapter) resolveIsolateTarget(target string) (int, error) {
+	if y.cfg.Topology.isRoleBased() {
+		return y.cfg.Topology.resolveNodeID(target)
+	}
+	return parseIsolateNode(target)
 }
 
 func (y *YAMLAdapter) pauseNode(rt *topologyRuntime, nodeIdx int) {

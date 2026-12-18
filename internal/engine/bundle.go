@@ -40,24 +40,25 @@ var exportEDNPath string
 // replayBundle is the portable record of one seeded run.
 // format 1. scenario.yaml sits next to bundle.json.
 type replayBundle struct {
-	Format              int            `json:"format"`
-	FussRevision        string         `json:"fuss_revision"`
-	Target              bundleTarget   `json:"target"`
-	Seed                int64          `json:"seed"`
-	Scenario            string         `json:"scenario"`
-	ScenarioSHA256      string         `json:"scenario_sha256"`
-	NemesisEventsSHA256 string         `json:"nemesis_events_sha256,omitempty"`
-	Inputs              bundleInputs   `json:"inputs"`
-	Ack                 bundleAck      `json:"ack"`
-	Cut                 bundleCut      `json:"cut"`
-	Read                bundleRead     `json:"read"`
-	Verdict             string         `json:"verdict"`
-	Minimized           bool           `json:"minimized,omitempty"`
-	NoKill              bool           `json:"no_kill,omitempty"`
-	CheckReason         string         `json:"check_reason,omitempty"`
-	KnownBug            string         `json:"known_bug,omitempty"`
-	KnownBugIssue       string         `json:"known_bug_issue,omitempty"`
-	Evidence            bundleEvidence `json:"evidence,omitzero"`
+	Format              int               `json:"format"`
+	FussRevision        string            `json:"fuss_revision"`
+	Target              bundleTarget      `json:"target"`
+	RoleBinaries        map[string]string `json:"role_binaries,omitempty"`
+	Seed                int64             `json:"seed"`
+	Scenario            string            `json:"scenario"`
+	ScenarioSHA256      string            `json:"scenario_sha256"`
+	NemesisEventsSHA256 string            `json:"nemesis_events_sha256,omitempty"`
+	Inputs              bundleInputs      `json:"inputs"`
+	Ack                 bundleAck         `json:"ack"`
+	Cut                 bundleCut         `json:"cut"`
+	Read                bundleRead        `json:"read"`
+	Verdict             string            `json:"verdict"`
+	Minimized           bool              `json:"minimized,omitempty"`
+	NoKill              bool              `json:"no_kill,omitempty"`
+	CheckReason         string            `json:"check_reason,omitempty"`
+	KnownBug            string            `json:"known_bug,omitempty"`
+	KnownBugIssue       string            `json:"known_bug_issue,omitempty"`
+	Evidence            bundleEvidence    `json:"evidence,omitzero"`
 }
 
 // bundleEvidence is the topology snapshot saved with a trial. Empty on
@@ -74,6 +75,8 @@ type bundleEvidence struct {
 type TopologyNode struct {
 	I               int    `json:"i"`
 	ID              string `json:"id,omitempty"`
+	Role            string `json:"role,omitempty"`
+	Sidecar         bool   `json:"sidecar,omitempty"`
 	PID             int    `json:"pid"`
 	Port            int    `json:"port"`
 	DataDir         string `json:"data_dir"`
@@ -139,6 +142,7 @@ type replayFacts struct {
 	Read           bundleRead
 	Version        string
 	Checksum       string
+	RoleBinaries   map[string]string
 	Nemesis        []NemesisEvent
 	HasNemesis     bool
 	History        []history.OpRecord
@@ -163,6 +167,7 @@ type replayFacts struct {
 // nodeLogTail is one topology node's stdout and stderr.
 type nodeLogTail struct {
 	ID         int
+	Name       string
 	Lines      []string
 	Truncated  bool
 	Unreadable bool
@@ -336,6 +341,12 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 		facts.Properties = append([]PropertyOutcome(nil), result.properties...)
 		facts.Invariants = append([]InvariantResult(nil), result.invariants...)
 		facts.Topology = append([]TopologyNode(nil), result.topology...)
+		if len(result.roleBinaries) > 0 {
+			facts.RoleBinaries = make(map[string]string, len(result.roleBinaries))
+			for k, v := range result.roleBinaries {
+				facts.RoleBinaries[k] = v
+			}
+		}
 		if result.dir != "" {
 			lines, trunc, err := readLogTail(filepath.Join(result.dir, "target.log"))
 			switch {
@@ -346,10 +357,47 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 			default:
 				facts.LogUnreadable = true
 			}
-			facts.NodeLogs = readNodeLogs(result.dir)
+			facts.NodeLogs = readNodeLogsFor(result.dir, result.topology)
 		}
 	}
 	return facts
+}
+
+// readNodeLogsFor loads per-node log tails using topology node IDs when
+// available (supporting both node_<id>.log and role-named <id>.log), falling
+// back to readNodeLogs for legacy trials without topology metadata.
+func readNodeLogsFor(dir string, nodes []TopologyNode) []nodeLogTail {
+	if len(nodes) == 0 {
+		return readNodeLogs(dir)
+	}
+	ordered := append([]TopologyNode(nil), nodes...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].I < ordered[j].I })
+	var out []nodeLogTail
+	for _, n := range ordered {
+		name := n.ID
+		if name == "" {
+			name = nodeName(n.I)
+		}
+		path := filepath.Join(dir, name+".log")
+		if _, err := os.Stat(path); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+		}
+		tail := nodeLogTail{ID: n.I, Name: name}
+		lines, trunc, readErr := readLogTail(path)
+		if readErr != nil {
+			tail.Unreadable = true
+		} else {
+			tail.Lines = lines
+			tail.Truncated = trunc
+		}
+		out = append(out, tail)
+	}
+	if len(out) == 0 {
+		return readNodeLogs(dir)
+	}
+	return out
 }
 
 // readNodeLogs loads every node_<id>.log in the trial directory, sorted by id.
@@ -446,6 +494,7 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 			Version:  facts.Version,
 			Checksum: facts.Checksum,
 		},
+		RoleBinaries:        facts.RoleBinaries,
 		Seed:                seed,
 		Scenario:            scenarioPath,
 		ScenarioSHA256:      sum,
@@ -509,8 +558,28 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 // copyTrialLog adds the trial's combined stdout/stderr and each node_<id>.log
 // to a bundle directory.
 func copyTrialLog(bundleDir, trialDir string) error {
+	return copyTrialLogs(bundleDir, trialDir, nil)
+}
+
+// copyTrialLogs adds target.log, every node_<id>.log, and every <node.ID>.log
+// named in nodes to a bundle directory.
+func copyTrialLogs(bundleDir, trialDir string, nodes []TopologyNode) error {
 	if err := copyNamedLog(bundleDir, trialDir, "target.log"); err != nil {
 		return err
+	}
+	copied := map[string]bool{}
+	for _, n := range nodes {
+		if n.ID == "" {
+			continue
+		}
+		name := n.ID + ".log"
+		if copied[name] {
+			continue
+		}
+		copied[name] = true
+		if err := copyNamedLog(bundleDir, trialDir, name); err != nil {
+			return err
+		}
 	}
 	matches, err := filepath.Glob(filepath.Join(trialDir, "node_*.log"))
 	if err != nil {
@@ -519,6 +588,9 @@ func copyTrialLog(bundleDir, trialDir string) error {
 	sort.Strings(matches)
 	for _, src := range matches {
 		name := filepath.Base(src)
+		if copied[name] {
+			continue
+		}
 		if _, ok := nodeLogID(name); !ok {
 			continue
 		}
@@ -734,6 +806,18 @@ func printReplayReport(w io.Writer, want *replayBundle, got *replayFacts, pinNod
 	}
 	if got.Checksum != "" && got.Checksum != want.Target.Checksum {
 		fmt.Fprintf(w, "replay: this_target_checksum=%s\n", got.Checksum)
+	}
+	if len(want.RoleBinaries) > 0 && len(got.RoleBinaries) > 0 {
+		roles := make([]string, 0, len(want.RoleBinaries))
+		for r := range want.RoleBinaries {
+			roles = append(roles, r)
+		}
+		sort.Strings(roles)
+		for _, r := range roles {
+			if cur := got.RoleBinaries[r]; cur != "" && cur != want.RoleBinaries[r] {
+				fmt.Fprintf(w, "replay: this_role_checksum_%s=%s\n", r, cur)
+			}
+		}
 	}
 	if got.Version != "" && got.Version != want.Target.Version {
 		fmt.Fprintf(w, "replay: this_target_version=%s\n", got.Version)

@@ -588,7 +588,7 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 				return err
 			}
 			// target.log is removed with the trial dir on PASS, so copy it first.
-			if err := copyTrialLog(bundleRun.saveDir, result.dir); err != nil {
+			if err := copyTrialLogs(bundleRun.saveDir, result.dir, facts.Topology); err != nil {
 				return err
 			}
 		}
@@ -599,7 +599,7 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 			if err := writeReplayBundle(failedDest, scenarioPath, bin, adapter.Name(), s, facts); err != nil {
 				return err
 			}
-			if err := copyTrialLog(failedDest, result.dir); err != nil {
+			if err := copyTrialLogs(failedDest, result.dir, facts.Topology); err != nil {
 				return err
 			}
 			failedBundles = append(failedBundles, failedDest)
@@ -707,6 +707,7 @@ type adapterTrialResult struct {
 	problems      []error
 	acks          int
 	topology      []TopologyNode
+	roleBinaries  map[string]string
 	isolate       map[string]any
 	pause         map[string]any
 	check         map[string]any
@@ -930,6 +931,12 @@ func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, bi
 			}
 		}
 		result.topology = rt.evidence()
+		if len(rt.RoleBinaries) > 0 {
+			result.roleBinaries = make(map[string]string, len(rt.RoleBinaries))
+			for k, v := range rt.RoleBinaries {
+				result.roleBinaries[k] = v
+			}
+		}
 		result.isolate = rt.isolateEvidence()
 		result.pause = rt.pauseEvidence()
 		result.startedReady = rt.AllReady

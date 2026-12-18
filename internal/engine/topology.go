@@ -23,6 +23,9 @@ import (
 // topologyNode is one peer process in a topology trial.
 type topologyNode struct {
 	Index        int
+	ID           string
+	Role         string
+	Sidecar      bool
 	PID          int
 	Port         int
 	DataDir      string
@@ -117,6 +120,14 @@ type topologyRuntime struct {
 	// NamedPorts is port_<name> for each node. The quiet recheck expands
 	// ready commands with the same names the start command saw.
 	NamedPorts map[string][]int
+	// NodePorts is the primary listen port per node, used to populate
+	// ${addr_<id>} and role client addresses during ready probes and checks.
+	NodePorts []int
+	// specs is the compiled per-node specification from topology.nodes or
+	// topology.roles. RoleBinaries maps role name -> sha256 when roles are used.
+	specs        []topologyNodeSpec
+	nodeBinaries []string
+	RoleBinaries map[string]string
 	// peerListen and clientListen are the ports the node itself binds.
 	// clientProxySnap and peerProxySnap are the proxy listeners, copied
 	// while those sockets are still open.
@@ -177,6 +188,31 @@ func (rt *topologyRuntime) reapProcs() {
 	rt.procs.reap()
 }
 
+func (rt *topologyRuntime) nodeID(i int) string {
+	if rt != nil && i >= 0 && i < len(rt.specs) && rt.specs[i].ID != "" {
+		return rt.specs[i].ID
+	}
+	return nodeName(i)
+}
+
+func (rt *topologyRuntime) nodeSpec(i int) topologyNodeSpec {
+	if rt != nil && i >= 0 && i < len(rt.specs) {
+		return rt.specs[i]
+	}
+	return topologyNodeSpec{Index: i, ID: nodeName(i)}
+}
+
+func (rt *topologyRuntime) nodeList(idx []int) string {
+	if len(idx) == 0 {
+		return "-"
+	}
+	names := make([]string, len(idx))
+	for i, n := range idx {
+		names[i] = rt.nodeID(n)
+	}
+	return strings.Join(names, ",")
+}
+
 // evidence is the topology snapshot. Nodes are never dropped from this list:
 // a later membership change may append a node, and a removed node's entry
 // stays so ops from before it left can still resolve.
@@ -209,9 +245,15 @@ func (rt *topologyRuntime) evidence() []TopologyNode {
 		if client == "" && clientProxy == "" {
 			client = peer
 		}
+		id := n.ID
+		if id == "" {
+			id = rt.nodeID(n.Index)
+		}
 		node := TopologyNode{
 			I:               n.Index,
-			ID:              nodeName(n.Index),
+			ID:              id,
+			Role:            n.Role,
+			Sidecar:         n.Sidecar,
 			PID:             n.PID,
 			Port:            n.Port,
 			DataDir:         n.DataDir,
@@ -388,15 +430,24 @@ func (rt *topologyRuntime) ownedIsolateEvidence() map[string]any {
 		}
 		byTo[l.To] = l
 	}
-	total := n * (n - 1)
+	clusterN := 0
+	for i := 0; i < n; i++ {
+		if !rt.nodeSpec(i).Sidecar {
+			clusterN++
+		}
+	}
+	total := clusterN * (clusterN - 1)
 	if total < 0 {
 		total = 0
 	}
 	links := make([]map[string]any, 0, total)
 	cutN := 0
 	for from := 0; from < n; from++ {
+		if rt.nodeSpec(from).Sidecar {
+			continue
+		}
 		for to := 0; to < n; to++ {
-			if from == to {
+			if from == to || rt.nodeSpec(to).Sidecar {
 				continue
 			}
 			phys := byTo[to]
@@ -626,14 +677,34 @@ func validPortName(name string) bool {
 func (y *YAMLAdapter) reserveFixedTopologyPorts() ([]int, error) {
 	topo := y.cfg.Topology
 	var ports []int
-	if topo.Ports.Base != 0 {
-		for i := range topo.Nodes * (len(topo.Ports.Names) + 1) {
-			ports = append(ports, topo.Ports.Base+i)
+	if !topo.isRoleBased() {
+		if topo.Ports.Base != 0 {
+			for i := range topo.Nodes * (len(topo.Ports.Names) + 1) {
+				ports = append(ports, topo.Ports.Base+i)
+			}
 		}
-	}
-	if topo.hasClientPorts() && topo.Ports.clientBase() > 0 {
-		for i := range topo.Nodes {
-			ports = append(ports, topo.Ports.clientBase()+i)
+		if topo.hasClientPorts() && topo.Ports.clientBase() > 0 {
+			for i := range topo.Nodes {
+				ports = append(ports, topo.Ports.clientBase()+i)
+			}
+		}
+	} else {
+		for _, r := range topo.Roles {
+			count := 1
+			if r.Count != nil {
+				count = *r.Count
+			}
+			if r.Ports.Base > 0 {
+				for i := range count * (len(r.Ports.Names) + 1) {
+					ports = append(ports, r.Ports.Base+i)
+				}
+			}
+			clientViaProxy := r.ClientViaProxy || (!r.Sidecar && topo.ClientViaProxy)
+			if (clientViaProxy || r.Ports.hasClientBase()) && r.Ports.clientBase() > 0 {
+				for i := range count {
+					ports = append(ports, r.Ports.clientBase()+i)
+				}
+			}
 		}
 	}
 	reservedPortMu.Lock()
@@ -650,40 +721,56 @@ func (y *YAMLAdapter) reserveFixedTopologyPorts() ([]int, error) {
 }
 
 func (y *YAMLAdapter) allocateNodePorts(n int) ([]int, map[string][]int, []net.Listener, error) {
-	seen := map[string]bool{}
-	for _, name := range y.cfg.Topology.Ports.Names {
-		if !validPortName(name) {
-			return nil, nil, nil, fmt.Errorf("topology.ports.names: invalid name %q", name)
+	specs := y.cfg.Topology.nodeSpecs()
+	if len(specs) != n {
+		specs = make([]topologyNodeSpec, n)
+		for i := range n {
+			specs[i] = topologyNodeSpec{
+				Index:     i,
+				ID:        nodeName(i),
+				RoleIndex: i,
+				RoleCount: n,
+				Ports:     y.cfg.Topology.Ports,
+			}
 		}
-		if seen[name] {
-			return nil, nil, nil, fmt.Errorf("topology.ports.names: duplicate %q", name)
+	}
+	named := map[string][]int{}
+	for _, spec := range specs {
+		seen := map[string]bool{}
+		for _, name := range spec.Ports.Names {
+			if !validPortName(name) {
+				return nil, nil, nil, fmt.Errorf("topology.ports.names: invalid name %q", name)
+			}
+			if seen[name] {
+				return nil, nil, nil, fmt.Errorf("topology.ports.names: duplicate %q", name)
+			}
+			seen[name] = true
+			if _, ok := named[name]; !ok {
+				named[name] = make([]int, n)
+			}
 		}
-		seen[name] = true
 	}
 	legacy := make([]int, n)
-	named := map[string][]int{}
-	for _, name := range y.cfg.Topology.Ports.Names {
-		named[name] = make([]int, n)
-	}
 	var held []net.Listener
-	for i := 0; i < n; i++ {
-		p, ln, err := y.onePort(n, i, 0)
+	cleanupHeld := func() {
+		heldPorts := listenerPorts(held)
+		closeListeners(held)
+		releaseReservedPorts(heldPorts)
+	}
+	for i, spec := range specs {
+		p, ln, err := onePortForSpec(spec, 0)
 		if err != nil {
-			heldPorts := listenerPorts(held)
-			closeListeners(held)
-			releaseReservedPorts(heldPorts)
+			cleanupHeld()
 			return nil, nil, nil, err
 		}
 		if ln != nil {
 			held = append(held, ln)
 		}
 		legacy[i] = p
-		for slot, name := range y.cfg.Topology.Ports.Names {
-			p, ln, err := y.onePort(n, i, slot+1)
+		for slot, name := range spec.Ports.Names {
+			p, ln, err := onePortForSpec(spec, slot+1)
 			if err != nil {
-				heldPorts := listenerPorts(held)
-				closeListeners(held)
-				releaseReservedPorts(heldPorts)
+				cleanupHeld()
 				return nil, nil, nil, err
 			}
 			if ln != nil {
@@ -695,8 +782,8 @@ func (y *YAMLAdapter) allocateNodePorts(n int) ([]int, map[string][]int, []net.L
 	return legacy, named, held, nil
 }
 
-func (y *YAMLAdapter) onePort(n, i, slot int) (int, net.Listener, error) {
-	base := y.cfg.Topology.Ports.Base
+func onePortForSpec(spec topologyNodeSpec, slot int) (int, net.Listener, error) {
+	base := spec.Ports.Base
 	if base == 0 {
 		p, ln, err := freePort()
 		if err != nil {
@@ -704,18 +791,28 @@ func (y *YAMLAdapter) onePort(n, i, slot int) (int, net.Listener, error) {
 		}
 		return p, ln, nil
 	}
-	return base + n*slot + i, nil, nil
+	count := spec.RoleCount
+	if count <= 0 {
+		count = 1
+	}
+	return base + count*slot + spec.RoleIndex, nil, nil
 }
 
 func setNodePortVars(vars map[string]string, port int, named map[string][]int, i int) {
 	vars["port"] = strconv.Itoa(port)
 	for name, row := range named {
+		if i < 0 || i >= len(row) || row[i] <= 0 {
+			continue
+		}
 		p := strconv.Itoa(row[i])
 		vars["port_"+name] = p
 		vars["addr_"+name] = "127.0.0.1:" + p
 	}
 	for name, row := range named {
 		for node, port := range row {
+			if port <= 0 {
+				continue
+			}
 			key := "port_" + name + "_" + strconv.Itoa(node)
 			// An explicitly named port takes precedence over an indexed alias.
 			if _, exists := vars[key]; !exists {
@@ -726,7 +823,7 @@ func setNodePortVars(vars map[string]string, port int, named map[string][]int, i
 }
 
 func peerUpstreamPort(portName string, legacy []int, named map[string][]int, j int) int {
-	if row, ok := named[portName]; ok {
+	if row, ok := named[portName]; ok && j >= 0 && j < len(row) && row[j] > 0 {
 		return row[j]
 	}
 	return legacy[j]
@@ -738,10 +835,18 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 		return nil, err
 	}
 	topo := y.cfg.Topology
-	if len(topo.Start) == 0 {
+	specs := topo.nodeSpecs()
+	if !topo.isRoleBased() && len(topo.Start) == 0 {
 		return nil, fmt.Errorf("topology.start is required when topology.nodes > 0")
 	}
-	n := topo.Nodes
+	n := len(specs)
+	if n == 0 {
+		return nil, fmt.Errorf("topology has no nodes")
+	}
+	nodeBins, roleSums, err := y.resolveAllRoleBinaries(t.BinaryPath())
+	if err != nil {
+		return nil, err
+	}
 	fixedPorts, err := y.reserveFixedTopologyPorts()
 	if err != nil {
 		return nil, err
@@ -757,7 +862,18 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 	}
 	defer releaseHeldPorts()
 
-	rt := &topologyRuntime{ports: append(fixedPorts, listenerPorts(heldListeners)...), procs: newProcTracker(), Nodes: make([]*topologyNode, n), ProxyMode: topo.ProxyMode, log: log, NamedPorts: namedPorts}
+	rt := &topologyRuntime{
+		ports:        append(fixedPorts, listenerPorts(heldListeners)...),
+		procs:        newProcTracker(),
+		Nodes:        make([]*topologyNode, n),
+		ProxyMode:    topo.ProxyMode,
+		log:          log,
+		NamedPorts:   namedPorts,
+		NodePorts:    append([]int(nil), ports...),
+		specs:        specs,
+		nodeBinaries: nodeBins,
+		RoleBinaries: roleSums,
+	}
 	t.Data()["topology"] = rt
 	var backingRoot string
 	var mountDirs []string
@@ -782,9 +898,9 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 		rt.nodeLogs = make([]*os.File, n)
 		logDir := filepath.Dir(log.Name())
 		for i := 0; i < n; i++ {
-			f, openErr := os.OpenFile(filepath.Join(logDir, fmt.Sprintf("node_%d.log", i)), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+			f, openErr := os.OpenFile(filepath.Join(logDir, specs[i].ID+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 			if openErr != nil {
-				return nil, fmt.Errorf("topology node %d log: %w", i, openErr)
+				return nil, fmt.Errorf("topology node %s log: %w", specs[i].ID, openErr)
 			}
 			rt.nodeLogs[i] = f
 		}
@@ -793,9 +909,15 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 	for i := range dataDirs {
 		base := y.vars(t, "")
 		base["i"] = strconv.Itoa(i)
-		template := topo.DataDir
+		base["id"] = specs[i].ID
+		base["role"] = specs[i].Role
+		template := specs[i].DataDir
 		if template == "" {
-			template = "${dir}/node${i}"
+			if topo.isRoleBased() {
+				template = "${dir}/${id}"
+			} else {
+				template = "${dir}/node${i}"
+			}
 		}
 		dataDirs[i] = filepath.Clean(expandTemplates(template, base))
 	}
@@ -808,12 +930,18 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 		rt.crashMounts = make([]nodeCrashFS, n)
 		rt.backingDirs = make([]string, n)
 		for i, dir := range dataDirs {
+			if specs[i].Sidecar {
+				continue
+			}
 			if err := makeTopologyMountDir(t.Dir(), dir); err != nil {
-				return nil, fmt.Errorf("topology node %d crashfs mount directory: %w", i, err)
+				return nil, fmt.Errorf("topology node %s crashfs mount directory: %w", specs[i].ID, err)
 			}
 			mountDirs[i] = dir
 		}
 		for i, dir := range mountDirs {
+			if dir == "" {
+				continue
+			}
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -824,7 +952,7 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			ioMode := crashfs.IOMode(topo.CrashFSIOMode)
 			mount, err := crashfs.MountWithOptions(backing, dir, crashfs.MountOptions{IOMode: ioMode})
 			if err != nil {
-				return nil, fmt.Errorf("topology node %d: %w", i, err)
+				return nil, fmt.Errorf("topology node %s: %w", specs[i].ID, err)
 			}
 			rt.crashMounts[i] = &topologyMount{FS: mount, backing: backing, path: dir, ioMode: ioMode}
 			rt.backingDirs[i] = backing
@@ -834,7 +962,7 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 	var nodeProxies []string         // per_node: inbound proxy listen for node k
 	var clientPorts []int
 	var clientProxies []string
-	if topo.Peers.ViaProxy {
+	if topo.peerProxiesEnabled() {
 		for i := 0; i < n; i++ {
 			peerAddrs[i] = make([]string, n)
 		}
@@ -842,10 +970,13 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 		case "per_node", "per_node_owned":
 			nodeProxies = make([]string, n)
 			for j := 0; j < n; j++ {
+				if specs[j].Sidecar {
+					continue
+				}
 				upstream := "127.0.0.1:" + strconv.Itoa(peerUpstreamPort(topo.Peers.PortName, ports, namedPorts, j))
 				link, err := rt.startProxy(upstream)
 				if err != nil {
-					return nil, fmt.Errorf("topology proxy node %d: %w", j, err)
+					return nil, fmt.Errorf("topology proxy node %s: %w", specs[j].ID, err)
 				}
 				addr := link.Addr().String()
 				// From=-1: shared inbound proxy; every peer dials this listen addr.
@@ -853,8 +984,11 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 				nodeProxies[j] = addr
 			}
 			for i := 0; i < n; i++ {
+				if specs[i].Sidecar {
+					continue
+				}
 				for j := 0; j < n; j++ {
-					if i == j {
+					if i == j || specs[j].Sidecar {
 						continue
 					}
 					peerAddrs[i][j] = nodeProxies[j]
@@ -862,14 +996,17 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			}
 		default: // per_pair
 			for i := 0; i < n; i++ {
+				if specs[i].Sidecar {
+					continue
+				}
 				for j := 0; j < n; j++ {
-					if i == j {
+					if i == j || specs[j].Sidecar {
 						continue
 					}
 					upstream := "127.0.0.1:" + strconv.Itoa(peerUpstreamPort(topo.Peers.PortName, ports, namedPorts, j))
 					link, err := rt.startProxy(upstream)
 					if err != nil {
-						return nil, fmt.Errorf("topology proxy %d->%d: %w", i, j, err)
+						return nil, fmt.Errorf("topology proxy %s->%s: %w", specs[i].ID, specs[j].ID, err)
 					}
 					addr := link.Addr().String()
 					tl := &topologyLink{From: i, To: j, Link: link, Listen: addr, Upstream: upstream}
@@ -879,14 +1016,27 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			}
 		}
 	}
-	if topo.hasClientPorts() {
+	anyClient := false
+	anyClientProxy := false
+	for _, spec := range specs {
+		if spec.hasClientPorts() {
+			anyClient = true
+		}
+		if spec.ClientViaProxy && !spec.Sidecar {
+			anyClientProxy = true
+		}
+	}
+	if anyClient {
 		clientPorts = make([]int, n)
-		if topo.ClientViaProxy {
+		if anyClientProxy {
 			clientProxies = make([]string, n)
 		}
-		clientBase := topo.Ports.clientBase()
-		for i := 0; i < n; i++ {
-			p := clientBase + i
+		for i, spec := range specs {
+			if !spec.hasClientPorts() {
+				continue
+			}
+			clientBase := spec.Ports.clientBase()
+			p := clientBase + spec.RoleIndex
 			if clientBase == 0 {
 				fp, ln, err := freePort()
 				if err != nil {
@@ -897,11 +1047,11 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 				p = fp
 			}
 			clientPorts[i] = p
-			if topo.ClientViaProxy {
+			if spec.ClientViaProxy && !spec.Sidecar {
 				upstream := "127.0.0.1:" + strconv.Itoa(p)
 				link, err := rt.startProxy(upstream)
 				if err != nil {
-					return nil, fmt.Errorf("topology client proxy %d: %w", i, err)
+					return nil, fmt.Errorf("topology client proxy %s: %w", spec.ID, err)
 				}
 				tl := &topologyLink{From: -1, To: i, Kind: "client", Link: link}
 				rt.ClientLinks = append(rt.ClientLinks, tl)
@@ -916,9 +1066,12 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 	if up := strings.TrimSpace(topo.ObjectStore.Upstream); up != "" {
 		objectProxies = make([]string, n)
 		for i := 0; i < n; i++ {
+			if specs[i].Sidecar {
+				continue
+			}
 			link, err := rt.startProxy(up)
 			if err != nil {
-				return nil, fmt.Errorf("topology object store proxy %d: %w", i, err)
+				return nil, fmt.Errorf("topology object store proxy %s: %w", specs[i].ID, err)
 			}
 			tl := &topologyLink{From: -1, To: i, Kind: "object_store", Link: link, Upstream: up}
 			tl.Listen = link.Addr().String()
@@ -949,72 +1102,123 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 	releaseHeldPorts()
 
 	var mu sync.Mutex
-	var wg sync.WaitGroup
-	errs := make([]error, n)
-	for i := 0; i < n; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			if err := ctx.Err(); err != nil {
-				errs[i] = err
-				return
-			}
-			dataDir := dataDirs[i]
-			if !topo.CrashFS {
-				if err := os.MkdirAll(dataDir, 0o755); err != nil {
-					errs[i] = err
+	startGroup := func(indices []int) error {
+		var wg sync.WaitGroup
+		errs := make([]error, len(indices))
+		for pos, i := range indices {
+			wg.Add(1)
+			go func(pos, i int) {
+				defer wg.Done()
+				if err := ctx.Err(); err != nil {
+					errs[pos] = err
 					return
 				}
+				spec := specs[i]
+				dataDir := dataDirs[i]
+				if !topo.CrashFS || spec.Sidecar {
+					if err := os.MkdirAll(dataDir, 0o755); err != nil {
+						errs[pos] = err
+						return
+					}
+				}
+				vars := y.buildNodeVars(t, rt, i, dataDir, ports[i], ports, namedPorts, peerAddrs, nodeProxies, clientPorts, clientProxies, objectProxies)
+				args := anchorArgv(y.expandSlice(spec.Start, vars))
+				if len(args) == 0 {
+					errs[pos] = fmt.Errorf("topology.start expanded empty for node %s", spec.ID)
+					return
+				}
+				cmd := exec.Command(args[0], args[1:]...)
+				cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+				if w := rt.nodeWriter(i); w != nil {
+					cmd.Stdout = w
+					cmd.Stderr = w
+				}
+				y.applyEnvWithExtra(cmd, vars, spec.Env)
+				startTime := time.Now()
+				if err := cmd.Start(); err != nil {
+					errs[pos] = fmt.Errorf("topology node %s: %w", spec.ID, err)
+					return
+				}
+				trackProc(cmd)
+				rt.trackProc(cmd)
+				done := make(chan struct{})
+				node := &topologyNode{
+					Index:     i,
+					ID:        spec.ID,
+					Role:      spec.Role,
+					Sidecar:   spec.Sidecar,
+					PID:       cmd.Process.Pid,
+					Port:      ports[i],
+					DataDir:   dataDir,
+					StartTime: startTime,
+					cmd:       cmd,
+					waitDone:  done,
+					args:      append([]string(nil), args...),
+					env:       append([]string(nil), cmd.Env...),
+				}
+				go y.watchCmd(rt, node, cmd, done, node.PID)
+				mu.Lock()
+				rt.Nodes[i] = node
+				mu.Unlock()
+			}(pos, i)
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return err
 			}
-			vars := y.vars(t, "")
-			vars["i"] = strconv.Itoa(i)
-			vars["data_dir"] = dataDir
-			setNodePortVars(vars, ports[i], namedPorts, i)
-			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
-			y.addClientVars(vars, clientPorts, clientProxies, i)
-			y.addObjectStoreVars(vars, objectProxies, i)
-			args := anchorArgv(y.expandSlice(topo.Start, vars))
-			if len(args) == 0 {
-				errs[i] = fmt.Errorf("topology.start expanded empty for node %d", i)
-				return
-			}
-			cmd := exec.Command(args[0], args[1:]...)
-			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-			if w := rt.nodeWriter(i); w != nil {
-				cmd.Stdout = w
-				cmd.Stderr = w
-			}
-			y.applyEnv(cmd, vars)
-			startTime := time.Now()
-			if err := cmd.Start(); err != nil {
-				errs[i] = fmt.Errorf("topology node %d: %w", i, err)
-				return
-			}
-			trackProc(cmd)
-			rt.trackProc(cmd)
-			done := make(chan struct{})
-			node := &topologyNode{
-				Index:     i,
-				PID:       cmd.Process.Pid,
-				Port:      ports[i],
-				DataDir:   dataDir,
-				StartTime: startTime,
-				cmd:       cmd,
-				waitDone:  done,
-				args:      append([]string(nil), args...),
-				env:       append([]string(nil), cmd.Env...),
-			}
-			go y.watchCmd(rt, node, cmd, done, node.PID)
-			mu.Lock()
-			rt.Nodes[i] = node
-			mu.Unlock()
-		}(i)
+		}
+		return nil
 	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
+
+	waitGroupReady := func(indices []int) (bool, error) {
+		groupReady := true
+		var firstErr error
+		var readyWG sync.WaitGroup
+		defaultTimeout := parseYAMLDuration(topo.Ready.Timeout, 5*time.Second)
+		for _, i := range indices {
+			readyWG.Add(1)
+			go func(i int) {
+				defer readyWG.Done()
+				spec := specs[i]
+				node := rt.Nodes[i]
+				vars := y.buildNodeVars(t, rt, i, node.DataDir, node.Port, ports, namedPorts, peerAddrs, nodeProxies, clientPorts, clientProxies, objectProxies)
+				to := parseYAMLDuration(spec.Ready.Timeout, defaultTimeout)
+				if err := y.waitTopologyReadyFor(ctx, node, spec.Ready, spec.Env, vars, to); err != nil {
+					mu.Lock()
+					groupReady = false
+					if firstErr == nil {
+						firstErr = err
+					}
+					mu.Unlock()
+					return
+				}
+				mu.Lock()
+				node.Ready = true
+				mu.Unlock()
+			}(i)
+		}
+		readyWG.Wait()
+		return groupReady, firstErr
+	}
+
+	// Sidecars start and must pass ready before any cluster role launches.
+	if sidecars := topo.sidecarIndices(); len(sidecars) > 0 {
+		if err := startGroup(sidecars); err != nil {
 			return nil, err
 		}
+		ok, readyErr := waitGroupReady(sidecars)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("topology sidecar failed ready check: %w", readyErr)
+		}
+	}
+
+	clusters := topo.clusterIndices()
+	if err := startGroup(clusters); err != nil {
+		return nil, err
 	}
 	if topo.ProxyMode == "per_node_owned" {
 		for _, l := range rt.Links {
@@ -1025,33 +1229,7 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 		}
 	}
 
-	readyTo := parseYAMLDuration(topo.Ready.Timeout, 5*time.Second)
-	allReady := true
-	var readyWG sync.WaitGroup
-	for i := 0; i < n; i++ {
-		readyWG.Add(1)
-		go func(i int) {
-			defer readyWG.Done()
-			node := rt.Nodes[i]
-			vars := y.vars(t, "")
-			vars["i"] = strconv.Itoa(i)
-			vars["data_dir"] = node.DataDir
-			setNodePortVars(vars, node.Port, namedPorts, i)
-			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
-			y.addClientVars(vars, clientPorts, clientProxies, i)
-			y.addObjectStoreVars(vars, objectProxies, i)
-			if err := y.waitTopologyReady(ctx, node, vars, readyTo); err != nil {
-				mu.Lock()
-				allReady = false
-				mu.Unlock()
-				return
-			}
-			mu.Lock()
-			node.Ready = true
-			mu.Unlock()
-		}(i)
-	}
-	readyWG.Wait()
+	allReady, _ := waitGroupReady(clusters)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -1087,16 +1265,66 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 	return hold, nil
 }
 
+func (y *YAMLAdapter) buildNodeVars(t *BaseTrial, rt *topologyRuntime, i int, dataDir string, port int, nodePorts []int, named map[string][]int, peerAddrs [][]string, nodeProxies []string, clientPorts []int, clientProxies []string, objectProxies []string) map[string]string {
+	spec := y.cfg.Topology.specAt(i)
+	vars := y.vars(t, "")
+	vars["i"] = strconv.Itoa(i)
+	vars["id"] = spec.ID
+	vars["role"] = spec.Role
+	vars["data_dir"] = dataDir
+	if rt != nil && i >= 0 && i < len(rt.nodeBinaries) && rt.nodeBinaries[i] != "" {
+		vars["binary"] = rt.nodeBinaries[i]
+	}
+	specs := y.cfg.Topology.nodeSpecs()
+	for j, sj := range specs {
+		if j < len(nodePorts) && nodePorts[j] > 0 {
+			vars["addr_"+sj.ID] = "127.0.0.1:" + strconv.Itoa(nodePorts[j])
+		}
+	}
+	setNodePortVars(vars, port, named, i)
+	y.addPeerVars(vars, peerAddrs, nodeProxies, i)
+	y.addClientVars(vars, clientPorts, clientProxies, i)
+	if y.cfg.Topology.isRoleBased() {
+		var clusterClientAddrs []string
+		for j, sj := range specs {
+			caddr := ""
+			if j < len(clientProxies) && clientProxies[j] != "" {
+				caddr = clientProxies[j]
+			} else if j < len(clientPorts) && clientPorts[j] > 0 {
+				caddr = "127.0.0.1:" + strconv.Itoa(clientPorts[j])
+			} else if j < len(nodePorts) && nodePorts[j] > 0 {
+				caddr = "127.0.0.1:" + strconv.Itoa(nodePorts[j])
+			}
+			if caddr != "" {
+				vars["client_addr_"+sj.ID] = caddr
+				if !sj.Sidecar {
+					clusterClientAddrs = append(clusterClientAddrs, caddr)
+				}
+			}
+		}
+		vars["client_addrs"] = strings.Join(clusterClientAddrs, ",")
+	}
+	y.addObjectStoreVars(vars, objectProxies, i)
+	return vars
+}
+
 func (y *YAMLAdapter) addPeerVars(vars map[string]string, peerAddrs [][]string, nodeProxies []string, i int) {
-	if len(peerAddrs) == 0 {
+	if len(peerAddrs) == 0 || i < 0 || i >= len(peerAddrs) {
 		return
 	}
+	specs := y.cfg.Topology.nodeSpecs()
 	var peers []string
 	for j, addr := range peerAddrs[i] {
 		key := "peer_addr_" + strconv.Itoa(j)
 		vars[key] = addr
 		if addr != "" {
 			peers = append(peers, addr)
+			if j < len(specs) && specs[j].ID != "" {
+				vars["peer_proxy_to_"+specs[j].ID] = addr
+				if y.cfg.Topology.isRoleBased() {
+					vars["peer_addr_"+specs[j].ID] = addr
+				}
+			}
 		}
 	}
 	vars["peers"] = strings.Join(peers, ",")
@@ -1117,15 +1345,25 @@ func (y *YAMLAdapter) addClientVars(vars map[string]string, ports []int, proxies
 	if i < 0 || i >= len(ports) {
 		return
 	}
-	vars["client_port"] = strconv.Itoa(ports[i])
-	addrs := make([]string, len(ports))
+	if ports[i] > 0 {
+		vars["client_port"] = strconv.Itoa(ports[i])
+	}
+	specs := y.cfg.Topology.nodeSpecs()
+	addrs := make([]string, 0, len(ports))
 	for j, port := range ports {
-		addr := "127.0.0.1:" + strconv.Itoa(port)
+		addr := ""
 		if j < len(proxies) && proxies[j] != "" {
 			addr = proxies[j]
+		} else if port > 0 {
+			addr = "127.0.0.1:" + strconv.Itoa(port)
+		}
+		if addr == "" {
+			continue
 		}
 		vars["client_addr_"+strconv.Itoa(j)] = addr
-		addrs[j] = addr
+		if j >= len(specs) || !specs[j].Sidecar {
+			addrs = append(addrs, addr)
+		}
 	}
 	if i < len(proxies) && proxies[i] != "" {
 		vars["client_proxy"] = proxies[i]
@@ -1151,8 +1389,16 @@ func (y *YAMLAdapter) addObjectStoreVars(vars map[string]string, proxies []strin
 	}
 }
 func (y *YAMLAdapter) waitTopologyReady(ctx context.Context, node *topologyNode, vars map[string]string, timeout time.Duration) error {
+	return y.waitTopologyReadyFor(ctx, node, y.cfg.Topology.Ready, nil, vars, timeout)
+}
+
+func (y *YAMLAdapter) waitTopologyReadyFor(ctx context.Context, node *topologyNode, ready yamlTopoReady, roleEnv map[string]string, vars map[string]string, timeout time.Duration) error {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	label := node.ID
+	if label == "" {
+		label = strconv.Itoa(node.Index)
 	}
 	deadline := time.Now().Add(timeout)
 	timer := time.NewTimer(0)
@@ -1168,10 +1414,10 @@ func (y *YAMLAdapter) waitTopologyReady(ctx context.Context, node *topologyNode,
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-node.waitDone:
-			return fmt.Errorf("topology node %d exited before ready", node.Index)
+			return fmt.Errorf("topology node %s exited before ready", label)
 		default:
 		}
-		if y.topologyReadyOnce(ctx, vars, deadline) {
+		if ok, _, _ := y.topologyReadyProbeFor(ctx, ready, roleEnv, vars, deadline); ok {
 			return nil
 		}
 		timer.Reset(10 * time.Millisecond)
@@ -1179,11 +1425,11 @@ func (y *YAMLAdapter) waitTopologyReady(ctx context.Context, node *topologyNode,
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-node.waitDone:
-			return fmt.Errorf("topology node %d exited before ready", node.Index)
+			return fmt.Errorf("topology node %s exited before ready", label)
 		case <-timer.C:
 		}
 	}
-	return fmt.Errorf("topology node %d not ready in %v", node.Index, timeout)
+	return fmt.Errorf("topology node %s not ready in %v", label, timeout)
 }
 
 func (y *YAMLAdapter) topologyReadyOnce(ctx context.Context, vars map[string]string, deadline time.Time) bool {
@@ -1192,13 +1438,16 @@ func (y *YAMLAdapter) topologyReadyOnce(ctx context.Context, vars map[string]str
 }
 
 func (y *YAMLAdapter) topologyReadyProbe(ctx context.Context, vars map[string]string, deadline time.Time) (bool, string, bool) {
+	return y.topologyReadyProbeFor(ctx, y.cfg.Topology.Ready, nil, vars, deadline)
+}
+
+func (y *YAMLAdapter) topologyReadyProbeFor(ctx context.Context, r yamlTopoReady, roleEnv map[string]string, vars map[string]string, deadline time.Time) (bool, string, bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err.Error(), false
 	}
-	r := y.cfg.Topology.Ready
 	if r.File != "" {
 		p := expandTemplates(r.File, vars)
 		b, err := os.ReadFile(p)
@@ -1215,18 +1464,22 @@ func (y *YAMLAdapter) topologyReadyProbe(ctx context.Context, vars map[string]st
 		return false, fmt.Sprintf("ready file %s missing %q", p, want), false
 	}
 	if len(r.Command) > 0 {
-		args := y.expandSlice(r.Command, vars)
+		args := anchorArgv(y.expandSlice(r.Command, vars))
 		cmdCtx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
 		cmd := trialCommand(cmdCtx, args[0], args[1:]...)
-		y.applyEnv(cmd, vars)
-		if y.allNodesReadyEnabled() {
-			if idx := vars["i"]; idx != "" {
+		y.applyEnvWithExtra(cmd, vars, roleEnv)
+		if y.allNodesReadyEnabled() || y.cfg.Topology.isRoleBased() {
+			nodeID := vars["id"]
+			if nodeID == "" && vars["i"] != "" {
+				nodeID = "node_" + vars["i"]
+			}
+			if nodeID != "" {
 				baseEnv := cmd.Env
 				if baseEnv == nil {
 					baseEnv = os.Environ()
 				}
-				cmd.Env = withEnvVar(baseEnv, "FUSS_NODE_ID", "node_"+idx)
+				cmd.Env = withEnvVar(baseEnv, "FUSS_NODE_ID", nodeID)
 			}
 		}
 		var out bytes.Buffer
@@ -1244,7 +1497,7 @@ func (y *YAMLAdapter) topologyReadyProbe(ctx context.Context, vars map[string]st
 			return false, detail, timedOut
 		}
 		if r.Contains == "" {
-			if out.Len() > 0 {
+			if r.fromSeq || out.Len() > 0 {
 				return true, "", false
 			}
 			return false, "empty probe output", false
@@ -1337,7 +1590,7 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 	if rt.Pause != nil && rt.Pause.Paused {
 		paused = true
 		resume = rt.Pause.Resume
-		if idx, err := parseIsolateNode(rt.Pause.Target); err == nil {
+		if idx, err := y.resolveIsolateTarget(rt.Pause.Target); err == nil {
 			pausedIdx = idx
 		}
 	}
@@ -1369,71 +1622,95 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 		_ = signalTopologyCmd(endCont, syscall.SIGCONT)
 	}
 
-	grace := parseYAMLDuration(y.cfg.Topology.StopGrace, 2*time.Second)
-	for _, snap := range snaps {
-		if snap.cmd == nil || snap.cmd.Process == nil {
-			continue
+	defaultGrace := parseYAMLDuration(y.cfg.Topology.StopGrace, 2*time.Second)
+	stopBatch := func(batch []topologyStop) {
+		if len(batch) == 0 {
+			return
 		}
-		select {
-		case <-snap.waitDone:
-			continue
-		default:
-		}
-		if snap.skipTerm {
-			_ = signalTopologyCmd(snap.cmd, syscall.SIGKILL)
-			rt.mu.Lock()
-			snap.n.StopHow = "SIGKILL"
-			rt.mu.Unlock()
-		} else {
-			_ = signalTopologyCmd(snap.cmd, syscall.SIGTERM)
-		}
-	}
-	deadline := time.Now().Add(grace)
-	for _, snap := range snaps {
-		if snap.n == nil || snap.waitDone == nil {
-			continue
-		}
-		remaining := time.Until(deadline)
-		if remaining < 0 {
-			remaining = 0
-		}
-		select {
-		case <-snap.waitDone:
-			rt.mu.Lock()
-			if snap.n.StopHow == "" {
-				snap.n.StopHow = "SIGTERM"
+		deadlines := make([]time.Time, len(batch))
+		now := time.Now()
+		for i, snap := range batch {
+			if snap.cmd == nil || snap.cmd.Process == nil {
+				continue
 			}
-			rt.mu.Unlock()
-		case <-time.After(remaining):
-		}
-	}
-	for _, snap := range snaps {
-		if snap.cmd == nil || snap.cmd.Process == nil {
-			continue
-		}
-		exited := false
-		if snap.waitDone != nil {
+			grace := defaultGrace
+			if snap.n != nil {
+				if spec := rt.nodeSpec(snap.n.Index); strings.TrimSpace(spec.StopGrace) != "" {
+					grace = parseYAMLDuration(spec.StopGrace, defaultGrace)
+				}
+			}
+			deadlines[i] = now.Add(grace)
 			select {
 			case <-snap.waitDone:
-				exited = true
+				continue
 			default:
 			}
-		}
-		if !exited {
-			_ = signalTopologyCmd(snap.cmd, syscall.SIGKILL)
-			if snap.waitDone != nil {
-				<-snap.waitDone
-			}
-			if snap.n != nil {
+			if snap.skipTerm {
+				_ = signalTopologyCmd(snap.cmd, syscall.SIGKILL)
 				rt.mu.Lock()
 				snap.n.StopHow = "SIGKILL"
 				rt.mu.Unlock()
+			} else {
+				_ = signalTopologyCmd(snap.cmd, syscall.SIGTERM)
 			}
 		}
-		if snap.cmd.SysProcAttr != nil && snap.cmd.SysProcAttr.Setpgid && snap.cmd.Process.Pid > 0 {
-			_ = waitProcessGroupGoneFn(snap.cmd.Process.Pid, 2*time.Second)
+		for i, snap := range batch {
+			if snap.n == nil || snap.waitDone == nil {
+				continue
+			}
+			remaining := time.Until(deadlines[i])
+			if remaining < 0 {
+				remaining = 0
+			}
+			select {
+			case <-snap.waitDone:
+				rt.mu.Lock()
+				if snap.n.StopHow == "" {
+					snap.n.StopHow = "SIGTERM"
+				}
+				rt.mu.Unlock()
+			case <-time.After(remaining):
+			}
+		}
+		for _, snap := range batch {
+			if snap.cmd == nil || snap.cmd.Process == nil {
+				continue
+			}
+			exited := false
+			if snap.waitDone != nil {
+				select {
+				case <-snap.waitDone:
+					exited = true
+				default:
+				}
+			}
+			if !exited {
+				_ = signalTopologyCmd(snap.cmd, syscall.SIGKILL)
+				if snap.waitDone != nil {
+					<-snap.waitDone
+				}
+				if snap.n != nil {
+					rt.mu.Lock()
+					snap.n.StopHow = "SIGKILL"
+					rt.mu.Unlock()
+				}
+			}
+			if snap.cmd.SysProcAttr != nil && snap.cmd.SysProcAttr.Setpgid && snap.cmd.Process.Pid > 0 {
+				_ = waitProcessGroupGoneFn(snap.cmd.Process.Pid, 2*time.Second)
+			}
 		}
 	}
+	var clusterSnaps, sidecarSnaps []topologyStop
+	for _, snap := range snaps {
+		if snap.n != nil && snap.n.Sidecar {
+			sidecarSnaps = append(sidecarSnaps, snap)
+		} else {
+			clusterSnaps = append(clusterSnaps, snap)
+		}
+	}
+	// Stop cluster roles first so they can flush/drain cleanly before sidecars exit.
+	stopBatch(clusterSnaps)
+	stopBatch(sidecarSnaps)
 	var err error
 	for _, f := range rt.nodeLogs {
 		if f != nil {
@@ -1767,7 +2044,7 @@ func (y *YAMLAdapter) waitAllNodesReady(t *BaseTrial, rt *topologyRuntime, timeo
 					rt.Nodes[i].Ready = false
 				}
 				rt.mu.Unlock()
-				results[i] = &nodeReadyFailure{Index: i, NodeID: nodeName(i), Err: lastErr}
+				results[i] = &nodeReadyFailure{Index: i, NodeID: rt.nodeID(i), Err: lastErr}
 			}
 		}(i)
 	}
@@ -1782,6 +2059,7 @@ func (y *YAMLAdapter) waitAllNodesReady(t *BaseTrial, rt *topologyRuntime, timeo
 }
 
 func (y *YAMLAdapter) waitNodeReadyAlive(t *BaseTrial, rt *topologyRuntime, i int, deadline time.Time) bool {
+	spec := y.cfg.Topology.specAt(i)
 	for {
 		rt.mu.Lock()
 		var n *topologyNode
@@ -1802,6 +2080,7 @@ func (y *YAMLAdapter) waitNodeReadyAlive(t *BaseTrial, rt *topologyRuntime, i in
 		alive, zombie := inspectProc(pid)
 		if n != nil && alive && !zombie && !paused {
 			rt.mu.Lock()
+			nodePorts := append([]int(nil), rt.NodePorts...)
 			clientPorts := append([]int(nil), rt.ClientPorts...)
 			clientProxies := append([]string(nil), rt.ClientProxies...)
 			objectProxies := append([]string(nil), rt.ObjectProxies...)
@@ -1809,15 +2088,8 @@ func (y *YAMLAdapter) waitNodeReadyAlive(t *BaseTrial, rt *topologyRuntime, i in
 			nodeProxies := rt.NodeProxies
 			named := rt.NamedPorts
 			rt.mu.Unlock()
-			vars := y.vars(t, "")
-			vars["i"] = strconv.Itoa(i)
-			vars["data_dir"] = dataDir
-			vars["port"] = strconv.Itoa(port)
-			setNodePortVars(vars, port, named, i)
-			y.addClientVars(vars, clientPorts, clientProxies, i)
-			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
-			y.addObjectStoreVars(vars, objectProxies, i)
-			if y.topologyReadyOnce(t.Context(), vars, deadline) {
+			vars := y.buildNodeVars(t, rt, i, dataDir, port, nodePorts, named, peerAddrs, nodeProxies, clientPorts, clientProxies, objectProxies)
+			if ok, _, _ := y.topologyReadyProbeFor(t.Context(), spec.Ready, spec.Env, vars, deadline); ok {
 				rt.mu.Lock()
 				same := i < len(rt.Nodes) && rt.Nodes[i] == n && n.PID == pid && !n.dead && !n.paused
 				if same {
@@ -1840,6 +2112,7 @@ func (y *YAMLAdapter) waitNodeReadyAliveDetailed(t *BaseTrial, rt *topologyRunti
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	spec := y.cfg.Topology.specAt(i)
 	lastErr := ""
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1871,6 +2144,7 @@ func (y *YAMLAdapter) waitNodeReadyAliveDetailed(t *BaseTrial, rt *topologyRunti
 			lastErr = "node process is not running"
 		default:
 			rt.mu.Lock()
+			nodePorts := append([]int(nil), rt.NodePorts...)
 			clientPorts := append([]int(nil), rt.ClientPorts...)
 			clientProxies := append([]string(nil), rt.ClientProxies...)
 			objectProxies := append([]string(nil), rt.ObjectProxies...)
@@ -1878,15 +2152,8 @@ func (y *YAMLAdapter) waitNodeReadyAliveDetailed(t *BaseTrial, rt *topologyRunti
 			nodeProxies := rt.NodeProxies
 			named := rt.NamedPorts
 			rt.mu.Unlock()
-			vars := y.vars(t, "")
-			vars["i"] = strconv.Itoa(i)
-			vars["data_dir"] = dataDir
-			vars["port"] = strconv.Itoa(port)
-			setNodePortVars(vars, port, named, i)
-			y.addClientVars(vars, clientPorts, clientProxies, i)
-			y.addPeerVars(vars, peerAddrs, nodeProxies, i)
-			y.addObjectStoreVars(vars, objectProxies, i)
-			ok, probeErr, timedOut := y.topologyReadyProbe(ctx, vars, deadline)
+			vars := y.buildNodeVars(t, rt, i, dataDir, port, nodePorts, named, peerAddrs, nodeProxies, clientPorts, clientProxies, objectProxies)
+			ok, probeErr, timedOut := y.topologyReadyProbeFor(ctx, spec.Ready, spec.Env, vars, deadline)
 			if ok {
 				rt.mu.Lock()
 				same := i < len(rt.Nodes) && rt.Nodes[i] == n && n.PID == pid && !n.dead && !n.paused

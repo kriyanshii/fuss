@@ -319,7 +319,7 @@ func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev N
 	}
 	action := y.actionForReplay(ev)
 	if ev.Action == "partition_halves" {
-		if minor, ok := minorityFromDetails(ev.Details); ok {
+		if minor, ok := minorityFromDetailsFor(ev.Details, y.cfg.Topology); ok {
 			targets, details := y.partitionMinority(rt, action, rng, minor)
 			rt.recordNemesis(origin, NemesisEvent{
 				Action:    action.Type,
@@ -333,7 +333,7 @@ func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev N
 		}
 	}
 	if ev.Action == "power_cut" && len(ev.Targets) > 0 {
-		indices, err := parseTargetIndices(ev.Targets, len(rt.Nodes))
+		indices, err := parseTargetIndicesFor(ev.Targets, len(rt.Nodes), y.cfg.Topology)
 		when := time.Now()
 		replayEv := NemesisEvent{
 			Action:  action.Type,
@@ -348,7 +348,7 @@ func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev N
 		return
 	}
 	if ev.Action == "pause_node" && len(ev.Targets) > 0 {
-		indices, err := parseTargetIndices(ev.Targets, len(rt.Nodes))
+		indices, err := parseTargetIndicesFor(ev.Targets, len(rt.Nodes), y.cfg.Topology)
 		replayEv := NemesisEvent{
 			Action:  action.Type,
 			Targets: append([]string(nil), ev.Targets...),
@@ -365,10 +365,22 @@ func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev N
 }
 
 func parseTargetIndices(targets []string, n int) ([]int, error) {
+	return parseTargetIndicesFor(targets, n, yamlTopology{Nodes: n})
+}
+
+func parseTargetIndicesFor(targets []string, n int, topo yamlTopology) ([]int, error) {
 	indices := make([]int, 0, len(targets))
 	seen := make(map[int]bool, len(targets))
 	for _, name := range targets {
-		idx, err := parseNodeRef(name)
+		var (
+			idx int
+			err error
+		)
+		if topo.isRoleBased() {
+			idx, err = topo.resolveNodeID(name)
+		} else {
+			idx, err = parseNodeRef(name)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -492,6 +504,10 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 
 // minorityFromDetails reads "minority=node_0,node_1" from a partition event.
 func minorityFromDetails(details string) ([]int, bool) {
+	return minorityFromDetailsFor(details, yamlTopology{})
+}
+
+func minorityFromDetailsFor(details string, topo yamlTopology) ([]int, bool) {
 	for _, field := range strings.Fields(details) {
 		rest, ok := strings.CutPrefix(field, "minority=")
 		if !ok {
@@ -502,7 +518,15 @@ func minorityFromDetails(details string) ([]int, bool) {
 		}
 		var idx []int
 		for _, name := range strings.Split(rest, ",") {
-			n, err := parseNodeRef(name)
+			var (
+				n   int
+				err error
+			)
+			if topo.isRoleBased() {
+				n, err = topo.resolveNodeID(name)
+			} else {
+				n, err = parseNodeRef(name)
+			}
 			if err != nil {
 				return nil, false
 			}
@@ -540,7 +564,7 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 			ev.Details = actionDetails(action, "error="+err.Error())
 			break
 		}
-		ev.Targets = []string{nodeName(idx)}
+		ev.Targets = []string{rt.nodeID(idx)}
 		ev.Details = actionDetails(action, y.isolateNode(rt, idx, action, rng))
 	case "isolate_client":
 		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
@@ -548,7 +572,7 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 			ev.Details = actionDetails(action, "error="+err.Error())
 			break
 		}
-		ev.Targets = []string{nodeName(idx)}
+		ev.Targets = []string{rt.nodeID(idx)}
 		ev.Details = actionDetails(action, y.isolateClient(rt, idx, action, rng))
 	case "isolate_object_store":
 		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
@@ -556,7 +580,7 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 			ev.Details = actionDetails(action, "error="+err.Error())
 			break
 		}
-		ev.Targets = []string{nodeName(idx)}
+		ev.Targets = []string{rt.nodeID(idx)}
 		ev.Details = actionDetails(action, y.isolateObjectStore(rt, idx, action, rng))
 	case "partition_halves":
 		targets, details := y.partitionHalves(rt, action, rng)
@@ -572,7 +596,7 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 			ev.Details = actionDetails(action, "error="+err.Error())
 			break
 		}
-		ev.Targets = []string{nodeName(idx)}
+		ev.Targets = []string{rt.nodeID(idx)}
 		ev.Details = actionDetails(action, y.killNodeLater(t, rt, idx, action.restartDelay))
 	case "power_cut":
 		indices, err := y.powerCutTargetIndices(t, rt, action, rng)
@@ -582,7 +606,7 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 		}
 		ev.Targets = make([]string, len(indices))
 		for i, idx := range indices {
-			ev.Targets[i] = nodeName(idx)
+			ev.Targets[i] = rt.nodeID(idx)
 		}
 		when = time.Now()
 		ev.Details = actionDetails(action, y.powerCutNodesFor(t, rt, indices, action.restartDelay, cutOptions(t, rt, action)))
@@ -594,7 +618,7 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 		}
 		ev.Targets = make([]string, len(indices))
 		for i, idx := range indices {
-			ev.Targets[i] = nodeName(idx)
+			ev.Targets[i] = rt.nodeID(idx)
 		}
 		ev.Details = actionDetails(action, y.pauseNodesFor(rt, indices, action.pauseFor))
 	case "run_command":
@@ -654,15 +678,33 @@ func nodeName(i int) string { return "node_" + strconv.Itoa(i) }
 func (y *YAMLAdapter) nemesisTarget(t *BaseTrial, action yamlNemesisAction, n int, rng *rand.Rand) (int, error) {
 	switch strings.TrimSpace(action.Target) {
 	case "random":
-		return pickNodeIndex(rng, n), nil
+		cluster := y.clusterIndicesFor(n)
+		if len(cluster) == 0 {
+			return -1, fmt.Errorf("no eligible cluster nodes")
+		}
+		return cluster[pickNodeIndex(rng, len(cluster))], nil
 	case "leader":
 		file := action.NodeFile
 		if strings.TrimSpace(file) == "" {
 			file = y.cfg.Nemesis.NodeFile
 		}
 		path := expandTemplates(file, y.vars(t, ""))
-		return readNodeFile(path, n)
+		return y.readTopologyNodeFile(path, n)
 	default:
+		if y.cfg.Topology.isRoleBased() {
+			candidates, _, err := y.cfg.Topology.resolveTargetCandidates(action.Target)
+			if err != nil {
+				return -1, err
+			}
+			idx := candidates[0]
+			if len(candidates) > 1 {
+				idx = candidates[pickNodeIndex(rng, len(candidates))]
+			}
+			if idx < 0 || idx >= n {
+				return -1, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+			}
+			return idx, nil
+		}
 		idx, err := parseNodeRef(action.Target)
 		if err != nil {
 			return -1, err
@@ -672,6 +714,51 @@ func (y *YAMLAdapter) nemesisTarget(t *BaseTrial, action yamlNemesisAction, n in
 		}
 		return idx, nil
 	}
+}
+
+func (y *YAMLAdapter) clusterIndicesFor(n int) []int {
+	if y.cfg.Topology.isRoleBased() {
+		var out []int
+		for _, idx := range y.cfg.Topology.clusterIndices() {
+			if idx >= 0 && idx < n {
+				out = append(out, idx)
+			}
+		}
+		return out
+	}
+	out := make([]int, n)
+	for i := range n {
+		out[i] = i
+	}
+	return out
+}
+
+func (y *YAMLAdapter) readTopologyNodeFile(path string, n int) (int, error) {
+	if !y.cfg.Topology.isRoleBased() {
+		return readNodeFile(path, n)
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return -1, fmt.Errorf("node file: %w", err)
+	}
+	line := strings.TrimSpace(string(b))
+	if i := strings.IndexAny(line, "\r\n"); i >= 0 {
+		line = strings.TrimSpace(line[:i])
+	}
+	if line == "" {
+		return -1, fmt.Errorf("node file %s is empty", path)
+	}
+	idx, err := y.cfg.Topology.resolveNodeID(line)
+	if err != nil {
+		return -1, err
+	}
+	if idx < 0 || idx >= n {
+		return -1, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+	}
+	if y.cfg.Topology.isSidecar(idx) {
+		return -1, fmt.Errorf("node file %s points to sidecar %q", path, y.cfg.Topology.nodeID(idx))
+	}
+	return idx, nil
 }
 
 func parseNodeRef(s string) (int, error) {
@@ -800,12 +887,21 @@ func (y *YAMLAdapter) isolateObjectStore(rt *topologyRuntime, idx int, action ya
 }
 
 func (y *YAMLAdapter) partitionHalves(rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand) ([]string, string) {
-	return y.partitionMinority(rt, action, rng, pickMinority(rng, len(rt.Nodes)))
+	cluster := y.clusterIndicesFor(len(rt.Nodes))
+	if len(cluster) < 2 {
+		return y.partitionMinority(rt, action, rng, nil)
+	}
+	pos := pickMinority(rng, len(cluster))
+	minor := make([]int, len(pos))
+	for i, p := range pos {
+		minor[i] = cluster[p]
+	}
+	return y.partitionMinority(rt, action, rng, minor)
 }
 
 func (y *YAMLAdapter) partitionMinority(rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand, minor []int) ([]string, string) {
-	n := len(rt.Nodes)
-	if len(minor) == 0 {
+	cluster := y.clusterIndicesFor(len(rt.Nodes))
+	if len(minor) == 0 || len(cluster) < 2 {
 		return nil, "skipped single node"
 	}
 	minorSet := map[int]struct{}{}
@@ -813,7 +909,7 @@ func (y *YAMLAdapter) partitionMinority(rt *topologyRuntime, action yamlNemesisA
 		minorSet[i] = struct{}{}
 	}
 	var majority []int
-	for i := 0; i < n; i++ {
+	for _, i := range cluster {
 		if _, ok := minorSet[i]; !ok {
 			majority = append(majority, i)
 		}
@@ -850,13 +946,13 @@ func (y *YAMLAdapter) partitionMinority(rt *topologyRuntime, action yamlNemesisA
 		}
 		applied++
 	}
-	detail := fmt.Sprintf("minority=%s majority=%s links=%d", nodeList(minor), nodeList(majority), applied)
+	detail := fmt.Sprintf("minority=%s majority=%s links=%d", rt.nodeList(minor), rt.nodeList(majority), applied)
 	if len(notes) > 0 {
 		detail += " " + strings.Join(notes, " ")
 	}
-	names := make([]string, 0, n)
-	for i := 0; i < n; i++ {
-		names = append(names, nodeName(i))
+	names := make([]string, 0, len(cluster))
+	for _, i := range cluster {
+		names = append(names, rt.nodeID(i))
 	}
 	return names, detail
 }
@@ -869,15 +965,18 @@ func (y *YAMLAdapter) partitionMinority(rt *topologyRuntime, action yamlNemesisA
 // proxy records "no peer links". Both are non-firing for nemesisActionFired.
 func (y *YAMLAdapter) cutLink(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand) ([]string, string) {
 	n := len(rt.Nodes)
-	if n < 2 {
+	cluster := y.clusterIndicesFor(n)
+	if len(cluster) < 2 {
 		return nil, "skipped single node"
 	}
 	from, to, err := y.cutEndpoints(t, action, n, rng)
 	if err != nil {
 		return nil, "error=" + err.Error()
 	}
-	targets := []string{nodeName(from), nodeName(to)}
-	pair := nodeName(from) + "->" + nodeName(to)
+	fromID := rt.nodeID(from)
+	toID := rt.nodeID(to)
+	targets := []string{fromID, toID}
+	pair := fromID + "->" + toID
 	links := rt.peerLinkSnap()
 	if len(links) == 0 {
 		return targets, pair + " no peer links"
@@ -923,27 +1022,45 @@ func (y *YAMLAdapter) cutEndpoints(t *BaseTrial, action yamlNemesisAction, n int
 	if toSpec == "" {
 		toSpec = "random"
 	}
-	toRandom := toSpec == "random"
-	if !toRandom {
-		to, err = y.resolveCutSpec(t, action, toSpec, n)
+	cluster := y.clusterIndicesFor(n)
+	toResolved := false
+	if toSpec != "random" {
+		cands, err := y.resolveCutCandidates(t, action, toSpec, n)
 		if err != nil {
 			return -1, -1, err
+		}
+		if len(cands) == 1 {
+			to = cands[0]
+			toResolved = true
 		}
 	}
 	if fromSpec == "random" {
 		avoid := -1
-		if !toRandom {
+		if toResolved {
 			avoid = to
 		}
-		from = pickOtherNode(rng, n, avoid)
+		from = pickFromPoolAvoiding(rng, cluster, avoid)
 	} else {
-		from, err = y.resolveCutSpec(t, action, fromSpec, n)
+		cands, err := y.resolveCutCandidates(t, action, fromSpec, n)
 		if err != nil {
 			return -1, -1, err
 		}
+		avoid := -1
+		if toResolved {
+			avoid = to
+		}
+		from = pickFromPoolAvoiding(rng, cands, avoid)
 	}
-	if toRandom {
-		to = pickOtherNode(rng, n, from)
+	if !toResolved {
+		if toSpec == "random" {
+			to = pickFromPoolAvoiding(rng, cluster, from)
+		} else {
+			cands, err := y.resolveCutCandidates(t, action, toSpec, n)
+			if err != nil {
+				return -1, -1, err
+			}
+			to = pickFromPoolAvoiding(rng, cands, from)
+		}
 	}
 	if from == to {
 		return from, to, fmt.Errorf("from equals to")
@@ -951,22 +1068,60 @@ func (y *YAMLAdapter) cutEndpoints(t *BaseTrial, action yamlNemesisAction, n int
 	return from, to, nil
 }
 
-func (y *YAMLAdapter) resolveCutSpec(t *BaseTrial, action yamlNemesisAction, spec string, n int) (int, error) {
+func (y *YAMLAdapter) resolveCutCandidates(t *BaseTrial, action yamlNemesisAction, spec string, n int) ([]int, error) {
 	if spec == "leader" {
 		file := action.NodeFile
 		if strings.TrimSpace(file) == "" {
 			file = y.cfg.Nemesis.NodeFile
 		}
-		return readNodeFile(expandTemplates(file, y.vars(t, "")), n)
+		idx, err := y.readTopologyNodeFile(expandTemplates(file, y.vars(t, "")), n)
+		if err != nil {
+			return nil, err
+		}
+		return []int{idx}, nil
+	}
+	if y.cfg.Topology.isRoleBased() {
+		cands, _, err := y.cfg.Topology.resolveTargetCandidates(spec)
+		if err != nil {
+			return nil, err
+		}
+		if y.cfg.Topology.allSidecar(cands) {
+			return nil, fmt.Errorf("sidecar %q has no peer links", spec)
+		}
+		for _, idx := range cands {
+			if idx < 0 || idx >= n {
+				return nil, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+			}
+		}
+		return cands, nil
 	}
 	idx, err := parseNodeRef(spec)
 	if err != nil {
-		return -1, err
+		return nil, err
 	}
 	if idx < 0 || idx >= n {
-		return -1, fmt.Errorf("node %d outside 0..%d", idx, n-1)
+		return nil, fmt.Errorf("node %d outside 0..%d", idx, n-1)
 	}
-	return idx, nil
+	return []int{idx}, nil
+}
+
+// pickFromPoolAvoiding picks one index from pool, avoiding avoid when possible.
+// For pool == [0..n-1] it draws the exact same rng sequence as pickOtherNode.
+func pickFromPoolAvoiding(rng *rand.Rand, pool []int, avoid int) int {
+	if len(pool) == 0 {
+		return -1
+	}
+	if len(pool) == 1 {
+		return pool[0]
+	}
+	avoidPos := -1
+	for i, v := range pool {
+		if v == avoid {
+			avoidPos = i
+			break
+		}
+	}
+	return pool[pickOtherNode(rng, len(pool), avoidPos)]
 }
 
 // pickOtherNode draws an index in [0, n). avoid < 0 draws any index.
@@ -1218,7 +1373,7 @@ func (y *YAMLAdapter) nemesisRestartDead(t *BaseTrial, rt *topologyRuntime) stri
 			continue
 		}
 		if err := y.restartNode(rt, i, 0, true); err != nil {
-			notes = append(notes, fmt.Sprintf("%s: %s", nodeName(i), err.Error()))
+			notes = append(notes, fmt.Sprintf("%s: %s", rt.nodeID(i), err.Error()))
 		}
 	}
 	return strings.Join(notes, " ")
@@ -1242,18 +1397,25 @@ func (y *YAMLAdapter) powerCutTargetIndices(t *BaseTrial, rt *topologyRuntime, a
 		if err != nil {
 			return nil, err
 		}
+		if y.cfg.Topology.isSidecar(idx) {
+			return nil, fmt.Errorf("power_cut cannot target sidecar %q", rt.nodeID(idx))
+		}
 		return []int{idx}, nil
 	case "majority", "all":
 		rt.mu.Lock()
 		var running []int
+		totalNodes := 0
 		if !rt.Stopped {
 			for i, n := range rt.Nodes {
+				if y.cfg.Topology.isSidecar(i) {
+					continue
+				}
+				totalNodes++
 				if n != nil && !n.dead && !n.restarting && n.powerCutDone == nil && n.cmd != nil && n.cmd.Process != nil && n.waitDone != nil {
 					running = append(running, i)
 				}
 			}
 		}
-		totalNodes := len(rt.Nodes)
 		rt.mu.Unlock()
 		if len(running) == 0 {
 			return nil, fmt.Errorf("no running topology nodes")
@@ -1529,14 +1691,18 @@ func (y *YAMLAdapter) pauseTargetIndices(t *BaseTrial, rt *topologyRuntime, acti
 	case "majority", "all":
 		rt.mu.Lock()
 		var running []int
+		totalNodes := 0
 		if !rt.Stopped {
 			for i, n := range rt.Nodes {
+				if y.cfg.Topology.isSidecar(i) {
+					continue
+				}
+				totalNodes++
 				if n != nil && !n.dead && !n.paused && !n.restarting && n.powerCutDone == nil && n.cmd != nil && n.cmd.Process != nil {
 					running = append(running, i)
 				}
 			}
 		}
-		totalNodes := len(rt.Nodes)
 		rt.mu.Unlock()
 		if len(running) == 0 {
 			return nil, fmt.Errorf("no running topology nodes")
@@ -1617,7 +1783,7 @@ func (y *YAMLAdapter) pauseNodeFor(rt *topologyRuntime, idx int, d time.Duration
 	return ""
 }
 func (y *YAMLAdapter) nemesisReady(t *BaseTrial, rt *topologyRuntime) {
-	timeout := parseYAMLDuration(y.cfg.Topology.Ready.Timeout, 5*time.Second)
+	timeout := y.cfg.Topology.maxReadyTimeout()
 	if y.allNodesReadyEnabled() {
 		failures := y.waitAllNodesReady(t, rt, timeout)
 		ok := len(failures) == 0
@@ -1646,7 +1812,7 @@ func (y *YAMLAdapter) nemesisReady(t *BaseTrial, rt *topologyRuntime) {
 			continue
 		}
 		ok = false
-		failed = append(failed, nodeName(i))
+		failed = append(failed, rt.nodeID(i))
 	}
 	rt.mu.Lock()
 	if rt.Nemesis == nil {

@@ -98,6 +98,11 @@ promise the person picked onto these parts:
   target when that acknowledgement arrives.
 - **kill**: where the fault lands. `at: delay` is a seeded wait. `at: file`
   waits for a line the target writes.
+- **topology**: either homogeneous `topology.nodes` or heterogeneous
+  `topology.roles` (named roles with per-role `binary`, `ports`, `start`,
+  `ready`, `env`, and optional `sidecar: true` helpers that start before and
+  stop after cluster roles with zero proxies). Nemesis actions can target role
+  names or node IDs (`target: server`, `cut_link` `from: agent` `to: server`).
 - **restart**: how the target comes back so the check can read it.
 - **check**: what is read back from outside the target (its own output, a
   documented command or API, or the record Fuss writes outside it).

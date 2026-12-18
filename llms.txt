@@ -1,0 +1,100 @@
+# fuss
+
+> Black-box deterministic fault-injection engine for distributed systems, workflow engines, queues, and storage servers. Drives real binaries via YAML (`topology.roles` or `topology.nodes`), injects everyday process and network faults (or Linux `crashfs` power-cut faults), checks stateful properties (`check.kind: invariants` or KV/Porcupine linearizability), and saves deterministic replay bundles.
+
+## Core Bug-Hunting Loop (Follow In Order)
+
+1. **Quote the contract and dedup issues first.**
+   Before writing YAML, locate the exact documentation sentence or source guarantee the target promises (durability, recovery, linearizability, or non-orphaning). Search open and recently closed GitHub issues so you never file expected behavior (such as documented at-least-once retries) or duplicates.
+2. **Default to everyday faults before `crashfs`.**
+   Start with `kill_node` (`SIGKILL`) and TCP-proxy nemesis actions `cut_link` (`mode: reset`, `blackhole`, or `degraded` with `latency`) and `partition_halves`. No Docker or FUSE on macOS or Linux. Use Linux `crashfs` `power_cut` and `torn_writes` only when the target promises strict power-loss durability (`topology.crash_fs: true`).
+3. **Model multi-service targets with `topology.roles`.**
+   Give each service a named role (`server`, `agent`, `worker`) and its own `binary:` so bundles store per-role SHA-256 checksums (`role_binaries`) and `fuss explain` prints role names (`kill_node server`) and `<id>.log`.
+   - `sidecar: true` for helpers you do not partition (mock forges, unproxied DBs): they boot first, pass `ready`, get zero proxies, and stay out of random nemesis.
+   - Leave `sidecar` at its default `false` when that dependency should take `cut_link` (`from: server`, `to: postgres`, dial `${peer_proxy_to_postgres}`).
+4. **Prove the test can fail (`always` + `sometimes`).**
+   For non-KV systems, set `check.kind: invariants` and emit JSONL on stdout:
+   - `always` (safety): must hold after drain (for example `no_orphaned_workflows`). Drain past documented retry or lease timeouts before calling a task stuck.
+   - `sometimes` (coverage): the fault overlapped live work (for example `fault_hit_inflight_workflow`). A green run with an idle target, or traffic that never used the TCP proxy, is not evidence.
+5. **Run staged sweeps and verify determinism.**
+   Smoke one seed, then sweep with `-strict-exit -json -save-failed-bundle`. Read verdicts only from `-json` and the `-strict-exit` code. On a correctness failure, run `fuss explain <bundle>` and `fuss -replay-bundle <bundle>` (`REPLAY_RC=0`) and confirm no leaked processes (`PROCS=0`).
+6. **Produce maintainer-ready evidence.**
+   Report the target version and commit SHA, the quoted contract, a minimal repro command, verbatim `fuss explain` output, the upstream `file:line` cause, expected versus actual state, and issue dedup notes.
+
+## Minimal Multi-Role + Invariants YAML
+
+`nemesis.duration` and `nemesis.interval` are required. Actions use `type`, and `cut_link` requires `mode` (`reset`, `blackhole`, or `degraded`). Two or more non-sidecar roles turn on peer proxies, which is what makes `${peer_proxy_to_server}` a real address.
+
+```yaml
+name: example-server-agent
+
+topology:
+  roles:
+    - name: dep
+      sidecar: true
+      binary: "${DEP_BIN}"
+      ports: { base: 0 }
+      start: ["${binary}", "-listen", "127.0.0.1:${port}", "-dir", "${dir}"]
+      ready: ["./scripts/ready-dep.sh", "127.0.0.1:${port}"]
+    - name: server
+      count: 1
+      binary: "${SERVER_BIN}"
+      ports: { base: 0, client_base: 0 }
+      start: ["${binary}", "-grpc", "127.0.0.1:${port}", "-http", "127.0.0.1:${client_port}", "-dep", "${addr_dep}"]
+      ready: ["./scripts/ready-http.sh", "127.0.0.1:${client_port}/healthz"]
+    - name: agent
+      count: 1
+      binary: "${AGENT_BIN}"
+      ports: { base: 0 }
+      start: ["${binary}", "-server", "${peer_proxy_to_server}"]
+      ready: ["./scripts/ready-agent.sh", "${dir}"]
+
+nemesis:
+  duration: 12s
+  interval: 3s
+  actions:
+    - type: kill_node
+      target: server
+    - type: cut_link
+      from: agent
+      to: server
+      mode: reset
+
+check:
+  kind: invariants
+  command: ["./scripts/check-invariants.sh", "${dir}"]
+```
+
+## Invariants Checker Contract (`check.kind: invariants`)
+
+One JSON object per line on stdout. Logs go to stderr. Fuss sets `FUSS_TRIAL_DIR`, `FUSS_DATA_DIR`, `FUSS_FAULT_EVENTS_PATH`, `FUSS_NODE_URLS`, `FUSS_ROLE_ADDRS`, `FUSS_SEED`, and `FUSS_IS_CONTROL`:
+
+```json
+{"name":"no_orphaned_workflows","kind":"always","passed":true,"detail":"20/20 reached terminal state"}
+{"name":"fault_hit_inflight_workflow","kind":"sometimes","passed":true,"detail":"fault fired during 3 active runs"}
+```
+
+## Essential CLI Commands
+
+```bash
+fuss -self-check
+fuss -target-config scenario.yaml -seed 1 -n 1 -strict-exit -json
+fuss -target-config scenario.yaml -seed 1 -n 5 -strict-exit -json -save-failed-bundle ./bundles/run
+fuss explain ./bundles/run/seed-1
+fuss -replay-bundle ./bundles/run/seed-1
+```
+
+## Guardrails
+
+- Never weaken invariants, stretch `nemesis.duration` into idle time, or add `known_bugs:` to force a pass.
+- Never hardcode `/tmp/` or `/Users/` paths. Use `${dir}` or a relative path.
+- Never skip `sometimes`, and never accept `cut_link` unless clients dialed `${peer_proxy_to_<id>}`.
+- Never file upstream without a pinned commit SHA, a `file:line` trace, and an open-and-closed issue dedup.
+
+## Reference Docs
+
+- [Agent Workflow Guide](skills/fuss/SKILL.md)
+- [YAML and Template Reference](skills/fuss/CONFIG.md)
+- [Stability and Compatibility](STABILITY.md)
+- [Multi-Role Everyday Faults (Woodpecker)](examples/woodpecker/README.md)
+- [CrashFS Durability (VaultS3)](examples/vaults3/README.md)

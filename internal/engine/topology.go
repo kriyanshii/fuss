@@ -205,7 +205,7 @@ func (rt *topologyRuntime) evidence() []TopologyNode {
 		peer := listenAt(rt.peerListen, n.Index)
 		client := listenAt(rt.clientListen, n.Index)
 		clientProxy := listenAt(clientProxies, n.Index)
-		// No client proxy: the node's own listen is the lookup key.
+		// Legacy single-port topology (no distinct client port or proxy): the node's own listen is the lookup key.
 		if client == "" && clientProxy == "" {
 			client = peer
 		}
@@ -509,12 +509,16 @@ var (
 )
 
 func portRangesOverlap(a, b, n int) bool {
-	if n <= 0 {
+	return portSpansOverlap(a, n, b, n)
+}
+
+func portSpansOverlap(aStart, aCount, bStart, bCount int) bool {
+	if aCount <= 0 || bCount <= 0 {
 		return false
 	}
-	a2 := a + n - 1
-	b2 := b + n - 1
-	return a <= b2 && b <= a2
+	aEnd := aStart + aCount - 1
+	bEnd := bStart + bCount - 1
+	return aStart <= bEnd && bStart <= aEnd
 }
 
 const (
@@ -627,9 +631,9 @@ func (y *YAMLAdapter) reserveFixedTopologyPorts() ([]int, error) {
 			ports = append(ports, topo.Ports.Base+i)
 		}
 	}
-	if topo.ClientViaProxy && topo.Ports.ClientBase != 0 {
+	if topo.hasClientPorts() && topo.Ports.clientBase() > 0 {
 		for i := range topo.Nodes {
-			ports = append(ports, topo.Ports.ClientBase+i)
+			ports = append(ports, topo.Ports.clientBase()+i)
 		}
 	}
 	reservedPortMu.Lock()
@@ -875,12 +879,15 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 			}
 		}
 	}
-	if topo.ClientViaProxy {
+	if topo.hasClientPorts() {
 		clientPorts = make([]int, n)
-		clientProxies = make([]string, n)
+		if topo.ClientViaProxy {
+			clientProxies = make([]string, n)
+		}
+		clientBase := topo.Ports.clientBase()
 		for i := 0; i < n; i++ {
-			p := topo.Ports.ClientBase + i
-			if topo.Ports.ClientBase == 0 {
+			p := clientBase + i
+			if clientBase == 0 {
 				fp, ln, err := freePort()
 				if err != nil {
 					return nil, fmt.Errorf("topology: free client port: %w", err)
@@ -890,15 +897,17 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 				p = fp
 			}
 			clientPorts[i] = p
-			upstream := "127.0.0.1:" + strconv.Itoa(p)
-			link, err := rt.startProxy(upstream)
-			if err != nil {
-				return nil, fmt.Errorf("topology client proxy %d: %w", i, err)
+			if topo.ClientViaProxy {
+				upstream := "127.0.0.1:" + strconv.Itoa(p)
+				link, err := rt.startProxy(upstream)
+				if err != nil {
+					return nil, fmt.Errorf("topology client proxy %d: %w", i, err)
+				}
+				tl := &topologyLink{From: -1, To: i, Kind: "client", Link: link}
+				rt.ClientLinks = append(rt.ClientLinks, tl)
+				tl.Listen = link.Addr().String()
+				clientProxies[i] = tl.Listen
 			}
-			tl := &topologyLink{From: -1, To: i, Kind: "client", Link: link}
-			rt.ClientLinks = append(rt.ClientLinks, tl)
-			tl.Listen = link.Addr().String()
-			clientProxies[i] = tl.Listen
 		}
 		rt.ClientPorts = clientPorts
 		rt.ClientProxies = clientProxies
@@ -1099,9 +1108,11 @@ func (y *YAMLAdapter) addPeerVars(vars map[string]string, peerAddrs [][]string, 
 	}
 }
 
-// addClientVars exposes the real client listen port and the proxy clients dial.
-// client_port is what the node binds. client_proxy and client_addr_j are the
-// proxy addresses when client_via_proxy is set.
+// addClientVars exposes the real client listen port and the addresses clients dial.
+// client_port is what the node binds. client_addr_j and client_addrs point at the
+// client proxies when client_via_proxy is set, or directly at 127.0.0.1:<client_port>
+// when client_base is configured without client_via_proxy. client_proxy is set only
+// when client_via_proxy is enabled.
 func (y *YAMLAdapter) addClientVars(vars map[string]string, ports []int, proxies []string, i int) {
 	if i < 0 || i >= len(ports) {
 		return
@@ -1116,7 +1127,9 @@ func (y *YAMLAdapter) addClientVars(vars map[string]string, ports []int, proxies
 		vars["client_addr_"+strconv.Itoa(j)] = addr
 		addrs[j] = addr
 	}
-	vars["client_proxy"] = addrs[i]
+	if i < len(proxies) && proxies[i] != "" {
+		vars["client_proxy"] = proxies[i]
+	}
 	vars["client_addrs"] = strings.Join(addrs, ",")
 }
 

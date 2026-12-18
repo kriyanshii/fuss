@@ -152,5 +152,5 @@ func trialPortLock(y *YAMLAdapter, seed int64) (int64, bool) {
 		}
 		return seed % int64(mod), true
 	}
-	return 0, topo.Ports.Base != 0 || (topo.ClientViaProxy && topo.Ports.ClientBase != 0)
+	return 0, topo.Ports.Base != 0 || (topo.hasClientPorts() && topo.Ports.clientBase() > 0)
 }

@@ -9,9 +9,12 @@ func FuzzCheckSmallHistories(f *testing.F) {
 	f.Add([]byte{1, 2, 3, 4, 5, 6, 7, 8})
 	f.Add([]byte{9, 9, 9, 1, 2, 3})
 	f.Fuzz(func(t *testing.T, data []byte) {
-		h := fuzzHistory(data)
+		h, corrupted := fuzzHistory(data)
 		res := Check(h, Options{ConsistencyModels: []Model{ModelSerializable}})
 		verifyWitnesses(t, h, res)
+		if !corrupted && (!res.Valid || res.Unknown || len(res.Anomalies) > 0) {
+			t.Fatalf("serial history with optional committed OpInfo rejected: %s\n%v", Explain(res), h)
+		}
 		if okOnly(h) && txnCount(h) <= 6 {
 			serial := bruteSerializable(h)
 			if serial && !res.Valid && !res.Unknown {
@@ -24,7 +27,7 @@ func FuzzCheckSmallHistories(f *testing.F) {
 	})
 }
 
-func fuzzHistory(data []byte) []Op {
+func fuzzHistory(data []byte) ([]Op, bool) {
 	if len(data) == 0 {
 		data = []byte{1, 2, 3, 4}
 	}
@@ -65,15 +68,18 @@ func fuzzHistory(data []byte) []Op {
 		switch rng.Intn(10) {
 		case 0:
 			typ = OpFail
-		case 1:
+		case 1, 2:
 			typ = OpInfo
 		}
-		h = append(h, Op{Type: typ, Process: p, Index: idx, Value: mops})
+		compMops := append([]MicroOp(nil), mops...)
+		h = append(h, Op{Type: typ, Process: p, Index: idx, Value: compMops})
 		idx++
 	}
-	// Fill reads from a serial replay so some histories are well-formed.
-	fillReads(h)
+	// Fill reads from a serial replay (including committed OpInfo txns whose
+	// appends enter state while their own reads stay nil).
+	fillReads(h, rng)
 	// Corrupt a few reads so the corpus is not vacuously serializable.
+	corrupted := false
 	if rng.Intn(2) == 0 {
 		for i := range h {
 			if h[i].Type != OpOk {
@@ -82,25 +88,36 @@ func fuzzHistory(data []byte) []Op {
 			for j, mop := range h[i].Value {
 				if mop.Kind == MicroRead && rng.Intn(3) == 0 {
 					h[i].Value[j].Read = nil
+					corrupted = true
 				}
 			}
 		}
 	}
-	return h
+	return h, corrupted
 }
 
-func fillReads(h []Op) {
+func fillReads(h []Op, rng *rand.Rand) {
 	state := map[string][]int64{}
 	for i := range h {
-		if h[i].Type != OpOk {
-			continue
-		}
-		for j, mop := range h[i].Value {
-			if mop.Kind == MicroAppend {
-				state[mop.Key] = append(state[mop.Key], mop.Append)
-				continue
+		switch h[i].Type {
+		case OpOk:
+			for j, mop := range h[i].Value {
+				if mop.Kind == MicroAppend {
+					state[mop.Key] = append(state[mop.Key], mop.Append)
+					continue
+				}
+				h[i].Value[j].Read = append([]int64(nil), state[mop.Key]...)
 			}
-			h[i].Value[j].Read = append([]int64(nil), state[mop.Key]...)
+		case OpInfo:
+			// Randomly treat OpInfo txns as committed on the server (appends
+			// take effect, while client-side reads remain unobserved nil).
+			if rng.Intn(2) == 0 {
+				for _, mop := range h[i].Value {
+					if mop.Kind == MicroAppend {
+						state[mop.Key] = append(state[mop.Key], mop.Append)
+					}
+				}
+			}
 		}
 	}
 }
@@ -186,6 +203,11 @@ func verifyWitnesses(t *testing.T, h []Op, res Result) {
 	eligible := eligibleWriters(h, txns)
 	for kind, list := range res.Anomalies {
 		for _, a := range list {
+			if kind == AnomalyLostUpdate {
+				if !lostUpdateSupported(txns, a.Key) {
+					t.Fatalf("unsupported lost-update on %s: %+v", a.Key, a)
+				}
+			}
 			if len(a.Cycle) == 0 {
 				continue
 			}
@@ -198,7 +220,7 @@ func verifyWitnesses(t *testing.T, h []Op, res Result) {
 					t.Fatalf("%s cycle edge missing rel: %+v", kind, e)
 				}
 				if !edgeSupported(h, txns, eligible, e) {
-					t.Fatalf("%s unsupported edge %+v in %s", kind, e, ExplainCycle(a.Cycle))
+					t.Fatalf("%s unsupported edge %+v in %s\nh=%+v", kind, e, ExplainCycle(a.Cycle), h)
 				}
 			}
 			if !familyPredicate(kind, a.Cycle) {
@@ -227,18 +249,57 @@ func witnessTxns(h []Op) map[int]witnessTxn {
 	return out
 }
 
+func lostUpdateSupported(txns map[int]witnessTxn, key string) bool {
+	counts := map[string]int{}
+	for _, txn := range txns {
+		if txn.typ != OpOk {
+			continue
+		}
+		var firstRead []int64
+		hasRead := false
+		wrote := false
+		for _, mop := range txn.value {
+			if mop.Key != key {
+				continue
+			}
+			switch mop.Kind {
+			case MicroRead:
+				if !wrote && !hasRead {
+					firstRead = mop.Read
+					hasRead = true
+				}
+			case MicroAppend:
+				wrote = true
+			}
+		}
+		if hasRead && wrote {
+			lk := listKey(firstRead)
+			counts[lk]++
+			if counts[lk] >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func eligibleWriters(h []Op, txns map[int]witnessTxn) map[int]bool {
-	observed := map[int64]struct{}{}
+	observed := map[string]map[int64]struct{}{}
 	for _, op := range h {
-		if op.Type != OpOk && op.Type != OpInfo {
+		if op.Type != OpOk {
 			continue
 		}
 		for _, mop := range op.Value {
 			if mop.Kind != MicroRead {
 				continue
 			}
+			m := observed[mop.Key]
+			if m == nil {
+				m = map[int64]struct{}{}
+				observed[mop.Key] = m
+			}
 			for _, v := range mop.Read {
-				observed[v] = struct{}{}
+				m[v] = struct{}{}
 			}
 		}
 	}
@@ -258,7 +319,7 @@ func eligibleWriters(h []Op, txns map[int]witnessTxn) map[int]bool {
 			if mop.Kind != MicroAppend {
 				continue
 			}
-			if _, ok := observed[mop.Append]; ok {
+			if _, ok := observed[mop.Key][mop.Append]; ok {
 				out[idx] = true
 				break
 			}
@@ -270,7 +331,7 @@ func eligibleWriters(h []Op, txns map[int]witnessTxn) map[int]bool {
 func longestRead(h []Op, key string) []int64 {
 	var longest []int64
 	for _, op := range h {
-		if op.Type != OpOk && op.Type != OpInfo {
+		if op.Type != OpOk {
 			continue
 		}
 		for _, mop := range op.Value {
@@ -280,6 +341,27 @@ func longestRead(h []Op, key string) []int64 {
 		}
 	}
 	return longest
+}
+
+func versionOf(h []Op, txns map[int]witnessTxn, eligible map[int]bool, key string) []int64 {
+	if vers := longestRead(h, key); len(vers) > 0 {
+		return vers
+	}
+	count := 0
+	var only int64
+	for idx, txn := range txns {
+		if !eligible[idx] {
+			continue
+		}
+		for _, v := range appendsOn(txn, key) {
+			count++
+			only = v
+		}
+	}
+	if count == 1 {
+		return []int64{only}
+	}
+	return nil
 }
 
 func posIn(vers []int64, v int64) int {
@@ -302,6 +384,9 @@ func appendsOn(txn witnessTxn, key string) []int64 {
 }
 
 func readsOn(txn witnessTxn, key string) [][]int64 {
+	if txn.typ != OpOk {
+		return nil
+	}
 	var out [][]int64
 	for _, mop := range txn.value {
 		if mop.Kind == MicroRead && mop.Key == key {
@@ -339,7 +424,7 @@ func edgeSupported(h []Op, txns map[int]witnessTxn, eligible map[int]bool, e Edg
 	case RelRT:
 		return u.complete < v.invoke
 	case RelWR:
-		if e.Key == "" || !eligible[e.FromTxn] {
+		if e.Key == "" || v.typ != OpOk || !eligible[e.FromTxn] {
 			return false
 		}
 		wrote := appendsOn(u, e.Key)
@@ -356,7 +441,7 @@ func edgeSupported(h []Op, txns map[int]witnessTxn, eligible map[int]bool, e Edg
 		if e.Key == "" || !eligible[e.FromTxn] || !eligible[e.ToTxn] {
 			return false
 		}
-		vers := longestRead(h, e.Key)
+		vers := versionOf(h, txns, eligible, e.Key)
 		for _, x := range appendsOn(u, e.Key) {
 			for _, y := range appendsOn(v, e.Key) {
 				px, py := posIn(vers, x), posIn(vers, y)
@@ -370,14 +455,14 @@ func edgeSupported(h []Op, txns map[int]witnessTxn, eligible map[int]bool, e Edg
 		}
 		return false
 	case RelRW:
-		if e.Key == "" || !eligible[e.ToTxn] {
+		if e.Key == "" || u.typ != OpOk || !eligible[e.ToTxn] {
 			return false
 		}
 		reads := readsOn(u, e.Key)
 		if len(reads) == 0 {
 			return false
 		}
-		vers := longestRead(h, e.Key)
+		vers := versionOf(h, txns, eligible, e.Key)
 		for _, rd := range reads {
 			for _, y := range appendsOn(v, e.Key) {
 				if containsVal(rd, y) {

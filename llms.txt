@@ -1,25 +1,42 @@
-# fuss
+# Fuss
 
-> Black-box deterministic fault-injection engine for distributed systems, workflow engines, queues, and storage servers. Drives real binaries via YAML (`topology.roles` or `topology.nodes`), injects everyday process and network faults (or Linux `crashfs` power-cut faults), checks stateful properties (`check.kind: invariants` or KV/Porcupine linearizability), and saves deterministic replay bundles.
+> Deterministic fault-injection and durability testing for unmodified binaries on macOS, Linux, and GitHub Actions. No target SDK, no hypervisor, and no code instrumentation required. Includes FUSE power-cut and unsynced-parent-directory simulation (`crashfs`), TCP stream fault injection (`proxy`), and built-in Porcupine linearizability checking (`history`). YAML scenarios use `topology.roles` or `topology.nodes`.
 
-## Core Bug-Hunting Loop (Follow In Order)
+Fuss tests unmodified binaries against their documented guarantees using YAML scenarios, reproducible seeds, and saved failure bundles. Read [skills/fuss/SKILL.md](skills/fuss/SKILL.md), [skills/fuss/CONFIG.md](skills/fuss/CONFIG.md), and [STABILITY.md](STABILITY.md) before authoring probes or triaging failures.
 
-1. **Quote the contract and dedup issues first.**
-   Before writing YAML, locate the exact documentation sentence or source guarantee the target promises (durability, recovery, linearizability, or non-orphaning). Search open and recently closed GitHub issues so you never file expected behavior (such as documented at-least-once retries) or duplicates.
-2. **Default to everyday faults before `crashfs`.**
-   Start with `kill_node` (`SIGKILL`) and TCP-proxy nemesis actions `cut_link` (`mode: reset`, `blackhole`, or `degraded` with `latency`) and `partition_halves`. No Docker or FUSE on macOS or Linux. Use Linux `crashfs` `power_cut` and `torn_writes` only when the target promises strict power-loss durability (`topology.crash_fs: true`).
-3. **Model multi-service targets with `topology.roles`.**
-   Give each service a named role (`server`, `agent`, `worker`) and its own `binary:` so bundles store per-role SHA-256 checksums (`role_binaries`) and `fuss explain` prints role names (`kill_node server`) and `<id>.log`.
-   - `sidecar: true` for helpers you do not partition (mock forges, unproxied DBs): they boot first, pass `ready`, get zero proxies, and stay out of random nemesis.
-   - Leave `sidecar` at its default `false` when that dependency should take `cut_link` (`from: server`, `to: postgres`, dial `${peer_proxy_to_postgres}`).
-4. **Prove the test can fail (`always` + `sometimes`).**
-   For non-KV systems, set `check.kind: invariants` and emit JSONL on stdout:
-   - `always` (safety): must hold after drain (for example `no_orphaned_workflows`). Drain past documented retry or lease timeouts before calling a task stuck.
-   - `sometimes` (coverage): the fault overlapped live work (for example `fault_hit_inflight_workflow`). A green run with an idle target, or traffic that never used the TCP proxy, is not evidence.
-5. **Run staged sweeps and verify determinism.**
-   Smoke one seed, then sweep with `-strict-exit -json -save-failed-bundle`. Read verdicts only from `-json` and the `-strict-exit` code. On a correctness failure, run `fuss explain <bundle>` and `fuss -replay-bundle <bundle>` (`REPLAY_RC=0`) and confirm no leaked processes (`PROCS=0`).
-6. **Produce maintainer-ready evidence.**
-   Report the target version and commit SHA, the quoted contract, a minimal repro command, verbatim `fuss explain` output, the upstream `file:line` cause, expected versus actual state, and issue dedup notes.
+### Agent Verification Contract
+
+1. **Quote the doc promise first:** Cite the exact sentence and file or URL from the target's documentation before writing an invariant or calling a failure a bug. Undocumented behavior is not a contract break.
+2. **Prove the fault landed:** Verify fault telemetry (`fault_action_fired`, `dropped_dir_ops`, or observed fault windows) in the run output. A `PASS` where no fault intersected live work proves nothing.
+3. **Read verdicts only from `-json`:** Always run with `-json` and parse structured verdicts and invariant details directly. Never infer pass or fail from stdout prose or partial logs.
+4. **Never modify the target or weaken YAML checks:** Keep the target binary unmodified (matching `skills/fuss/SKILL.md` hard rule 1) and keep scenario YAMLs, invariant thresholds, and checker scripts frozen. Never relax tolerances, drop assertions, or skip seeds to force a `PASS`.
+5. **Prove 10/10 reproducibility before reporting:** Rerun `-target-config <file> -seed=N -n=1` ten times and require the same `verdict` and `label` on all ten runs (matching `skills/fuss/SKILL.md`). Save a bundle with `-save-failed-bundle` and verify `-replay-bundle` exits `0` (matching the saved failure verdict). Replaying an old failure bundle against a later fixed build and getting `PASS` is a verdict mismatch and exits `1`.
+
+### Exit Codes
+
+- `0`: Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict. A live sweep whose every non-`PASS` trial matched `known_bugs` also exits `0`.
+- `1`: A trial is not `PASS` and did not match `known_bugs`, a `sometimes` check is unmet (`UNMET_SOMETIMES`), or a replay does not match.
+- `2`: Setup or usage error. No verdict was produced.
+- `3`: A control is broken (`CONTROL BROKEN: Fuss cannot be trusted; no seeds run`). No seeds were run.
+- `4`: `-strict-exit` only. At least one inconclusive trial and no correctness failure.
+
+## Agent Workflows
+
+- [Fuss Agent Skill](skills/fuss/SKILL.md): Operating manual for coding agents building probes, checking invariants, and triaging failures against unmodified binaries.
+- [Fuss Config Reference](skills/fuss/CONFIG.md): Scenario YAML schema, fault actions, and check configuration reference.
+- [Promise Miner Script](promise-miner/mine_promises.py): Script for extracting testable durability, consistency, and concurrency promises from a target repository's docs.
+
+## Core Documentation & Examples
+
+- [Stability & Exit-Code Contract](STABILITY.md): v1.0.0 CLI flags, `-json` output contract, and exit-code guarantees.
+- [README](README.md): Architecture overview, installation, and five-minute quickstart.
+- [ToyKV Example](examples/toykv/README.md): Minimal Go key-value demo contrasting an unsynced durability bug (`toykv.yaml` -> `LOST WRITE`) against a synced fix (`toykv-fsync.yaml` -> `PASS`).
+- [Multi-Role Everyday Faults (Woodpecker)](examples/woodpecker/README.md): `topology.roles` with everyday `kill_node` and `cut_link` faults.
+- [CrashFS Durability (VaultS3)](examples/vaults3/README.md): Linux `crashfs` `power_cut` against an unmodified storage binary.
+
+## Playbook Reference
+
+Default to everyday faults before `crashfs`: `kill_node` (`SIGKILL`) and TCP-proxy `cut_link` (`mode: reset`, `blackhole`, or `degraded`) and `partition_halves`. Use Linux `crashfs` `power_cut` only when the target promises power-loss durability (`topology.crash_fs: true`). Give each service a named `topology.roles` entry and its own `binary:`. Set `sidecar: true` for helpers you do not partition. For non-KV systems, set `check.kind: invariants` with `always` safety checks and `sometimes` coverage checks. Search open and recently closed GitHub issues before filing.
 
 ## Minimal Multi-Role + Invariants YAML
 
@@ -90,11 +107,3 @@ fuss -replay-bundle ./bundles/run/seed-1
 - Never hardcode `/tmp/` or `/Users/` paths. Use `${dir}` or a relative path.
 - Never skip `sometimes`, and never accept `cut_link` unless clients dialed `${peer_proxy_to_<id>}`.
 - Never file upstream without a pinned commit SHA, a `file:line` trace, and an open-and-closed issue dedup.
-
-## Reference Docs
-
-- [Agent Workflow Guide](skills/fuss/SKILL.md)
-- [YAML and Template Reference](skills/fuss/CONFIG.md)
-- [Stability and Compatibility](STABILITY.md)
-- [Multi-Role Everyday Faults (Woodpecker)](examples/woodpecker/README.md)
-- [CrashFS Durability (VaultS3)](examples/vaults3/README.md)

@@ -190,6 +190,43 @@ func TestLLMsTxt(t *testing.T) {
 	})
 }
 
+func TestLLMsTxtRelativeLinksExist(t *testing.T) {
+	body := readDoc(t, llmsTxtPath)
+	links := markdownLinks(body)
+	if len(links) == 0 {
+		t.Fatal("llms.txt has no markdown links")
+	}
+	for _, link := range links {
+		link := link
+		t.Run(link, func(t *testing.T) {
+			if strings.Contains(link, "://") {
+				t.Errorf("llms.txt link %q must be a relative repo path", link)
+				return
+			}
+			rel := strings.SplitN(link, "#", 2)[0]
+			if rel == "" || strings.HasPrefix(rel, "/") {
+				t.Errorf("llms.txt link %q must be a relative repo path", link)
+				return
+			}
+			if _, err := os.Stat(rel); err != nil {
+				t.Errorf("llms.txt link %q: %v", link, err)
+			}
+		})
+	}
+}
+
+func TestLLMsTxtExitCodes(t *testing.T) {
+	body := readDoc(t, llmsTxtPath)
+	if !strings.Contains(body, "### Exit Codes") {
+		t.Fatal("llms.txt missing ### Exit Codes")
+	}
+	for _, code := range []string{"`0`", "`1`", "`2`", "`3`", "`4`"} {
+		if !strings.Contains(body, code) {
+			t.Errorf("llms.txt missing exit code %s", code)
+		}
+	}
+}
+
 func docLineCount(body string) int {
 	if body == "" {
 		return 0

@@ -1,0 +1,11 @@
+### Fuss: REPLAY MATCHED — `bundles/seed-1`
+
+| Saved verdict | Replayed verdict | Match | Exit |
+|---|---|---|---:|
+| `LOST WRITE` | `LOST WRITE` | `match` | `0` |
+
+Reproduced: `3/3` (100%)
+
+```bash
+fuss -replay-bundle 'bundles/seed-1' -json
+```

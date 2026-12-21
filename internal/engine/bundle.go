@@ -886,7 +886,7 @@ func validateBundleHistory(dir string) error {
 	return nil
 }
 
-func replaySavedBundle(dir, targetFlag string, json bool) int {
+func replaySavedBundle(dir, targetFlag string, json bool, repeat int, strict bool) int {
 	b, err := openReplayBundle(dir)
 	if err != nil {
 		fatal(err)
@@ -908,5 +908,8 @@ func replaySavedBundle(dir, targetFlag string, json bool) int {
 	bundleRun.want = b
 	bundleRun.got = nil
 	bundleRun.pinNode = adapter.isolatePinsNode()
+	if repeat > 1 {
+		return replayBundleRepeated(adapter, b, targetFlag, repeat, strict)
+	}
 	return runAdapter(adapter, targetFlag, b.Seed, 1, !b.NoKill, "")
 }

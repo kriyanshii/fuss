@@ -14,15 +14,15 @@ Accepted keys are the `yaml` struct tags in `internal/engine/yaml_config.go` at 
 
 | Code | When |
 | --- | --- |
-| 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict and check reason. A live sweep whose every non-`PASS` trial matched `known_bugs` also exits `0`. `-regressions` exits `0` when every lock matches and every entry matches its expected verdict. |
-| 1 | A trial is not `PASS` and did not match `known_bugs`, a `sometimes` check is unmet, or a replay does not match. With `-strict-exit`, code 1 is an unmatched correctness failure (or an unmet `sometimes` check, or a replay mismatch). `-regressions` exits `1` on a verdict or label mismatch, or on `UNMET_SOMETIMES` for a `PASS`-expected entry. |
+| 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict and check reason. With `-replay-bundle -repeat N` and N>1, exit `0` means at least one attempt satisfied `replayMatches`, the same predicate `-repeat=1` uses. A live sweep whose every non-`PASS` trial matched `known_bugs` also exits `0`. `-regressions` exits `0` when every lock matches and every entry matches its expected verdict. |
+| 1 | A trial is not `PASS` and did not match `known_bugs`, a `sometimes` check is unmet, or a replay does not match. With `-replay-bundle -repeat N` and N>1, exit `1` means no attempt matched and the miss was not an inconclusive-only `-strict-exit` result. With `-strict-exit`, code 1 is an unmatched correctness failure (or an unmet `sometimes` check, or a replay mismatch). `-regressions` exits `1` on a verdict or label mismatch, or on `UNMET_SOMETIMES` for a `PASS`-expected entry. |
 | 2 | The scenario, flags, bundle, manifest, or environment cannot be loaded. No verdict was produced. |
 | 3 | A control is broken, or `-regressions` found a `lock_files` SHA-256 mismatch. No seeds were run. |
-| 4 | `-strict-exit` only. At least one inconclusive trial and no correctness failure. Without the flag, that run exits `1`. `-regressions -strict-exit` uses the same split for pinned entries. |
+| 4 | `-strict-exit` only. At least one inconclusive trial and no correctness failure. Without the flag, that run exits `1`. `-regressions -strict-exit` uses the same split for pinned entries. `-replay-bundle -repeat N -strict-exit` with N>1 exits `4` when no attempt matched and every attempt was inconclusive. |
 | 130 | `SIGINT` (`128+2`) after topologies and FUSE mounts are torn down. |
 | 143 | `SIGTERM` (`128+15`) after the same cleanup. |
 
-Without `-strict-exit`, codes `0`, `1`, `2`, `3`, `130`, and `143` match v1.1.2. 130 and 143 replace the trial code. Shrink uses those six codes. Exit `4` is only a live sweep or `-regressions` run with `-strict-exit`.
+Without `-strict-exit`, codes `0`, `1`, `2`, `3`, `130`, and `143` match v1.1.2. 130 and 143 replace the trial code. Shrink uses those six codes. Exit `4` is a live sweep or `-regressions` run with `-strict-exit`, or a `-replay-bundle -repeat N -strict-exit` run with N>1 whose attempts were inconclusive and none matched.
 
 ## `-json`
 
@@ -34,7 +34,7 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 
 `summary`: `type`, `mode`, `seeds`, `pass`, `fail`, `acks`, `correctness_fail`, `inconclusive`. `properties` when any property ran. `failed_bundles` when any were saved. `auto_shrink` when auto-shrink ran. Each property object has `name`, `kind`, `hits`, `total_trials`, `passed`. `sometimes` also has `min_hits`. A calibration skip adds `skipped`. `correctness_fail` and `inconclusive` are integers on every summary line, including when `-strict-exit` is off. They count trials in those classes. `fail` is `correctness_fail` + `inconclusive`. With no `known_bugs` entries, or with `-no-known-bugs`, that is every trial whose verdict is not `PASS`. When known-bug matching is active, a matched trial is counted in `known_fail` instead, and `pass` + `fail` + `known_fail` = `seeds`.
 
-`shrink`: `type`, `before`, `after`, `trials`, `attempts_limit`, `trials_run`, `capped`, `out`, `events`.
+`shrink`: `type`, `before`, `after`, `trials`, `attempts_limit`, `trials_run`, `capped`, `out`, `events`. After a successful shrink, `repro_hits`, `repro_attempts`, and `repro_rate` record the final verification of the minimal schedule.
 
 ## Failure bundle
 
@@ -49,7 +49,7 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 | `summary.txt` | The non-PASS checker text, when there is any. |
 | `invariants.json` | When `check.kind: invariants` produced valid JSONL invariant records. |
 | `porcupine.html` | When Porcupine wrote a trace. |
-| `triage.json` | Non-PASS only. `format` is `1`, and the file is at most 64 KiB. Keys: `verdict`, `seed`, `target`, `config_path`, `replay_command`, `failed_checks`, `unobserved_sometimes`, `fault_window`, `fault_window_truncated`, `op_excerpt`, `op_excerpt_truncated`, `log_tails`. |
+| `triage.json` | Non-PASS only. `format` is `1`, and the file is at most 64 KiB. Keys: `verdict`, `seed`, `target`, `config_path`, `replay_command`, `failed_checks`, `unobserved_sometimes`, `fault_window`, `fault_window_truncated`, `op_excerpt`, `op_excerpt_truncated`, `log_tails`. Optional `repro_hits`, `repro_attempts`, and `repro_rate` are written by `fuss shrink` after the final verification. Older bundles omit them. |
 | `target.log`, `node_<id>.log` | Combined trial output, and one file per node when the trial wrote node logs. |
 
 Additive optional fields in `bundle.json` are minor, backwards-compatible additions, not a breaking major change. Current examples are `nemesis_events_sha256`, `known_bug`, and `known_bug_issue`. Older readers ignore unknown keys. Omitting an empty `evidence` object is the same kind of compatible addition: a reader treats a missing `evidence` like an empty one.
@@ -61,6 +61,8 @@ Additive optional fields in `bundle.json` are minor, backwards-compatible additi
 `-replay-bundle` replays the nemesis schedule recorded in `nemesis_events.json`. `actionForReplay` applies the saved node indices for `power_cut`, `pause_node`, and every other targeted action. It does not re-read `node_file` for `target: leader`. A target with non-deterministic leader election can diverge on replay unless the initial leader is stabilized before the schedule runs.
 
 Exit `0` means the replay matched the saved verdict. Replaying a saved failure after a fix that now returns `PASS` is a mismatch, so the process exits `1` and the replay line is `verdict PASS (), bundle NONLINEARIZABLE` (or whichever verdict the bundle saved). That exit is the check that the new run no longer reproduces the saved failure. There is no flag that turns a fixed replay into exit `0`.
+
+`-repeat N` (default `1`) runs the saved schedule N times. N below 1 exits `2` with empty stdout. Visited `-repeat` is accepted only with `-replay-bundle` or `-shrink-bundle`; a live sweep, `-regressions`, `-self-check`, `-version`, or any other mode exits `2` with empty stdout. `-repeat=1` keeps the single-replay stdout, `-json`, stderr report, and exit codes. For N>1, controls run once; a broken control exits `3` and skips the remaining attempts. An attempt counts as a hit when `replayMatches` succeeds, the same predicate `-repeat=1` uses. `repro_verdicts` still records the raw verdict of every attempt. `-json` then writes one summary object with the usual keys plus `repro_hits`, `repro_attempts`, `repro_rate` (`"k/N"`), and `repro_verdicts`. The human report adds `Reproduced: k/N (X%)`. Exit `0` means `k >= 1`. Exit `1` means `k == 0`, unless `-strict-exit` is set and every attempt was inconclusive, which exits `4`. `-strict-exit` with `-replay-bundle` and `-repeat=1` still exits `2`. Replay does not modify the input bundle.
 
 ## `exec_op` status exit codes (additive)
 
@@ -109,13 +111,13 @@ With `-strict-exit`, a live sweep uses the classes above:
 | Outcome | Exit |
 | --- | --- |
 | A signal (`130` / `143`) | unchanged |
-| Setup or usage error, including `-strict-exit` combined with `-replay-bundle`, `-shrink-bundle`, or `-self-check` | `2` |
+| Setup or usage error, including `-strict-exit` combined with `-replay-bundle` and `-repeat=1`, `-shrink-bundle`, or `-self-check`. `-replay-bundle -repeat N -strict-exit` with N>1 is allowed and exits `4` when every attempt is an inconclusive miss | `2` |
 | Broken control (`-control` or scenario pre-seed control) | `3` |
 | `correctness_fail` ≥ 1 | `1` (a correctness failure wins over inconclusive trials: seed 3 `NONLINEARIZABLE` and seed 7 `UNAVAILABLE` exits `1`) |
 | `correctness_fail` = 0 and `inconclusive` ≥ 1 | `4` |
 | `correctness_fail` = 0 and `inconclusive` = 0 | `0` |
 
-An unmet `sometimes` check still exits `1` in both modes. `-strict-exit` with `-replay-bundle`, `-shrink-bundle`, or `-self-check` prints an error on stderr and exits `2` before any trial or control runs. `-strict-exit` is allowed with `-control` and with a scenario's pre-seed controls; a broken one still exits `3`.
+An unmet `sometimes` check still exits `1` in both modes. `-strict-exit` with `-replay-bundle` and `-repeat=1`, with `-shrink-bundle`, or with `-self-check` prints an error on stderr and exits `2` before any trial or control runs. `-replay-bundle -repeat N -strict-exit` with N>1 is allowed and uses the replay exit rules above. `-strict-exit` is allowed with `-control` and with a scenario's pre-seed controls; a broken one still exits `3`.
 
 ## `known_bugs` (additive, v1.2.0)
 

@@ -12,8 +12,8 @@ The eight flags most trials need are on the [README](../README.md#cli). `fuss -h
 | `-seed` | `1` | First seed. The same seed replays the same run. |
 | `-n` | `1` | Number of seeds, starting at `-seed`. |
 | `-jobs` | `1` | Concurrent seeds. Ephemeral ports are reserved per trial. |
-| `-json` | off | One JSON line per trial, control, and summary. |
-| `-strict-exit` | off | Exit `4` when every non-PASS trial is inconclusive. A correctness failure still exits `1`. Rejected with `-replay-bundle`, `-shrink-bundle`, or `-self-check` (exit `2`). |
+| `-json` | off | One JSON line per trial, control, and summary. With `-replay-bundle -repeat N` and N>1, optional control lines plus one summary object containing `repro_hits`, `repro_attempts`, `repro_rate`, and `repro_verdicts` (no per-attempt trial lines). |
+| `-strict-exit` | off | Exit `4` when every non-PASS trial is inconclusive. A correctness failure still exits `1`. Rejected with `-replay-bundle` (unless `-repeat` is greater than 1), `-shrink-bundle`, or `-self-check` (exit `2`). |
 | `-no-known-bugs` | off | Do not match `known_bugs`. A trial that would have been a known failure stays a correctness failure. Rejected with `-replay-bundle`, `-shrink-bundle`, or `-self-check` (exit `2`). |
 | `-junit-xml` | | JUnit XML for GitHub Actions, GitLab, or Jenkins. Stdout and `-json` stay the same. The file is still written when fuss exits 1 or 4. |
 | `-step-summary` | | Append a Markdown run summary to this path. Empty is a no-op. `-` writes to stderr. Stdout and `-json` stay the same. A write error is logged and does not change the exit code. |
@@ -22,21 +22,22 @@ The eight flags most trials need are on the [README](../README.md#cli). `fuss -h
 | `-save-bundle` | | Record one seed. `-n` must be 1. |
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
 | `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
+| `-repeat` | `1` | Attempts for `-replay-bundle`. Values below 1 exit `2`. Visited `-repeat` is accepted only with `-replay-bundle` or `-shrink-bundle`. A live sweep, `-regressions`, `-self-check`, `-version`, or any other mode exits `2` with empty stdout. With `-replay-bundle -repeat N` and N>1, exit `0` means `replayMatches` succeeded at least once, the same predicate `-repeat=1` uses, and `-json` adds `repro_hits`, `repro_attempts`, `repro_rate`, and `repro_verdicts`. |
 | `-shrink-bundle` | | Delta-debug the nemesis schedule. Default output is `<dir>-shrunk`. |
 | `-shrink-out` | | Directory for `-shrink-bundle` output. |
 | `-shrink-attempts` | `3` | Replays of each candidate for `-shrink-bundle` and `-auto-shrink`. |
 | `-auto-shrink` | off | Shrink the first correctness failure in seed order. |
 | `-export-edn` | | Write `history.edn` for one seed (`-n` must be 1). |
 
-`fuss shrink <bundle-dir>` is the same shrink with `-attempts` (default `3`) and `-out`. Exit `0` writes the shrunk bundle, `1` means the baseline verdict did not reproduce, and `2` is a setup error. `SIGINT`/`SIGTERM` exit `130`/`143` after cleanup.
+`fuss shrink <bundle-dir>` is the same shrink with `-attempts` (default `3`), `-out`, and `-repeat`. `-repeat` defaults to `-attempts` and must be at least 1. After the minimal schedule is found, shrink replays it `-repeat` times, writes `repro_hits`, `repro_attempts`, and `repro_rate` into the shrunk bundle's `triage.json`, and prints `reproduced k/N`. Exit `0` writes the shrunk bundle, `1` means the baseline verdict did not reproduce or the final `-repeat` verification pass got `0/N` (the shrunk `triage.json` still records `0/N`), and `2` is a setup error. `SIGINT`/`SIGTERM` exit `130`/`143` after cleanup.
 
 `fuss init` writes a starter scenario. The default template is `kv` (one node). `--template raft` is a 3-node cluster with `all_nodes_ready: true`. `--binary` fills `topology.start` (default `./my-server`). With no `-o` / `--out`, the YAML goes to stdout, so `fuss init --binary ./my-server > my.yaml` works. `-o` / `--out` writes that file and exits `2` if it already exists, unless `--force` is set. Unknown templates and flags exit `2`. `-h` / `--help` exits `0`.
 
 `fuss explain <bundle-dir>` reads a saved bundle and prints what broke, a short timeline, up to three log clues, and `fuss -replay-bundle <bundle-dir>`. `--format` is `text` (default), `md`, or `json`. `--max-ops` (default `4`, minimum `1`) is how many acknowledged writes before the failing operation are shown. `--no-logs` skips log clues. Exit `0` means the bundle was read, including when its verdict is not `PASS`. Exit `2` means the flags, the bundle directory, or the bundle files could not be loaded. `-h` / `--help` exits `0`.
 
-Add `-json` for one JSON line per trial, control and summary (seed, mode, where the fault landed, verdict, evidence, trial dir) instead of the human output. Without it, the output is unchanged.
+Add `-json` for one JSON line per trial, control and summary (seed, mode, where the fault landed, verdict, evidence, trial dir) instead of the human output. With `-replay-bundle -repeat N` and N>1, `-json` emits optional control lines plus one summary object containing the `repro_*` fields, and no per-attempt trial lines. Without `-json`, the output is unchanged.
 
-`-strict-exit` is off by default. Without it, any trial that is not `PASS` and did not match `known_bugs` exits `1`. With it, an unmatched confirmed bug exits `1` and an inconclusive-only run exits `4`. A correctness failure wins: seed 3 `NONLINEARIZABLE` plus seed 7 `UNAVAILABLE` exits `1`. Signals (`130` / `143`), setup errors (`2`), and a broken control (`-control` or a scenario pre-seed control, exit `3`) are unchanged. Combining `-strict-exit` with `-replay-bundle`, `-shrink-bundle`, or `-self-check` exits `2`. An unmet `sometimes` check still exits `1`.
+`-strict-exit` is off by default. Without it, any trial that is not `PASS` and did not match `known_bugs` exits `1`. With it, an unmatched confirmed bug exits `1` and an inconclusive-only run exits `4`. A correctness failure wins: seed 3 `NONLINEARIZABLE` plus seed 7 `UNAVAILABLE` exits `1`. Signals (`130` / `143`), setup errors (`2`), and a broken control (`-control` or a scenario pre-seed control, exit `3`) are unchanged. Combining `-strict-exit` with `-replay-bundle` (unless `-repeat` is greater than 1), `-shrink-bundle`, or `-self-check` exits `2`. With `-replay-bundle -repeat N` and N>1, `-strict-exit` exits `4` when no attempt matched and every attempt was inconclusive. An unmet `sometimes` check still exits `1`.
 
 The summary line always includes `correctness_fail` and `inconclusive` next to the existing fields. With no `known_bugs` entries, or with `-no-known-bugs`, `fail` is still every non-`PASS` trial. When matching is on, `fail` is the unmatched trials only (`correctness_fail` + `inconclusive`).
 

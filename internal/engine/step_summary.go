@@ -22,6 +22,9 @@ type stepSummaryState struct {
 	savedVerdict  string
 	replayVerdict string
 	replayMatch   bool
+	reproHits     int
+	reproAttempts int
+	reproRate     string
 	pass          int
 	fail          int
 	inc           int
@@ -144,6 +147,15 @@ func noteStepReplay(saved, replayed string, match bool) {
 	stepRun.replayMatch = match
 }
 
+func noteStepRepro(hits, attempts int, rate string) {
+	if stepSummaryPath == "" {
+		return
+	}
+	stepRun.reproHits = hits
+	stepRun.reproAttempts = attempts
+	stepRun.reproRate = rate
+}
+
 func finishStepSummary(code int, elapsed time.Duration) {
 	if stepSummaryPath == "" {
 		return
@@ -163,6 +175,9 @@ func finishStepSummary(code int, elapsed time.Duration) {
 		SavedVerdict:  stepRun.savedVerdict,
 		ReplayVerdict: stepRun.replayVerdict,
 		ReplayMatch:   stepRun.replayMatch,
+		ReproHits:     stepRun.reproHits,
+		ReproAttempts: stepRun.reproAttempts,
+		ReproRate:     stepRun.reproRate,
 		PassCount:     stepRun.pass,
 		FailCount:     stepRun.fail,
 		IncCount:      stepRun.inc,

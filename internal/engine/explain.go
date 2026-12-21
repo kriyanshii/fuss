@@ -79,18 +79,21 @@ type ExplainLogClue struct {
 
 // BundleExplanation is a plain-English reading of one saved bundle.
 type BundleExplanation struct {
-	Dir           string           `json:"dir"`
-	Verdict       string           `json:"verdict"`
-	CheckReason   string           `json:"check_reason,omitempty"`
-	KnownBug      string           `json:"known_bug,omitempty"`
-	KnownBugIssue string           `json:"known_bug_issue,omitempty"`
-	Target        string           `json:"target,omitempty"`
-	Seed          int64            `json:"seed"`
+	Dir           string            `json:"dir"`
+	Verdict       string            `json:"verdict"`
+	CheckReason   string            `json:"check_reason,omitempty"`
+	KnownBug      string            `json:"known_bug,omitempty"`
+	KnownBugIssue string            `json:"known_bug_issue,omitempty"`
+	Target        string            `json:"target,omitempty"`
+	Seed          int64             `json:"seed"`
 	Explanation   string            `json:"explanation"`
 	Invariants    []InvariantResult `json:"invariants,omitempty"`
 	Timeline      []ExplainEvent    `json:"timeline"`
-	LogClues      []ExplainLogClue `json:"log_clues"`
-	ReplayCommand string           `json:"replay_command"`
+	LogClues      []ExplainLogClue  `json:"log_clues"`
+	ReplayCommand string            `json:"replay_command"`
+	ReproHits     int               `json:"repro_hits,omitempty"`
+	ReproAttempts int               `json:"repro_attempts,omitempty"`
+	ReproRate     string            `json:"repro_rate,omitempty"`
 
 	omitLogs bool
 }
@@ -188,6 +191,14 @@ func ExplainBundle(dir string, opts ExplainOptions) (*BundleExplanation, error) 
 			Kind:    "note",
 			Summary: "no operation history was recorded",
 		}}, exp.Timeline...)
+	}
+	if hits, attempts, rate := readTriageRepro(clean); attempts > 0 {
+		exp.ReproHits = hits
+		exp.ReproAttempts = attempts
+		exp.ReproRate = rate
+		if exp.ReproRate == "" {
+			exp.ReproRate = reproRate(hits, attempts)
+		}
 	}
 	return exp, nil
 }
@@ -1704,6 +1715,9 @@ func (e BundleExplanation) FormatText(w io.Writer) error {
 			fmt.Fprintf(&b, "known_bug: %s\n", e.KnownBug)
 		}
 	}
+	if e.ReproAttempts > 0 {
+		fmt.Fprintf(&b, "%s\n", formatReproStatus(e.ReproHits, e.ReproAttempts, e.ReproRate))
+	}
 	b.WriteByte('\n')
 	b.WriteString(strings.TrimSpace(e.Explanation))
 	b.WriteString("\n\ntimeline:\n")
@@ -1773,6 +1787,9 @@ func (e BundleExplanation) FormatMarkdown(w io.Writer) error {
 		} else {
 			fmt.Fprintf(&b, "- **Known bug:** %s\n", e.KnownBug)
 		}
+	}
+	if e.ReproAttempts > 0 {
+		fmt.Fprintf(&b, "- **Reproduced:** %s\n", strings.TrimPrefix(formatReproStatus(e.ReproHits, e.ReproAttempts, e.ReproRate), "Reproduced: "))
 	}
 	fmt.Fprintf(&b, "\n%s\n\n", strings.TrimSpace(e.Explanation))
 	b.WriteString("## Timeline\n\n")

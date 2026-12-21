@@ -1,0 +1,30 @@
+[
+  {
+    "f": "txn",
+    "index": 0,
+    "process": 0,
+    "type": "fail",
+    "value": [
+      [
+        "append",
+        "x",
+        1
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 1,
+    "process": 1,
+    "type": "ok",
+    "value": [
+      [
+        "r",
+        "x",
+        [
+          1
+        ]
+      ]
+    ]
+  }
+]

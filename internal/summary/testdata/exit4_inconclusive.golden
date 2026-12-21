@@ -1,0 +1,21 @@
+### Fuss: INCONCLUSIVE — `invariants.yaml`
+
+| Verdict | Exit | Trials (`PASS / FAIL / INC`) | Failing verdicts | `fault_action_fired` | `dropped_dir_ops` | Duration |
+|---|---:|---|---|---:|---:|---:|
+| **INCONCLUSIVE** | `4` | `0 / 0 / 1` | `1 x UNKNOWN` | `0` (`0/1` trials) | `n/a` | `0ms` |
+
+#### Non-PASS seeds (1)
+
+| Seed | Verdict | Label | Faults Fired | Dropped Dir Ops | Detail |
+|---:|---|---|---:|---:|---|
+| `1` | `UNKNOWN` | `harness` | `0` | `n/a` | `invariants_invalid_jsonl` |
+
+<details>
+<summary>Copy-paste replay commands (1 non-PASS seeds)</summary>
+
+```bash
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='invariants.yaml' -seed=1 -n=1 -json
+
+```
+</details>

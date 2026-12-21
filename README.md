@@ -330,6 +330,8 @@ fuss -target-config=my.yaml -target=./my-server -seed=1 -n=10 -json
 Do not write into the target's data dir. Fuss does not. The demo server is
 `examples/toykv/README.md`.
 
+GitHub Actions can append the same run summary with `-step-summary="$GITHUB_STEP_SUMMARY"`. The flag never writes to stdout.
+
 ## In CI
 
 Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v1.2.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):

@@ -78,6 +78,10 @@ Exit classification precedence for `exec_op`:
 - Trimmed, whitespace-collapsed `stderr` (bounded to 512 bytes) from non-`ok` `exec_op` calls is recorded in the optional `error` field of `history.jsonl` (and carried into `triage.json` `op_excerpt`). Exit `120` is a normal workload `info` outcome, never a harness error.
 - **Backwards compatibility:** Adapters that do not opt in to exit `120` continue to work identically—exiting `0` for `ok`, any other non-zero exit for `fail`, or blocking until `workload.timeout` to record `info` on mutating ops.
 
+## `-step-summary` (additive)
+
+`-step-summary <path>` appends a GitHub-flavored Markdown run summary to `<path>`. An empty path leaves the flag off, so `-step-summary="$GITHUB_STEP_SUMMARY"` is a no-op in a local shell. `-` writes the Markdown to stderr. The summary is never written to stdout, so `-json` stays one JSON object per line. The summary is written for exits `0`, `1`, `3`, and `4`. A write error prints one warning on stderr and leaves the trial exit code unchanged.
+
 ## `-junit-xml` (additive, v1.1.0)
 
 `-junit-xml <path>` writes a UTF-8 JUnit XML report to `<path>` and nowhere else. An empty path leaves the flag off. The report is not written to stdout or stderr, so stdout is unchanged, including `-json` (one JSON object per line). When the file is written, the process exit code is the same as a run without `-junit-xml`, including `-strict-exit`.

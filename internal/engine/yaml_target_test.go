@@ -1760,6 +1760,45 @@ func TestVersityGWYAMLLoads(t *testing.T) {
 	}
 }
 
+func TestImmuDBYAMLLoads(t *testing.T) {
+	for _, tc := range []struct {
+		path, name, putOp, getOp string
+	}{
+		{"examples/immudb/immudb-probe-a.yaml", "immudb-probe-a", "put-newdb", "get-newdb"},
+		{"examples/immudb/immudb-probe-b.yaml", "immudb-probe-b", "put-default", "get-default"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := LoadYAMLTarget(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.cfg.Name != tc.name || len(a.cfg.KnownBugs) != 0 {
+				t.Fatalf("name %q known_bugs %d", a.cfg.Name, len(a.cfg.KnownBugs))
+			}
+			topo := a.cfg.Topology
+			if topo.Nodes != 1 || !topo.CrashFS || topo.CrashFSIOMode != "write_through" || !topo.ClientViaProxy {
+				t.Fatalf("topology %+v", topo)
+			}
+			start := strings.Join(topo.Start, " ")
+			if !strings.Contains(start, "examples/immudb/scripts/start-immudb.sh") || !strings.Contains(start, "${binary}") {
+				t.Fatalf("start %v", topo.Start)
+			}
+			ready := strings.Join(topo.Ready.Command, " ")
+			if !strings.Contains(ready, "examples/immudb/scripts/ready-immudb.sh") || !strings.Contains(ready, "examples/immudb/bin/immuop") || topo.Ready.Contains != "OK" {
+				t.Fatalf("ready %+v", topo.Ready)
+			}
+			put := strings.Join(a.cfg.Workload.Exec.Put, " ")
+			get := strings.Join(a.cfg.Workload.Exec.Get, " ")
+			if !strings.Contains(put, "examples/immudb/bin/immuop "+tc.putOp) || !strings.Contains(get, "examples/immudb/bin/immuop "+tc.getOp) {
+				t.Fatalf("put %v get %v", a.cfg.Workload.Exec.Put, a.cfg.Workload.Exec.Get)
+			}
+			if a.cfg.Workload.Driver != "exec_op" {
+				t.Fatalf("driver %s", a.cfg.Workload.Driver)
+			}
+		})
+	}
+}
+
 func TestWoodpeckerYAMLLoads(t *testing.T) {
 	for _, tc := range []struct {
 		path, name, action string

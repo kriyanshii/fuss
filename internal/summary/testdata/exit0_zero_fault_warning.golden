@@ -1,0 +1,11 @@
+### Fuss: PASS — `idle.yaml`
+
+| Verdict | Exit | Trials (`PASS / FAIL / INC`) | Failing verdicts | `fault_action_fired` | `dropped_dir_ops` | Duration |
+|---|---:|---|---|---:|---:|---:|
+| **PASS** | `0` | `1 / 0 / 0` | — | `0` (`0/1` trials) | `0` (`0/1` trials) | `400ms` |
+
+> [!WARNING]
+> Zero faults landed (`fault_action_fired=0`). A PASS with no fault intersecting live work does not show that the scenario explored a failure.
+
+> [!WARNING]
+> crashfs was active and `dropped_dir_ops=0`. The power-cut path did not drop directory operations.

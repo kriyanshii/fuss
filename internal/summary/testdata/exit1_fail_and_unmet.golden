@@ -1,0 +1,38 @@
+### Fuss: FAIL — `dkron-leader-pause.yaml`
+
+| Verdict | Exit | Trials (`PASS / FAIL / INC`) | Failing verdicts | `fault_action_fired` | `dropped_dir_ops` | Duration |
+|---|---:|---|---|---:|---:|---:|
+| **FAIL** | `1` | `3 / 2 / 0` | `1 x LOST WRITE`, `1 x NONLINEARIZABLE` | `15` (`5/5` trials) | `n/a` | `4m 12s` |
+
+#### `sometimes` Coverage
+
+| Check | Hits | Required | Status |
+|---|---:|---:|---|
+| `leader_failover_and_fault_overlap` | `4 / 5` (`80%`) | `>= 1` | `MET` |
+| `follower_rejoin_during_partition` | `0 / 5` (`0%`) | `>= 1` | `UNMET_SOMETIMES` |
+
+#### Non-PASS seeds (2)
+
+| Seed | Verdict | Label | Faults Fired | Dropped Dir Ops | Detail |
+|---:|---|---|---:|---:|---|
+| `1` | `LOST WRITE` | `after_kill` | `3` | `n/a` | `acked key missing` |
+| `3` | `NONLINEARIZABLE` | `after_heal` | `3` | `n/a` | `stale read` |
+
+<details>
+<summary>Copy-paste replay commands (2 non-PASS seeds)</summary>
+
+```bash
+# Deterministic bundle replay (exit 0 confirms saved failure verdict)
+./fuss -replay-bundle 'bundles/sweep-a/seed-1' -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='dkron-leader-pause.yaml' -seed=1 -n=1 -json
+
+# Deterministic bundle replay (exit 0 confirms saved failure verdict)
+./fuss -replay-bundle 'bundles/sweep-a/seed-3' -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='dkron-leader-pause.yaml' -seed=3 -n=1 -json
+
+```
+</details>

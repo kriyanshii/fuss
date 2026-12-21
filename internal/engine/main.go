@@ -45,10 +45,18 @@ var RootSubcommands = []string{"init", "explain", "shrink"}
 
 // Main runs the fuss CLI. args are the arguments after the program name.
 func Main(args []string) int {
+	start := time.Now()
 	defer func() {
 		junitXMLPath = ""
 		junitReplayName = ""
+		resetStepSummary()
 	}()
+	code := mainCLI(args)
+	finishStepSummary(code, time.Since(start))
+	return code
+}
+
+func mainCLI(args []string) int {
 	if len(args) > 0 && args[0] == "shrink" {
 		return shrinkCommand(args[1:])
 	}
@@ -76,6 +84,8 @@ func Main(args []string) int {
 	strictExit := fs.Bool("strict-exit", false, "exit 4 when every non-PASS trial is inconclusive; a correctness failure still exits 1")
 	noKnownBugs := fs.Bool("no-known-bugs", false, "do not match known_bugs; a matching trial stays a correctness failure")
 	junitXML := fs.String("junit-xml", "", "write a JUnit XML report to this path; stdout and -json stay unchanged")
+	stepSummary := fs.String("step-summary", "", "append a Markdown run summary to this path; empty is a no-op; - writes to stderr")
+	regressionsPath := fs.String("regressions", "", "run a pinned-seed regressions manifest after verifying lock_files SHA-256")
 	target := fs.String("target", "", "path to the target binary to test; empty uses default from PATH")
 	replay := fs.Int("replay", 1, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	queuedOffset := fs.Int("queued-offset", 0, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
@@ -91,9 +101,25 @@ func Main(args []string) int {
 		return exitSetup
 	}
 	junitXMLPath = *junitXML
+	stepSummaryPath = *stepSummary
 	junitReplayName = ""
 	if *replayBundlePath != "" {
 		junitReplayName = replayJUnitName(*replayBundlePath)
+	}
+	if visitedFlag(fs, "regressions") {
+		var visited []string
+		fs.Visit(func(f *flag.Flag) {
+			visited = append(visited, f.Name)
+		})
+		if err := regressionsFlagConflict(visited); err != nil {
+			fmt.Fprintf(os.Stderr, "fuss: %s\n", err)
+			return exitSetup
+		}
+		if strings.TrimSpace(*regressionsPath) == "" {
+			fmt.Fprintln(os.Stderr, "fuss: -regressions requires a manifest path")
+			return exitSetup
+		}
+		return runRegressions(*regressionsPath, *jsonFlag, *strictExit)
 	}
 	if *showVersion {
 		fmt.Println(versionString())
@@ -145,6 +171,7 @@ func Main(args []string) int {
 		if *targetConfig != "" || *adapterName != "" {
 			fatal(fmt.Errorf("-replay-bundle loads the scenario from the bundle"))
 		}
+		noteStepScenario(*replayBundlePath, "replay", false, "", *replayBundlePath)
 		return replaySavedBundle(*replayBundlePath, *target, *jsonFlag)
 	}
 	if *exportEDN != "" && *n != 1 {
@@ -162,6 +189,7 @@ func Main(args []string) int {
 			fatal(err)
 		}
 		jsonOut = *jsonFlag
+		noteStepScenario(*targetConfig, "sweep", *strictExit, firstNonEmpty(*saveFailedBundle, *saveBundle), "")
 		return runAdapter(adapter, *target, *seed, *n, *doKill, *control, options)
 	}
 	if *adapterName != "" {
@@ -172,8 +200,10 @@ func Main(args []string) int {
 				fatal(err)
 			}
 			jsonOut = *jsonFlag
+			noteStepScenario(exampleYAML, "sweep", *strictExit, firstNonEmpty(*saveFailedBundle, *saveBundle), "")
 			return runAdapter(adapter, *target, *seed, *n, *doKill, *control, options)
 		}
+		noteStepScenario(*adapterName, "sweep", *strictExit, firstNonEmpty(*saveFailedBundle, *saveBundle), "")
 		return runWithAdapter(*adapterName, *target, *seed, *n, *doKill, *jsonFlag, *control, options)
 	}
 
@@ -200,7 +230,17 @@ func Main(args []string) int {
 	default:
 		fatal(fmt.Errorf("unknown -control %q", *control))
 	}
+	noteStepScenario("self-check", "sweep", false, "", "")
 	return runHarnessControls(*seed, names)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 // shrinkCommand runs `fuss shrink <bundle-dir>`. Each schedule is replayed
@@ -281,6 +321,7 @@ func runHarnessControls(seed int64, names []string) int {
 				}
 				say("control=%s seed=%d BROKEN: %v\n", name, seed, err)
 				emit(map[string]any{"type": "control", "name": name, "seed": seed, "ok": false, "error": err.Error()})
+				noteStepControlError(err.Error())
 				sayln("CONTROL BROKEN: Fuss cannot be trusted here; no seeds run")
 				return exitControlBroken
 			}
@@ -412,6 +453,7 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 				}
 				sayln("control="+control+" BROKEN:", err)
 				emit(map[string]any{"type": "control", "name": control, "ok": false, "error": err.Error()})
+				noteStepControlError(err.Error())
 				return exitControlBroken
 			}
 			sayln("control=" + control + " OK")
@@ -431,6 +473,7 @@ func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bo
 				sayln("CONTROL BROKEN: Fuss cannot be trusted; no seeds run")
 				sayln("control="+ctlName+" BROKEN:", err)
 				emit(map[string]any{"type": "control", "name": ctlName, "ok": false, "error": err.Error()})
+				noteStepControlError(err.Error())
 				return exitControlBroken
 			}
 			sayln("control=" + ctlName + " OK")
@@ -467,12 +510,17 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 	err := runTrials(ctx, adapter, bin, seed, n, options.jobs, doKill, func(s int64, result *adapterTrialResult) error {
 		trialsSeen++
 		class, matched := classifyKnown(result, rules)
+		failedDest := failedBundleSeedDir(bundleRun.failedDir, s, result.verdict)
+		noteBundle := failedDest
+		if noteBundle == "" {
+			noteBundle = bundleRun.saveDir
+		}
+		noteStepTrial(s, result, class, noteBundle)
 		// correctnessFailure is ClassCorrectnessFail only. A matched trial is
 		// ClassKnownFail, so -auto-shrink does not select it.
 		if options.autoShrink && shrinkResult == nil && class == ClassCorrectnessFail && correctnessFailure(result) {
 			shrinkSeed, shrinkResult = s, result
 		}
-		failedDest := failedBundleSeedDir(bundleRun.failedDir, s, result.verdict)
 		bundlePath := failedDest
 		if bundlePath == "" {
 			bundlePath = bundleRun.saveDir
@@ -675,8 +723,10 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		}
 		if err := replayMatches(bundleRun.want, *bundleRun.got, bundleRun.pinNode); err != nil {
 			fmt.Fprintf(os.Stderr, "replay: %s\n", err)
+			noteStepReplay(bundleRun.want.Verdict, bundleRun.got.Verdict, false)
 			return finishJUnit(exitFail, adapter.Name(), scenarioPath, seed, n, junitCases, nil, err.Error())
 		}
+		noteStepReplay(bundleRun.want.Verdict, bundleRun.got.Verdict, true)
 		return finishJUnit(exitPass, adapter.Name(), scenarioPath, seed, n, junitCases, nil, "")
 	}
 
@@ -685,6 +735,7 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 			fmt.Fprintf(os.Stderr, "SOMETIMES %s skipped (calibration, -kill=false) hits=%d min_hits=%d trials=%d\n", tally.Name, tally.Hits, tally.minHits(), tally.Trials)
 		}
 	}
+	noteStepSometimes(tallies, calibration)
 	unmet := unmetSometimes(tallies, calibration)
 	if len(unmet) > 0 {
 		for _, u := range unmet {

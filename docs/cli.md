@@ -16,6 +16,8 @@ The eight flags most trials need are on the [README](../README.md#cli). `fuss -h
 | `-strict-exit` | off | Exit `4` when every non-PASS trial is inconclusive. A correctness failure still exits `1`. Rejected with `-replay-bundle`, `-shrink-bundle`, or `-self-check` (exit `2`). |
 | `-no-known-bugs` | off | Do not match `known_bugs`. A trial that would have been a known failure stays a correctness failure. Rejected with `-replay-bundle`, `-shrink-bundle`, or `-self-check` (exit `2`). |
 | `-junit-xml` | | JUnit XML for GitHub Actions, GitLab, or Jenkins. Stdout and `-json` stay the same. The file is still written when fuss exits 1 or 4. |
+| `-step-summary` | | Append a Markdown run summary to this path. Empty is a no-op. `-` writes to stderr. Stdout and `-json` stay the same. A write error is logged and does not change the exit code. |
+| `-regressions` | | Run a pinned-seed regressions manifest after verifying `lock_files` SHA-256. May be combined only with `-json`, `-step-summary`, and `-strict-exit`. Any other explicit flag, including `-version`, exits `2`. |
 | `-self-check` | on | With no target, run the zombie and stranded controls. |
 | `-save-bundle` | | Record one seed. `-n` must be 1. |
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |

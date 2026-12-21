@@ -105,6 +105,22 @@ It does not replace a full-stack deterministic hypervisor like [Antithesis](http
 | Deterministic replay / shrinking | Multi-host histories in `history.edn` | Deterministic threads, clocks, and disk I/O | `--seed`, `-replay-bundle`, and `fuss shrink` replay and shrink the fault schedule. Target goroutines, clocks, and disk I/O stay non-deterministic |
 | CI speed | Multi-host jobs | Hypervisor jobs | GitHub Actions on a standard runner. `-self-check` is one command. `-jobs` runs seeds in parallel |
 
+## Fuss vs. Deterministic Hypervisors
+
+Fuss is a seeded, zero-root checker for unmodified binaries. Workers IO and Antithesis run the system inside a deterministic hypervisor. The table uses each product's published positioning as of December 2026.
+
+| | Fuss | Workers IO | Antithesis |
+| --- | --- | --- | --- |
+| License & Pricing | MIT, `$0`, on a laptop or standard GitHub Actions | Closed source. Professional is `$1,750/mo` billed annually or `$2,500/mo` monthly for managed cloud or BYOC; Enterprise is sales-led | Closed source. Teams is a published monthly plan; Enterprise is custom / sales-led |
+| Target Integration | Unmodified binaries, zero SDK | Python SDK (`flows`, `resources`, `promises`) plus a digital-twin model of the system | Containerized x86 system in the hypervisor; SDK assertions are optional |
+| Fault & Execution Model | Userspace FUSE power-cut (`crashfs`), TCP proxy, process signals. Target threads, clocks, and disk I/O stay non-deterministic | Deterministic hypervisor, virtual clocks, snapshot branching | Deterministic hypervisor, virtual clocks, snapshot branching |
+| Unsynced Parent-Dir Power-Cut | Built-in `crashfs` directory-sync tracking. Parent-directory `fsync` bugs found in OpenBao, VaultS3, and IceFireDB; Dagu `crashfs` `power_cut` scenarios drop unsynced directory entries | Hypervisor-level disk and crash models | Hypervisor-level storage and fault models |
+| Linearizability | Built-in Porcupine (`history.CheckPorcupine`) | User-authored checks | User-authored properties / SDK assertions |
+| Proof the Run Explored | `fault_action_fired`, `dropped_dir_ops`, exit `1` on `UNMET_SOMETIMES`, exit `3` (`CONTROL BROKEN`), `-step-summary` | Managed dashboards and run reports | Managed dashboards and reports |
+| Anti-Gaming & CI Regressions | `-regressions` pinned seeds with SHA-256 `lock_files` check locking, plus `-replay-bundle` | `workersio/skills`, handoff bundles, and deterministic seeds | Deterministic replay of hypervisor seeds |
+
+When to choose a deterministic hypervisor instead: pick Workers IO or Antithesis when you need thread-interleaving determinism, virtualized clock skew, massive VM snapshot branching, or syscall-level injection. Fuss replays the fault schedule from `--seed`; it does not freeze the target's goroutines, clocks, or disk I/O.
+
 ## Trophy case
 
 The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. Seeds, ack counts, and the rest of the matrix, including netsy, Oxia, and t4, are in [docs/benchmarks.md](docs/benchmarks.md). Release notes are in [CHANGELOG.md](CHANGELOG.md).
@@ -115,6 +131,8 @@ The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com
 | [Liftbridge](https://github.com/liftbridge-io/liftbridge) `master` (`f11b4395`), [liftbridge#570](https://github.com/liftbridge-io/liftbridge/issues/570) | `FetchPartitionMetadata` / `Subscribe` expose a rolled-back high watermark after leader crash/restart (the same [#562](https://github.com/liftbridge-io/liftbridge/issues/562) `waitTermCommitted` gap, left open outside `GetCursor`). Scenario: [`liftbridge-partition.yaml`](examples/liftbridge/liftbridge-partition.yaml). |
 | [OpenBao v2.7.3](https://github.com/openbao/openbao) (`0439ef58`, unpatched on `main` `ea93649`), [openbao#4690](https://github.com/openbao/openbao/issues/4690) | Missing parent-directory `fsync` in Integrated Storage drops new Raft directories on `power_cut` (`dropped_files=0`, `dropped_dir_ops=5`/node) and triggers 10/10 split-brain under declarative `initialize`. Scenario: [`openbao-powercut-all.yaml`](examples/openbao/openbao-powercut-all.yaml). |
 | [IceFireDB 1.0.0-rc.1](https://github.com/IceFireDB/IceFireDB) (`55ef6acf`), [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082), fixed in [PR #1083](https://github.com/IceFireDB/IceFireDB/pull/1083) | Missing parent-directory `fsync` on Raft storage init (`NONLINEARIZABLE`, `dropped_dir_ops=9`). Fixed in `fb09fa23` by [@BlockCraftsman](https://github.com/BlockCraftsman): 10/10 `-replay-bundle` `PASS`, 5/5 single-node (`1,384` acks), 5/5 three-node power cuts (`510` acks). |
+| [Dagu v2.30.1](https://github.com/dagucloud/dagu) (`a072ca33`), [dagu#5168](https://github.com/dagucloud/dagu/issues/5168), fixed in [PR #5172](https://github.com/dagucloud/dagu/pull/5172) | Missing parent-directory `fsync` on new run, attempt, and queue directories drops acknowledged DAG runs on `power_cut` (`LOST_RUN`, 27 of 55 acked runs missing on seed-1 control). Fixed in `93590623` by [@pcbeingused33](https://github.com/pcbeingused33) and merged by [@yohamta0](https://github.com/yohamta0) (`MkdirAllDurable` plus parent-dir sync on initial `status.jsonl`): 10/10 `-replay-bundle` `PASS` on both scenarios (`-json` verdict, `missing=0`, `542` warm / `537` cold acks), and 5/5 fresh power cuts `PASS` each (`273` warm / `271` cold acks, `missing=0`, `failed=2` per run). Post-fix cuts still drop 362–473 directory ops and `dropped_bytes=261`. `fault_during_inflight` was unmet on both unpatched controls, warm replay 8, and fresh warm seed 1, so those four runs exited 1 while the `-json` verdicts stayed `LOST_RUN` (unpatched) and `PASS` (fixed). Scenarios: [`dagu-powercut-warm.yaml`](examples/dagu/dagu-powercut-warm.yaml), [`dagu-powercut.yaml`](examples/dagu/dagu-powercut.yaml). |
+| [VaultS3](https://github.com/Kodiqa-Solutions/VaultS3) (`1794fa5c`), [VaultS3#66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66), fixed in [v5.0.18](https://github.com/Kodiqa-Solutions/VaultS3/releases/tag/v5.0.18) | Missing parent-directory `fsync` on a newly created `metadata_dir` (`dropped_dir_ops=2`, drops `vaults3.db`) and on bucket/parent folders under `data_dir` (`dropped_dir_ops=45`, GET returns 404 `NoSuchKey`) drops HTTP 200 writes on `power_cut` (`LOST WRITE`, `dropped_dir_ops=47` combined). Fixed in `043273d3` by [@eniz1806](https://github.com/eniz1806) (syncs new parent, bucket, and metadata directories before returning 200): 10/10 `-replay-bundle` `PASS` on all three scenarios (`-json` verdict), and 5/5 fresh power cuts `PASS` each (`788`, `788`, and `790` acks, `dropped_dir_ops=0`). Scenarios: [`vaults3-powercut.yaml`](examples/vaults3/vaults3-powercut.yaml), [`vaults3-ab-meta.yaml`](examples/vaults3/vaults3-ab-meta.yaml), [`vaults3-ab-data.yaml`](examples/vaults3/vaults3-ab-data.yaml). |
 | [dagucloud/dagu#3295](https://github.com/dagucloud/dagu/pull/3295) | Admission rollback and leftover run-lock handling. The PR adds a rollback guard on acknowledged admissions, skips the run lock when an admission is already acknowledged, and updates retry messaging for leftover locks. |
 | [nats-server](https://github.com/nats-io/nats-server) [v2.15.3](https://github.com/nats-io/nats-server) | [nats-server#7564](https://github.com/nats-io/nats-server/issues/7564): `power_cut` `scope: all` reproduced the known 2-minute `sync_interval` (3/3 `NONLINEARIZABLE`). [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557): default `AllowDirect` histories went `NONLINEARIZABLE` on seeds 3 and 5. |
 
@@ -330,7 +348,33 @@ fuss -target-config=my.yaml -target=./my-server -seed=1 -n=10 -json
 Do not write into the target's data dir. Fuss does not. The demo server is
 `examples/toykv/README.md`.
 
+GitHub Actions can append the same run summary with `-step-summary="$GITHUB_STEP_SUMMARY"`. The flag never writes to stdout.
+
 ## In CI
+
+A GitHub Actions step can keep stdout machine-readable, save failing bundles, and append the Markdown summary:
+
+```yaml
+    - run: fuss -target-config path/to/your.yaml -target ./your-binary -seed 1 -n 10 -json -save-failed-bundle bundles -step-summary="$GITHUB_STEP_SUMMARY"
+```
+
+Pin known seeds in `regressions.yaml`. `expected_verdict` is the verbatim `-json` verdict (`PASS`, `LOST WRITE`, …). `lock_files` SHA-256 values are checked before any seed; a tampered locked file exits `3` and runs no seeds.
+
+```yaml
+version: 1
+entries:
+  - id: toykv-fsync-seed-1
+    scenario: examples/toykv/toykv-fsync.yaml
+    seed: 1
+    expected_verdict: PASS
+    lock_files:
+      - path: examples/toykv/toykv-fsync.yaml
+        sha256: "75b3c7e3605632ee69ab6434d78e924219966e5d0e474e69bebc825aeea349d6"
+```
+
+```bash
+fuss -regressions=regressions.yaml -json -step-summary="$GITHUB_STEP_SUMMARY"
+```
 
 Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v1.2.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
 

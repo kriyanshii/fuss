@@ -1,0 +1,59 @@
+### Fuss: FAIL — `many.yaml`
+
+| Verdict | Exit | Trials (`PASS / FAIL / INC`) | Failing verdicts | `fault_action_fired` | `dropped_dir_ops` | Duration |
+|---|---:|---|---|---:|---:|---:|
+| **FAIL** | `1` | `0 / 12 / 0` | `12 x LOST WRITE` | `12` (`12/12` trials) | `n/a` | `0ms` |
+
+#### Non-PASS seeds (12)
+
+| Seed | Verdict | Label | Faults Fired | Dropped Dir Ops | Detail |
+|---:|---|---|---:|---:|---|
+| `1` | `LOST WRITE` | `after_kill` | `1` | `n/a` | `` |
+| `2` | `LOST WRITE` | `after_kill` | `1` | `n/a` | `` |
+| `3` | `LOST WRITE` | `after_kill` | `1` | `n/a` | `` |
+| `4` | `LOST WRITE` | `after_kill` | `1` | `n/a` | `` |
+| `5` | `LOST WRITE` | `after_kill` | `1` | `n/a` | `` |
+| `6` | `LOST WRITE` | `after_kill` | `1` | `n/a` | `` |
+| `7` | `LOST WRITE` | `after_kill` | `1` | `n/a` | `` |
+| `8` | `LOST WRITE` | `after_kill` | `1` | `n/a` | `` |
+| `9` | `LOST WRITE` | `after_kill` | `1` | `n/a` | `` |
+| `10` | `LOST WRITE` | `after_kill` | `1` | `n/a` | `` |
+
+… and 2 more; inspect -json report
+
+<details>
+<summary>Copy-paste replay commands (12 non-PASS seeds)</summary>
+
+```bash
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='many.yaml' -seed=1 -n=1 -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='many.yaml' -seed=2 -n=1 -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='many.yaml' -seed=3 -n=1 -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='many.yaml' -seed=4 -n=1 -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='many.yaml' -seed=5 -n=1 -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='many.yaml' -seed=6 -n=1 -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='many.yaml' -seed=7 -n=1 -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='many.yaml' -seed=8 -n=1 -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='many.yaml' -seed=9 -n=1 -json
+
+# Single-seed rerun (10/10 reproducibility check)
+./fuss -target-config='many.yaml' -seed=10 -n=1 -json
+
+```
+</details>

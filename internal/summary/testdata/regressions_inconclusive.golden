@@ -1,0 +1,18 @@
+### Fuss: INCONCLUSIVE (strict-exit) — `regressions.yaml`
+
+| Status | Exit | Matched | `fault_action_fired` | `dropped_dir_ops` |
+|---|---:|---|---:|---:|
+| **INCONCLUSIVE (strict-exit)** | `4` | `0 / 1` | `0` | `n/a` |
+
+| ID | Seed | Expected | Actual | Status | Faults Fired | Dropped Dir Ops | Detail |
+|---|---:|---|---|---|---:|---:|---|
+| `incon-1` | `1` | `PASS` | `UNAVAILABLE` | `MISMATCH` | `0` | `n/a` | `eventually_available` |
+
+<details>
+<summary>Copy-paste rerun commands (1 mismatched entries)</summary>
+
+```bash
+./fuss -target-config='incon.yaml' -seed=1 -n=1 -json
+
+```
+</details>

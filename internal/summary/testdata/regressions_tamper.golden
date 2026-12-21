@@ -1,0 +1,6 @@
+### Fuss: CONTROL BROKEN — `regressions.yaml`
+
+> [!CAUTION]
+> **Exit `3` — `CONTROL BROKEN: Fuss cannot be trusted; no seeds run`.**
+> Zero seeds ran because lock_files SHA-256 verification failed:
+> - `pass.yaml`: expected `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa`, actual `bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb`

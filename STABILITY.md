@@ -14,19 +14,19 @@ Accepted keys are the `yaml` struct tags in `internal/engine/yaml_config.go` at 
 
 | Code | When |
 | --- | --- |
-| 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict and check reason. A live sweep whose every non-`PASS` trial matched `known_bugs` also exits `0`. |
-| 1 | A trial is not `PASS` and did not match `known_bugs`, a `sometimes` check is unmet, or a replay does not match. With `-strict-exit`, code 1 is an unmatched correctness failure (or an unmet `sometimes` check, or a replay mismatch). |
-| 2 | The scenario, flags, bundle, or environment cannot be loaded. No verdict was produced. |
-| 3 | A control is broken. No seeds were run. |
-| 4 | `-strict-exit` only. At least one inconclusive trial and no correctness failure. Without the flag, that run exits `1`. |
+| 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict and check reason. A live sweep whose every non-`PASS` trial matched `known_bugs` also exits `0`. `-regressions` exits `0` when every lock matches and every entry matches its expected verdict. |
+| 1 | A trial is not `PASS` and did not match `known_bugs`, a `sometimes` check is unmet, or a replay does not match. With `-strict-exit`, code 1 is an unmatched correctness failure (or an unmet `sometimes` check, or a replay mismatch). `-regressions` exits `1` on a verdict or label mismatch, or on `UNMET_SOMETIMES` for a `PASS`-expected entry. |
+| 2 | The scenario, flags, bundle, manifest, or environment cannot be loaded. No verdict was produced. |
+| 3 | A control is broken, or `-regressions` found a `lock_files` SHA-256 mismatch. No seeds were run. |
+| 4 | `-strict-exit` only. At least one inconclusive trial and no correctness failure. Without the flag, that run exits `1`. `-regressions -strict-exit` uses the same split for pinned entries. |
 | 130 | `SIGINT` (`128+2`) after topologies and FUSE mounts are torn down. |
 | 143 | `SIGTERM` (`128+15`) after the same cleanup. |
 
-Without `-strict-exit`, codes `0`, `1`, `2`, `3`, `130`, and `143` match v1.1.2. 130 and 143 replace the trial code. Shrink uses those six codes. Exit `4` is only a live sweep with `-strict-exit`.
+Without `-strict-exit`, codes `0`, `1`, `2`, `3`, `130`, and `143` match v1.1.2. 130 and 143 replace the trial code. Shrink uses those six codes. Exit `4` is only a live sweep or `-regressions` run with `-strict-exit`.
 
 ## `-json`
 
-Stdout is one JSON object per line. Human text, including a non-PASS `summary.txt`, stays on stderr.
+Stdout is one JSON object per line. Human text, including a non-PASS `summary.txt`, stays on stderr. `-regressions -json` writes one compact object with `"mode": "regressions"` instead of the sweep `trial` / `summary` lines.
 
 `control`: `type`, `name`, `ok`. `seed` when the control is per-seed. `error` when `ok` is false.
 
@@ -77,6 +77,18 @@ Exit classification precedence for `exec_op`:
 
 - Trimmed, whitespace-collapsed `stderr` (bounded to 512 bytes) from non-`ok` `exec_op` calls is recorded in the optional `error` field of `history.jsonl` (and carried into `triage.json` `op_excerpt`). Exit `120` is a normal workload `info` outcome, never a harness error.
 - **Backwards compatibility:** Adapters that do not opt in to exit `120` continue to work identically—exiting `0` for `ok`, any other non-zero exit for `fail`, or blocking until `workload.timeout` to record `info` on mutating ops.
+
+## `-step-summary` (additive)
+
+`-step-summary <path>` appends a GitHub-flavored Markdown run summary to `<path>`. An empty path (`""`) leaves the flag off, so `-step-summary="$GITHUB_STEP_SUMMARY"` is a no-op in a local shell. `"-"` writes the Markdown to stderr. A file path appends with mode `0644`. The summary is never written to stdout, so `-json` stays one JSON object per line and exit codes `0`–`4` stay unchanged. The summary is written for exits `0`, `1`, `3`, and `4`. A write error prints one warning on stderr and leaves the trial exit code unchanged.
+
+## `-regressions` (additive)
+
+`-regressions PATH` loads a `version: 1` YAML manifest and runs each entry's pinned `(scenario, seed)` once. `flag.Visit` allows only `-regressions`, `-json`, `-step-summary`, and `-strict-exit`. Any other explicitly passed flag, including `-target-config`, `-adapter`, `-replay-bundle`, `-self-check`, `-seed`, `-n`, and `-save-failed-bundle`, exits `2`. Default flag values are ignored.
+
+Paths in the manifest resolve relative to the manifest directory. Each entry must lock its own scenario file. Before any control or seed runs, Fuss hashes every unique `lock_files` path. A digest mismatch prints the path, expected SHA-256, and actual SHA-256, prints `CONTROL BROKEN: Fuss cannot be trusted; no seeds run`, and exits `3` with zero controls and zero seeds. After the locks match, Fuss runs each unique scenario's existing control checks once, in manifest order. A broken control exits `3` with zero regression seeds.
+
+`-json` writes one compact object: `mode` (`regressions`), `manifest`, `exit_code`, `locks_verified`, optional `control_error`, and `entries`. Each entry keeps the verbatim trial verdict. An entry matches when `actual_verdict` equals `expected_verdict`, `expected_label` is empty or equals the trial label, and a `PASS`-expected trial has no `UNMET_SOMETIMES`. Exit `0` means every lock matched and every entry matched. Exit `1` is a correctness mismatch or `UNMET_SOMETIMES` on a `PASS`-expected entry. Exit `4` is `-strict-exit` with only inconclusive mismatches. Exit `2` writes the setup error to stderr and nothing to stdout. `-step-summary` records the same exit, including a `> [!CAUTION]` block on a lock mismatch.
 
 ## `-junit-xml` (additive, v1.1.0)
 

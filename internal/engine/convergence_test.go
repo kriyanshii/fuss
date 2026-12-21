@@ -193,11 +193,26 @@ func TestConvergenceCLIExitCodesAndReplay(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("replay exit %d stderr %s stdout %s", code, stdout, stderr)
 	}
-	for i := 0; i < 3; i++ {
-		code, stdout, stderr = callCLI(t, "-replay-bundle", saved)
-		if code != 0 {
-			t.Fatalf("replay %d exit %d stderr %s stdout %s", i+1, code, stdout, stderr)
-		}
+	code, stdout, stderr = callCLI(t, "-replay-bundle", saved, "-repeat", "3", "-json")
+	if code != 0 {
+		t.Fatalf("repeat replay exit %d stderr %s stdout %s", code, stdout, stderr)
+	}
+	sum := repeatSummary(t, stdout)
+	if sum["repro_hits"] != float64(3) || sum["repro_attempts"] != float64(3) || sum["repro_rate"] != "3/3" {
+		t.Fatalf("repeat summary %+v", sum)
+	}
+	want, err := loadReplayBundle(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want.Verdict != verdictReplicaDivergence {
+		t.Fatalf("saved verdict %s", want.Verdict)
+	}
+	if err := replayMatches(want, replayFacts{Verdict: verdictConvergenceTimeout, CheckReason: convergenceTimeoutReason, HasNemesis: true}, false); err == nil {
+		t.Fatal("CONVERGENCE TIMEOUT must not match a saved REPLICA DIVERGENCE bundle")
+	}
+	if err := replayMatches(want, replayFacts{Verdict: verdictReplicaDivergence, CheckReason: want.CheckReason, HasNemesis: true, HasConvergence: true, Convergence: ConvergenceReport{AgreeingGroups: 1}}, false); err == nil {
+		t.Fatal("agreeing_groups < 2 must not match a saved REPLICA DIVERGENCE bundle")
 	}
 
 	timeoutScenario := writeYAML(t, convergenceYAML(`

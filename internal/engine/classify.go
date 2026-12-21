@@ -89,6 +89,11 @@ func ClassifyTrial(f TrialFacts) TrialClass {
 	switch f.Verdict {
 	case "", "UNKNOWN", "UNAVAILABLE", "porcupine_timeout":
 		return ClassInconclusive
+	case "CONVERGENCE TIMEOUT":
+		if f.Reason == "convergence_timeout_fail" {
+			return ClassCorrectnessFail
+		}
+		return ClassInconclusive
 	default:
 		return ClassCorrectnessFail
 	}

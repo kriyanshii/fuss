@@ -476,13 +476,14 @@ func nemesisActionFired(ev NemesisEvent) bool {
 }
 
 // runCommandInjectSucceeded is true when a run_command inject (or a legacy
-// event with no phase) exited 0 without timing out. Heal phases and failed
-// or timed-out injects are vacuous for SOMETIMES fault_action_fired.
+// event with no phase) exited with a code in expect_exit (default [0])
+// without timing out. Heal phases and failed or timed-out injects are
+// vacuous for SOMETIMES fault_action_fired.
 func runCommandInjectSucceeded(ev NemesisEvent) bool {
 	if ev.Phase != "" && ev.Phase != "inject" {
 		return false
 	}
-	return ev.ExitCode != nil && *ev.ExitCode == 0 && !ev.TimedOut
+	return ev.ExitCode != nil && exitExpected(*ev.ExitCode, ev.ExpectExit) && !ev.TimedOut
 }
 
 func infoOpsObserved(ops []history.OpRecord) bool {
@@ -497,6 +498,9 @@ func infoOpsObserved(ops []history.OpRecord) bool {
 func faultActionFired(events []NemesisEvent, action string) bool {
 	for _, ev := range events {
 		if ev.Action == action && nemesisActionFired(ev) {
+			return true
+		}
+		if action != "run_command" && ev.Action == "run_command" && ev.Name == action && nemesisActionFired(ev) {
 			return true
 		}
 	}
@@ -525,11 +529,11 @@ func verdictRank(v string) int {
 		return 5
 	case "LOST WRITE":
 		return 4
-	case "FAIL":
+	case "FAIL", "REPLICA DIVERGENCE":
 		return 3
 	case "UNAVAILABLE":
 		return 2
-	case "UNKNOWN":
+	case "UNKNOWN", "CONVERGENCE TIMEOUT":
 		return 1
 	default:
 		return 0

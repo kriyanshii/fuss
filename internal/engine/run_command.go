@@ -107,13 +107,97 @@ type runCommandResult struct {
 }
 
 func (r runCommandResult) failed() bool {
+	return r.failedExpect(nil)
+}
+
+func (r runCommandResult) failedExpect(expect []int) bool {
 	if r.NotFound || r.TimedOut {
 		return true
 	}
 	if !r.Started {
 		return r.Err != nil
 	}
-	return r.ExitCode != 0
+	return !exitExpected(r.ExitCode, expect)
+}
+
+func defaultExpectExit() []int { return []int{0} }
+
+func cloneExpectExit(in []int) []int {
+	if len(in) == 0 {
+		return defaultExpectExit()
+	}
+	return append([]int(nil), in...)
+}
+
+func exitExpected(code int, expect []int) bool {
+	if len(expect) == 0 {
+		expect = defaultExpectExit()
+	}
+	for _, want := range expect {
+		if code == want {
+			return true
+		}
+	}
+	return false
+}
+
+func validateExpectExit(path string, a *yamlNemesisAction) error {
+	if a.ExpectExit == nil {
+		a.expectExit = defaultExpectExit()
+		return nil
+	}
+	if len(a.ExpectExit) == 0 {
+		return fmt.Errorf("target-config %s: run_command expect_exit is empty", path)
+	}
+	seen := map[int]bool{}
+	out := make([]int, 0, len(a.ExpectExit))
+	for _, code := range a.ExpectExit {
+		if code < 0 || code > 255 {
+			return fmt.Errorf("target-config %s: run_command expect_exit %d is outside 0-255", path, code)
+		}
+		if seen[code] {
+			continue
+		}
+		seen[code] = true
+		out = append(out, code)
+	}
+	a.expectExit = out
+	return nil
+}
+
+type commandTally struct {
+	Attempted int `json:"attempted"`
+	Landed    int `json:"landed"`
+	TimedOut  int `json:"timed_out"`
+}
+
+func tallyRunCommands(events []NemesisEvent) map[string]commandTally {
+	var out map[string]commandTally
+	for _, ev := range events {
+		if ev.Action != "run_command" {
+			continue
+		}
+		if ev.Phase != "" && ev.Phase != "inject" {
+			continue
+		}
+		name := ev.Name
+		if name == "" {
+			name = "run_command"
+		}
+		if out == nil {
+			out = map[string]commandTally{}
+		}
+		tally := out[name]
+		tally.Attempted++
+		if ev.TimedOut {
+			tally.TimedOut++
+		}
+		if runCommandInjectSucceeded(ev) {
+			tally.Landed++
+		}
+		out[name] = tally
+	}
+	return out
 }
 
 // buildFussCommandEnv inherits base (os.Environ when nil) and sets the FUSS_*
@@ -371,6 +455,9 @@ func normalizeRunAction(action *yamlNemesisAction) {
 	if action.cmdTimeout <= 0 {
 		action.cmdTimeout = runCommandDefaultTimeout
 	}
+	if len(action.expectExit) == 0 {
+		action.expectExit = cloneExpectExit(action.ExpectExit)
+	}
 }
 
 func (y *YAMLAdapter) execRunPhase(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, target int, phase, pair string, origin time.Time) string {
@@ -405,7 +492,7 @@ func (y *YAMLAdapter) execRunPhase(t *BaseTrial, rt *topologyRuntime, action yam
 		}
 		return runCommandNotFound + ": " + bin
 	}
-	if action.OnError == "fail_trial" && res.failed() {
+	if action.OnError == "fail_trial" && res.failedExpect(action.expectExit) {
 		if res.TimedOut {
 			return runCommandFailed + ": " + phase + " timed out"
 		}
@@ -424,6 +511,7 @@ func (y *YAMLAdapter) recordRunEvent(rt *topologyRuntime, origin time.Time, acti
 		HealCmd:    cloneArgs(action.HealCmd),
 		TimeoutMS:  action.cmdTimeout.Milliseconds(),
 		OnError:    action.OnError,
+		ExpectExit: cloneExpectExit(action.expectExit),
 		DurationMS: res.Duration.Milliseconds(),
 		TimedOut:   res.TimedOut,
 		StdoutTail: res.Stdout,
@@ -438,6 +526,9 @@ func (y *YAMLAdapter) recordRunEvent(rt *topologyRuntime, origin time.Time, acti
 	}
 	if res.Started {
 		ev.ExitCode = intPtr(res.ExitCode)
+	}
+	if phase == "" || phase == "inject" {
+		ev.Landed = runCommandInjectSucceeded(ev)
 	}
 	if target >= 0 {
 		ev.TargetNodeID = rt.nodeID(target)
@@ -640,8 +731,10 @@ func actionFromRunEventFor(ev NemesisEvent, topo yamlTopology) (yamlNemesisActio
 		Cmd:        cloneArgs(ev.Cmd),
 		HealCmd:    cloneArgs(ev.HealCmd),
 		OnError:    ev.OnError,
+		ExpectExit: cloneExpectExit(ev.ExpectExit),
 		Target:     "none",
 		cmdTimeout: runCommandDefaultTimeout,
+		expectExit: cloneExpectExit(ev.ExpectExit),
 	}
 	if ev.TimeoutMS > 0 {
 		action.cmdTimeout = time.Duration(ev.TimeoutMS) * time.Millisecond

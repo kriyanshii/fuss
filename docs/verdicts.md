@@ -11,6 +11,8 @@ Read the `verdict` on each `type: "trial"` JSON line. It describes one seed unde
 | `LOST WRITE` | A definitive read-back found an acknowledged value missing or replaced by an unexplained value. For the core `set` check, an indeterminate write that could explain the observed value is allowed. |
 | `UNAVAILABLE` | Operations called during the post-recovery quiet window missed an `eventually_available` threshold. `n` requires consecutive successes, and `min_ok` requires a total number of successes. Each positive threshold must pass. The diagnostic reports the longest streak and the total successes. |
 | `FAIL` | The scenario check failed without a more specific verdict, or a YAML rule selected `FAIL`. |
+| `REPLICA DIVERGENCE` | After `heal_all`, at least two reachable replicas returned different `check.convergence` digests for the full timeout. |
+| `CONVERGENCE TIMEOUT` | After `heal_all`, `check.convergence` did not observe `settle_reads` matching snapshots before `timeout`. Default `on_timeout: inconclusive` classifies this as inconclusive. `on_timeout: fail` classifies it as a correctness failure. |
 | `UNKNOWN` | The trial could not establish a result. Common causes include an unverified fault, an inconclusive read-back, and a checker timeout. |
 
 ## Bank reasons
@@ -47,7 +49,7 @@ The engine also uses the reason codes below internally. For a command-based chec
 
 When declared properties disagree, Fuss selects the highest-ranked failing verdict.
 
-`NONLINEARIZABLE` > `LOST WRITE` > `FAIL` > `UNAVAILABLE` > `UNKNOWN`
+`NONLINEARIZABLE` > `LOST WRITE` > `FAIL` / `REPLICA DIVERGENCE` > `UNAVAILABLE` > `UNKNOWN` / `CONVERGENCE TIMEOUT`
 
 A property verdict at `FAIL` or above overrides a base `UNAVAILABLE` or `UNKNOWN`, including `nodes_not_ready`. Any other non-`PASS` base verdict stays. A YAML rule list uses the first matching rule.
 

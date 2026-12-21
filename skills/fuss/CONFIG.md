@@ -816,6 +816,36 @@ classifies as `FAIL` (`CorrectnessFail`) with the first failed invariant's
 `reason_regex`). `sometimes` records aggregate across live trials (`min_hits:
 1`). Saved bundles include `invariants.json`.
 
+### Replica convergence (`check.convergence`)
+
+Presence of `check.convergence.cmd` enables a post-`heal_all` digest poll.
+`check.kind` stays `""` or `invariants`. The poll runs beside the primary
+checker. `REPLICA DIVERGENCE` replaces `PASS`, `UNAVAILABLE`, and `UNKNOWN`.
+A primary `NONLINEARIZABLE`, `LOST WRITE`, or `FAIL` stays.
+
+If `check.convergence` is present and `cmd` is empty, load fails with exit `2`.
+
+**`check.convergence.cmd`** (argv, required to enable). Expanded with the same
+`${id}`, `${addr}`, `${data_dir}`, and related topology placeholders as node
+start. The child also receives `FUSS_TARGET_*` for that node. Fuss execs argv
+directly.
+
+**`check.convergence.timeout`** (duration, required). Maximum wait after heal.
+
+**`check.convergence.poll_interval`** (duration, default `500ms`).
+
+**`check.convergence.settle_reads`** (int, default `2`). Consecutive identical
+cluster-wide snapshots required.
+
+**`check.convergence.normalize`** (`none`, `trim`, `sort_lines`, `sha256`;
+default `trim`).
+
+**`check.convergence.allow_empty`** (bool, default `false`). Empty stdout on
+every node is a probe failure, not a match.
+
+**`check.convergence.on_timeout`** (`inconclusive` default, or `fail`).
+Unreachable replicas or a missed settle window yield `CONVERGENCE TIMEOUT`.
+
 ### Ack check
 
 **`check.for_each`** (string, default: empty). Empty and `ack` walk each ack

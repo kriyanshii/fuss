@@ -99,6 +99,47 @@ func TestRenderMarkdownGoldens(t *testing.T) {
 			},
 		},
 		{
+			name: "regressions_pass",
+			report: Report{
+				Mode: "regressions", Manifest: "regressions.yaml", ExitCode: 0,
+				LocksVerified: true, MatchedCount: 2, TotalCount: 2,
+				Entries: []RegressionEntry{
+					{ID: "pass-1", Scenario: "pass.yaml", Seed: 1, ExpectedVerdict: "PASS", ActualVerdict: "PASS", Status: "MATCH", Matched: true},
+					{ID: "lost-1", Scenario: "lost.yaml", Seed: 1, ExpectedVerdict: "LOST WRITE", ActualVerdict: "LOST WRITE", Status: "MATCH", Matched: true},
+				},
+			},
+		},
+		{
+			name: "regressions_fail",
+			report: Report{
+				Mode: "regressions", Manifest: "regressions.yaml", ExitCode: 1,
+				LocksVerified: true, MatchedCount: 0, TotalCount: 1, FaultsFired: 1,
+				Entries: []RegressionEntry{
+					{ID: "lost-as-pass", Scenario: "lost.yaml", Seed: 1, ExpectedVerdict: "PASS", ActualVerdict: "LOST WRITE", Status: "MISMATCH", FaultActionFired: 1, Detail: "acked key missing"},
+				},
+			},
+		},
+		{
+			name: "regressions_tamper",
+			report: Report{
+				Mode: "regressions", Manifest: "regressions.yaml", ExitCode: 3,
+				Tampered: []TamperFile{{
+					Path: "pass.yaml", Expected: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+					Actual: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				}},
+			},
+		},
+		{
+			name: "regressions_inconclusive",
+			report: Report{
+				Mode: "regressions", Manifest: "regressions.yaml", ExitCode: 4, StrictExit: true,
+				LocksVerified: true, MatchedCount: 0, TotalCount: 1,
+				Entries: []RegressionEntry{
+					{ID: "incon-1", Scenario: "incon.yaml", Seed: 1, ExpectedVerdict: "PASS", ActualVerdict: "UNAVAILABLE", Status: "MISMATCH", Detail: "eventually_available"},
+				},
+			},
+		},
+		{
 			name: "truncate_over_10_failing_seeds",
 			report: Report{
 				Scenario: "many.yaml", Mode: "sweep", ExitCode: 1, FailCount: 12,

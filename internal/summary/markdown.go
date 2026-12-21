@@ -18,7 +18,7 @@ const (
 // Report is the renderer input. Trial verdicts stay the raw -json strings.
 type Report struct {
 	Scenario      string
-	Mode          string // "sweep" or "replay"
+	Mode          string // "sweep", "replay", or "regressions"
 	ExitCode      int
 	StrictExit    bool
 	ControlError  string
@@ -33,6 +33,37 @@ type Report struct {
 	IncCount      int
 	Trials        []TrialSummary
 	Sometimes     []SometimesStat
+	Manifest      string
+	LocksVerified bool
+	Tampered      []TamperFile
+	MatchedCount  int
+	TotalCount    int
+	FaultsFired   int
+	DroppedDirOps *int
+	Entries       []RegressionEntry
+}
+
+// TamperFile is one lock_files digest mismatch.
+type TamperFile struct {
+	Path     string
+	Expected string
+	Actual   string
+}
+
+// RegressionEntry is one pinned manifest row.
+type RegressionEntry struct {
+	ID               string
+	Scenario         string
+	Seed             int64
+	ExpectedVerdict  string
+	ActualVerdict    string
+	ExpectedLabel    string
+	ActualLabel      string
+	Status           string
+	Matched          bool
+	FaultActionFired int
+	DroppedDirOps    *int
+	Detail           string
 }
 
 // TrialSummary is one seed. Verdict is the verbatim -json verdict.
@@ -61,10 +92,18 @@ func RenderMarkdown(r Report) string {
 	var b strings.Builder
 	status := statusBadge(r)
 	scenario := r.Scenario
+	if r.Mode == "regressions" && r.Manifest != "" {
+		scenario = r.Manifest
+	}
 	if scenario == "" {
 		scenario = "fuss"
 	}
 	fmt.Fprintf(&b, "### Fuss: %s — `%s`\n\n", status, escapeCell(scenario))
+
+	if r.Mode == "regressions" {
+		writeRegressions(&b, r)
+		return capMarkdown(b.String())
+	}
 
 	if r.ExitCode == 3 {
 		b.WriteString("> [!CAUTION]\n")
@@ -122,6 +161,9 @@ func statusBadge(r Report) string {
 	case 3:
 		return "CONTROL BROKEN"
 	case 4:
+		if r.Mode == "regressions" {
+			return "INCONCLUSIVE (strict-exit)"
+		}
 		return "INCONCLUSIVE"
 	case 0:
 		if r.Mode == "replay" {
@@ -148,6 +190,79 @@ func unmetSometimes(stats []SometimesStat) bool {
 		}
 	}
 	return false
+}
+
+func writeRegressions(b *strings.Builder, r Report) {
+	if r.ExitCode == 3 {
+		b.WriteString("> [!CAUTION]\n")
+		b.WriteString("> **Exit `3` — `CONTROL BROKEN: Fuss cannot be trusted; no seeds run`.**\n")
+		if len(r.Tampered) > 0 {
+			b.WriteString("> Zero seeds ran because lock_files SHA-256 verification failed:\n")
+			for _, tamper := range r.Tampered {
+				fmt.Fprintf(b, "> - `%s`: expected `%s`, actual `%s`\n",
+					escapeCell(tamper.Path), escapeCell(tamper.Expected), escapeCell(tamper.Actual))
+			}
+			b.WriteByte('\n')
+			return
+		}
+		b.WriteString("> Zero trials were executed. Fix the failing control check before trusting any results from this scenario.\n\n")
+		if r.ControlError != "" {
+			fmt.Fprintf(b, "- **Control detail:** `%s`\n", escapeCell(r.ControlError))
+		}
+		return
+	}
+
+	drops := "`n/a`"
+	if r.DroppedDirOps != nil {
+		drops = fmt.Sprintf("`%d`", *r.DroppedDirOps)
+	}
+	fmt.Fprintf(b, "| Status | Exit | Matched | `fault_action_fired` | `dropped_dir_ops` |\n")
+	fmt.Fprintf(b, "|---|---:|---|---:|---:|\n")
+	fmt.Fprintf(b, "| **%s** | `%d` | `%d / %d` | `%d` | %s |\n\n",
+		statusBadge(r), r.ExitCode, r.MatchedCount, r.TotalCount, r.FaultsFired, drops)
+
+	if len(r.Entries) == 0 {
+		return
+	}
+	b.WriteString("| ID | Seed | Expected | Actual | Status | Faults Fired | Dropped Dir Ops | Detail |\n")
+	b.WriteString("|---|---:|---|---|---|---:|---:|---|\n")
+	limit := len(r.Entries)
+	if limit > maxFailingRows {
+		limit = maxFailingRows
+	}
+	for _, entry := range r.Entries[:limit] {
+		entryDrops := "n/a"
+		if entry.DroppedDirOps != nil {
+			entryDrops = fmt.Sprintf("%d", *entry.DroppedDirOps)
+		}
+		fmt.Fprintf(b, "| `%s` | `%d` | `%s` | `%s` | `%s` | `%d` | `%s` | `%s` |\n",
+			escapeCell(entry.ID), entry.Seed, escapeCell(entry.ExpectedVerdict), escapeCell(entry.ActualVerdict),
+			escapeCell(entry.Status), entry.FaultActionFired, entryDrops, escapeCell(entry.Detail))
+	}
+	if len(r.Entries) > maxFailingRows {
+		fmt.Fprintf(b, "\n… and %d more; inspect -json report\n", len(r.Entries)-maxFailingRows)
+	}
+	b.WriteByte('\n')
+
+	var mismatched []RegressionEntry
+	for _, entry := range r.Entries {
+		if !entry.Matched {
+			mismatched = append(mismatched, entry)
+		}
+	}
+	if len(mismatched) == 0 {
+		return
+	}
+	show := len(mismatched)
+	if show > maxFailingRows {
+		show = maxFailingRows
+	}
+	fmt.Fprintf(b, "<details>\n<summary>Copy-paste rerun commands (%d mismatched entries)</summary>\n\n", len(mismatched))
+	b.WriteString("```bash\n")
+	for _, entry := range mismatched[:show] {
+		fmt.Fprintf(b, "./fuss -target-config=%s -seed=%d -n=1 -json\n\n", shellQuote(entry.Scenario), entry.Seed)
+	}
+	b.WriteString("```\n</details>\n")
 }
 
 func writeReplayTable(b *strings.Builder, r Report) {

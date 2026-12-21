@@ -85,6 +85,7 @@ func mainCLI(args []string) int {
 	noKnownBugs := fs.Bool("no-known-bugs", false, "do not match known_bugs; a matching trial stays a correctness failure")
 	junitXML := fs.String("junit-xml", "", "write a JUnit XML report to this path; stdout and -json stay unchanged")
 	stepSummary := fs.String("step-summary", "", "append a Markdown run summary to this path; empty is a no-op; - writes to stderr")
+	regressionsPath := fs.String("regressions", "", "run a pinned-seed regressions manifest after verifying lock_files SHA-256")
 	target := fs.String("target", "", "path to the target binary to test; empty uses default from PATH")
 	replay := fs.Int("replay", 1, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
 	queuedOffset := fs.Int("queued-offset", 0, "accepted for older Dagu invocations; the built-in Dagu adapter has been removed")
@@ -108,6 +109,21 @@ func mainCLI(args []string) int {
 	if *showVersion {
 		fmt.Println(versionString())
 		return exitPass
+	}
+	if visitedFlag(fs, "regressions") {
+		var visited []string
+		fs.Visit(func(f *flag.Flag) {
+			visited = append(visited, f.Name)
+		})
+		if err := regressionsFlagConflict(visited); err != nil {
+			fmt.Fprintf(os.Stderr, "fuss: %s\n", err)
+			return exitSetup
+		}
+		if strings.TrimSpace(*regressionsPath) == "" {
+			fmt.Fprintln(os.Stderr, "fuss: -regressions requires a manifest path")
+			return exitSetup
+		}
+		return runRegressions(*regressionsPath, *jsonFlag, *strictExit)
 	}
 
 	if *jobs < 1 || *n < 0 {

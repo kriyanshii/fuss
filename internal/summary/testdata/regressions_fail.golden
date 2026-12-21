@@ -1,0 +1,18 @@
+### Fuss: FAIL — `regressions.yaml`
+
+| Status | Exit | Matched | `fault_action_fired` | `dropped_dir_ops` |
+|---|---:|---|---:|---:|
+| **FAIL** | `1` | `0 / 1` | `1` | `n/a` |
+
+| ID | Seed | Expected | Actual | Status | Faults Fired | Dropped Dir Ops | Detail |
+|---|---:|---|---|---|---:|---:|---|
+| `lost-as-pass` | `1` | `PASS` | `LOST WRITE` | `MISMATCH` | `1` | `n/a` | `acked key missing` |
+
+<details>
+<summary>Copy-paste rerun commands (1 mismatched entries)</summary>
+
+```bash
+./fuss -target-config='lost.yaml' -seed=1 -n=1 -json
+
+```
+</details>

@@ -27,6 +27,21 @@ type stepSummaryState struct {
 	inc           int
 	trials        []summary.TrialSummary
 	sometimes     []summary.SometimesStat
+	locksVerified bool
+	tampered      []summary.TamperFile
+	matched       int
+	total         int
+	faults        int
+	drops         *int
+	entries       []summary.RegressionEntry
+}
+
+type regressionStepResult struct {
+	matched int
+	total   int
+	faults  int
+	drops   *int
+	entries []summary.RegressionEntry
 }
 
 var stepRun stepSummaryState
@@ -101,6 +116,25 @@ func noteStepSometimes(tallies []propertyTally, calibration bool) {
 	}
 }
 
+func noteStepRegressions(locksVerified bool, controlError string, tampered []summary.TamperFile, result *regressionStepResult) {
+	if stepSummaryPath == "" {
+		return
+	}
+	stepRun.locksVerified = locksVerified
+	if controlError != "" {
+		stepRun.controlError = controlError
+	}
+	stepRun.tampered = tampered
+	if result == nil {
+		return
+	}
+	stepRun.matched = result.matched
+	stepRun.total = result.total
+	stepRun.faults = result.faults
+	stepRun.drops = result.drops
+	stepRun.entries = result.entries
+}
+
 func noteStepReplay(saved, replayed string, match bool) {
 	if stepSummaryPath == "" {
 		return
@@ -134,6 +168,14 @@ func finishStepSummary(code int, elapsed time.Duration) {
 		IncCount:      stepRun.inc,
 		Trials:        stepRun.trials,
 		Sometimes:     stepRun.sometimes,
+		Manifest:      stepRun.scenario,
+		LocksVerified: stepRun.locksVerified,
+		Tampered:      stepRun.tampered,
+		MatchedCount:  stepRun.matched,
+		TotalCount:    stepRun.total,
+		FaultsFired:   stepRun.faults,
+		DroppedDirOps: stepRun.drops,
+		Entries:       stepRun.entries,
 	}
 	if report.Mode == "" {
 		report.Mode = "sweep"

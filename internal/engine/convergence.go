@@ -211,17 +211,17 @@ func mergeConvergence(primary, conv CheckResult) CheckResult {
 		return primary
 	}
 	switch primary.Verdict {
-	case "NONLINEARIZABLE", "LOST WRITE", "FAIL", verdictReplicaDivergence:
+	case "NONLINEARIZABLE", "LOST WRITE", "FAIL", verdictReplicaDivergence, verdictIsolationViolation:
 		return primary
 	}
 	if conv.Verdict == verdictReplicaDivergence {
 		conv.Problems = append(conv.Problems, primary.Problems...)
 		return conv
 	}
-	if conv.Verdict == verdictConvergenceTimeout && primary.Verdict == "UNKNOWN" && conv.Reason != convergenceTimeoutFail {
+	if conv.Verdict == verdictConvergenceTimeout && (primary.Verdict == "UNKNOWN" || primary.Verdict == verdictIsolationUnknown) && conv.Reason != convergenceTimeoutFail {
 		return primary
 	}
-	if primary.Verdict == "" || primary.Verdict == "PASS" || primary.Verdict == "UNKNOWN" || primary.Verdict == "UNAVAILABLE" || primary.Verdict == verdictConvergenceTimeout {
+	if primary.Verdict == "" || primary.Verdict == "PASS" || primary.Verdict == "UNKNOWN" || primary.Verdict == "UNAVAILABLE" || primary.Verdict == verdictConvergenceTimeout || primary.Verdict == verdictIsolationUnknown {
 		if primary.Verdict != "" && primary.Verdict != "PASS" {
 			conv.Problems = append(conv.Problems, primary.Problems...)
 		}

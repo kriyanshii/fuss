@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/kriyanshii/fuss/history"
+	"github.com/kriyanshii/fuss/pkg/elle"
 )
 
 // bundleCLI is set from main. saveDir writes one bundle after a single seed.
@@ -59,6 +60,7 @@ type replayBundle struct {
 	KnownBug            string            `json:"known_bug,omitempty"`
 	KnownBugIssue       string            `json:"known_bug_issue,omitempty"`
 	Evidence            bundleEvidence    `json:"evidence,omitzero"`
+	ListAppendAnomalies []string          `json:"list_append_anomalies,omitempty"`
 }
 
 // bundleEvidence is the topology snapshot saved with a trial. Empty on
@@ -131,28 +133,32 @@ type bundleRead struct {
 }
 
 type replayFacts struct {
-	Verdict        string
-	Minimized      bool
-	NoKill         bool
-	CheckReason    string
-	KnownBug       string
-	KnownBugIssue  string
-	Ack            bundleAck
-	Cut            bundleCut
-	Read           bundleRead
-	Version        string
-	Checksum       string
-	RoleBinaries   map[string]string
-	Nemesis        []NemesisEvent
-	HasNemesis     bool
-	History        []history.OpRecord
-	HasHistory     bool
-	PorcupineHTML  []byte
-	FailureSummary string
-	Properties     []PropertyOutcome
-	Invariants     []InvariantResult
-	Convergence    ConvergenceReport
-	HasConvergence bool
+	Verdict             string
+	Minimized           bool
+	NoKill              bool
+	CheckReason         string
+	KnownBug            string
+	KnownBugIssue       string
+	Ack                 bundleAck
+	Cut                 bundleCut
+	Read                bundleRead
+	Version             string
+	Checksum            string
+	RoleBinaries        map[string]string
+	Nemesis             []NemesisEvent
+	HasNemesis          bool
+	History             []history.OpRecord
+	HasHistory          bool
+	PorcupineHTML       []byte
+	FailureSummary      string
+	Properties          []PropertyOutcome
+	Invariants          []InvariantResult
+	Convergence         ConvergenceReport
+	HasConvergence      bool
+	ListAppend          ListAppendReport
+	ListAppendHistory   []elle.Op
+	HasListAppend       bool
+	ListAppendAnomalies []string
 	// LogLines is the combined target.log, already split. writeTriage caps it.
 	LogLines     []string
 	LogTruncated bool
@@ -346,6 +352,12 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 			facts.Convergence = *result.convergence
 			facts.HasConvergence = true
 		}
+		if result.listAppend != nil {
+			facts.ListAppend = *result.listAppend
+			facts.ListAppendHistory = append([]elle.Op(nil), result.listAppend.History...)
+			facts.HasListAppend = true
+			facts.ListAppendAnomalies = append([]string(nil), result.listAppend.Kinds...)
+		}
 		facts.Topology = append([]TopologyNode(nil), result.topology...)
 		if len(result.roleBinaries) > 0 {
 			facts.RoleBinaries = make(map[string]string, len(result.roleBinaries))
@@ -510,16 +522,17 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 			N:        1,
 			Scenario: "scenario.yaml",
 		},
-		Ack:           facts.Ack,
-		Cut:           facts.Cut,
-		Read:          facts.Read,
-		Verdict:       facts.Verdict,
-		Minimized:     facts.Minimized,
-		NoKill:        facts.NoKill,
-		CheckReason:   facts.CheckReason,
-		KnownBug:      facts.KnownBug,
-		KnownBugIssue: facts.KnownBugIssue,
-		Evidence:      bundleEvidence{Topology: facts.Topology},
+		Ack:                 facts.Ack,
+		Cut:                 facts.Cut,
+		Read:                facts.Read,
+		Verdict:             facts.Verdict,
+		Minimized:           facts.Minimized,
+		NoKill:              facts.NoKill,
+		CheckReason:         facts.CheckReason,
+		KnownBug:            facts.KnownBug,
+		KnownBugIssue:       facts.KnownBugIssue,
+		Evidence:            bundleEvidence{Topology: facts.Topology},
+		ListAppendAnomalies: append([]string(nil), facts.ListAppendAnomalies...),
 	}
 	body, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
@@ -553,6 +566,9 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 		if err := os.WriteFile(filepath.Join(dir, "convergence.json"), body, 0o644); err != nil {
 			return err
 		}
+	}
+	if err := writeListAppendBundle(dir, facts); err != nil {
+		return err
 	}
 	if facts.FailureSummary != "" {
 		body := facts.FailureSummary
@@ -725,6 +741,9 @@ func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
 		if want.Verdict == verdictReplicaDivergence && (!got.HasConvergence || got.Convergence.AgreeingGroups < 2) {
 			return fmt.Errorf("replica divergence agreeing_groups %d, want >= 2", got.Convergence.AgreeingGroups)
 		}
+		if want.Verdict == verdictIsolationViolation && !overlappingAnomaly(want.ListAppendAnomalies, got.ListAppendAnomalies) {
+			return fmt.Errorf("isolation violation anomalies %v, bundle %v", got.ListAppendAnomalies, want.ListAppendAnomalies)
+		}
 		return nil
 	}
 	var problems []string
@@ -773,6 +792,9 @@ func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
 		}
 	} else if want.Verdict != "PASS" && got.CheckReason != want.CheckReason {
 		problems = append(problems, fmt.Sprintf("reason %s, bundle %s", got.CheckReason, want.CheckReason))
+	}
+	if want.Verdict == verdictIsolationViolation && !overlappingAnomaly(want.ListAppendAnomalies, got.ListAppendAnomalies) {
+		problems = append(problems, fmt.Sprintf("isolation violation anomalies %v, bundle %v", got.ListAppendAnomalies, want.ListAppendAnomalies))
 	}
 	if len(problems) == 0 {
 		return nil

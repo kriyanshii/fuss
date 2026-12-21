@@ -529,11 +529,11 @@ func verdictRank(v string) int {
 		return 5
 	case "LOST WRITE":
 		return 4
-	case "FAIL", "REPLICA DIVERGENCE":
+	case "FAIL", "REPLICA DIVERGENCE", verdictIsolationViolation:
 		return 3
 	case "UNAVAILABLE":
 		return 2
-	case "UNKNOWN", "CONVERGENCE TIMEOUT":
+	case "UNKNOWN", "CONVERGENCE TIMEOUT", verdictIsolationUnknown:
 		return 1
 	default:
 		return 0

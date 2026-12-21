@@ -192,6 +192,17 @@ func triageChecks(facts replayFacts) ([]triageCheck, []triageSometimes) {
 			sawTrialFailure = true
 		}
 	}
+	if facts.HasListAppend {
+		detail := listAppendMarkdown(facts.ListAppend.Proof, facts.ListAppend.NotModels)
+		if detail != "" {
+			failed = append(failed, triageCheck{
+				Name:   "list_append",
+				Kind:   "isolation",
+				Reason: boundBytes(detail, triageReasonMax),
+			})
+			sawTrialFailure = true
+		}
+	}
 	if !sawTrialFailure && facts.Verdict != "" {
 		reason := facts.CheckReason
 		if reason == "" {

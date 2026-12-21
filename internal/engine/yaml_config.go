@@ -476,6 +476,7 @@ type yamlCheck struct {
 	Eventually    *yamlEventuallyCheck `yaml:"eventually_available"`
 	AllNodesReady *yamlFlag            `yaml:"all_nodes_ready"`
 	Convergence   *yamlConvergence     `yaml:"convergence"`
+	ListAppend    *yamlListAppend      `yaml:"list_append"`
 	timeout       time.Duration
 }
 
@@ -806,6 +807,9 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 		return nil, err
 	}
 	if err := validateConvergence(path, &cfg); err != nil {
+		return nil, err
+	}
+	if err := validateListAppend(path, &cfg); err != nil {
 		return nil, err
 	}
 	if err := validateWorkload(path, &cfg); err != nil {

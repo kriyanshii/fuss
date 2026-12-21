@@ -1,0 +1,109 @@
+# Fuss
+
+> Deterministic fault-injection and durability testing for unmodified binaries on macOS, Linux, and GitHub Actions. No target SDK, no hypervisor, and no code instrumentation required. Includes FUSE power-cut and unsynced-parent-directory simulation (`crashfs`), TCP stream fault injection (`proxy`), and built-in Porcupine linearizability checking (`history`). YAML scenarios use `topology.roles` or `topology.nodes`.
+
+Fuss tests unmodified binaries against their documented guarantees using YAML scenarios, reproducible seeds, and saved failure bundles. Read [skills/fuss/SKILL.md](skills/fuss/SKILL.md), [skills/fuss/CONFIG.md](skills/fuss/CONFIG.md), and [STABILITY.md](STABILITY.md) before authoring probes or triaging failures.
+
+### Agent Verification Contract
+
+1. **Quote the doc promise first:** Cite the exact sentence and file or URL from the target's documentation before writing an invariant or calling a failure a bug. Undocumented behavior is not a contract break.
+2. **Prove the fault landed:** Verify fault telemetry (`fault_action_fired`, `dropped_dir_ops`, or observed fault windows) in the run output. A `PASS` where no fault intersected live work proves nothing.
+3. **Read verdicts only from `-json`:** Always run with `-json` and parse structured verdicts and invariant details directly. Never infer pass or fail from stdout prose or partial logs.
+4. **Never modify the target or weaken YAML checks:** Keep the target binary unmodified (matching `skills/fuss/SKILL.md` hard rule 1) and keep scenario YAMLs, invariant thresholds, and checker scripts frozen. Never relax tolerances, drop assertions, or skip seeds to force a `PASS`.
+5. **Prove 10/10 reproducibility before reporting:** Rerun `-target-config <file> -seed=N -n=1` ten times and require the same `verdict` and `label` on all ten runs (matching `skills/fuss/SKILL.md`). Save a bundle with `-save-failed-bundle` and verify `-replay-bundle` exits `0` (matching the saved failure verdict). Replaying an old failure bundle against a later fixed build and getting `PASS` is a verdict mismatch and exits `1`.
+
+### Exit Codes
+
+- `0`: Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict. A live sweep whose every non-`PASS` trial matched `known_bugs` also exits `0`.
+- `1`: A trial is not `PASS` and did not match `known_bugs`, a `sometimes` check is unmet (`UNMET_SOMETIMES`), or a replay does not match.
+- `2`: Setup or usage error. No verdict was produced.
+- `3`: A control is broken (`CONTROL BROKEN: Fuss cannot be trusted; no seeds run`). No seeds were run.
+- `4`: `-strict-exit` only. At least one inconclusive trial and no correctness failure.
+
+## Agent Workflows
+
+- [Fuss Agent Skill](skills/fuss/SKILL.md): Operating manual for coding agents building probes, checking invariants, and triaging failures against unmodified binaries.
+- [Fuss Config Reference](skills/fuss/CONFIG.md): Scenario YAML schema, fault actions, and check configuration reference.
+- [Promise Miner Script](promise-miner/mine_promises.py): Script for extracting testable durability, consistency, and concurrency promises from a target repository's docs.
+
+## Core Documentation & Examples
+
+- [Stability & Exit-Code Contract](STABILITY.md): v1.0.0 CLI flags, `-json` output contract, and exit-code guarantees.
+- [README](README.md): Architecture overview, installation, and five-minute quickstart.
+- [ToyKV Example](examples/toykv/README.md): Minimal Go key-value demo contrasting an unsynced durability bug (`toykv.yaml` -> `LOST WRITE`) against a synced fix (`toykv-fsync.yaml` -> `PASS`).
+- [Multi-Role Everyday Faults (Woodpecker)](examples/woodpecker/README.md): `topology.roles` with everyday `kill_node` and `cut_link` faults.
+- [CrashFS Durability (VaultS3)](examples/vaults3/README.md): Linux `crashfs` `power_cut` against an unmodified storage binary.
+
+## Playbook Reference
+
+Default to everyday faults before `crashfs`: `kill_node` (`SIGKILL`) and TCP-proxy `cut_link` (`mode: reset`, `blackhole`, or `degraded`) and `partition_halves`. Use Linux `crashfs` `power_cut` only when the target promises power-loss durability (`topology.crash_fs: true`). Give each service a named `topology.roles` entry and its own `binary:`. Set `sidecar: true` for helpers you do not partition. For non-KV systems, set `check.kind: invariants` with `always` safety checks and `sometimes` coverage checks. Search open and recently closed GitHub issues before filing.
+
+## Minimal Multi-Role + Invariants YAML
+
+`nemesis.duration` and `nemesis.interval` are required. Actions use `type`, and `cut_link` requires `mode` (`reset`, `blackhole`, or `degraded`). Two or more non-sidecar roles turn on peer proxies, which is what makes `${peer_proxy_to_server}` a real address.
+
+```yaml
+name: example-server-agent
+
+topology:
+  roles:
+    - name: dep
+      sidecar: true
+      binary: "${DEP_BIN}"
+      ports: { base: 0 }
+      start: ["${binary}", "-listen", "127.0.0.1:${port}", "-dir", "${dir}"]
+      ready: ["./scripts/ready-dep.sh", "127.0.0.1:${port}"]
+    - name: server
+      count: 1
+      binary: "${SERVER_BIN}"
+      ports: { base: 0, client_base: 0 }
+      start: ["${binary}", "-grpc", "127.0.0.1:${port}", "-http", "127.0.0.1:${client_port}", "-dep", "${addr_dep}"]
+      ready: ["./scripts/ready-http.sh", "127.0.0.1:${client_port}/healthz"]
+    - name: agent
+      count: 1
+      binary: "${AGENT_BIN}"
+      ports: { base: 0 }
+      start: ["${binary}", "-server", "${peer_proxy_to_server}"]
+      ready: ["./scripts/ready-agent.sh", "${dir}"]
+
+nemesis:
+  duration: 12s
+  interval: 3s
+  actions:
+    - type: kill_node
+      target: server
+    - type: cut_link
+      from: agent
+      to: server
+      mode: reset
+
+check:
+  kind: invariants
+  command: ["./scripts/check-invariants.sh", "${dir}"]
+```
+
+## Invariants Checker Contract (`check.kind: invariants`)
+
+One JSON object per line on stdout. Logs go to stderr. Fuss sets `FUSS_TRIAL_DIR`, `FUSS_DATA_DIR`, `FUSS_FAULT_EVENTS_PATH`, `FUSS_NODE_URLS`, `FUSS_ROLE_ADDRS`, `FUSS_SEED`, and `FUSS_IS_CONTROL`:
+
+```json
+{"name":"no_orphaned_workflows","kind":"always","passed":true,"detail":"20/20 reached terminal state"}
+{"name":"fault_hit_inflight_workflow","kind":"sometimes","passed":true,"detail":"fault fired during 3 active runs"}
+```
+
+## Essential CLI Commands
+
+```bash
+fuss -self-check
+fuss -target-config scenario.yaml -seed 1 -n 1 -strict-exit -json
+fuss -target-config scenario.yaml -seed 1 -n 5 -strict-exit -json -save-failed-bundle ./bundles/run
+fuss explain ./bundles/run/seed-1
+fuss -replay-bundle ./bundles/run/seed-1
+```
+
+## Guardrails
+
+- Never weaken invariants, stretch `nemesis.duration` into idle time, or add `known_bugs:` to force a pass.
+- Never hardcode `/tmp/` or `/Users/` paths. Use `${dir}` or a relative path.
+- Never skip `sometimes`, and never accept `cut_link` unless clients dialed `${peer_proxy_to_<id>}`.
+- Never file upstream without a pinned commit SHA, a `file:line` trace, and an open-and-closed issue dedup.

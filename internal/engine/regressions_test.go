@@ -112,6 +112,14 @@ entries:
 			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
 	})
+
+	t.Run("version refused", func(t *testing.T) {
+		manifest := writeRegressionFile(t, dir, "version.yaml", regressionManifest("pass-1", "pass.yaml", 1, "PASS", "", "pass.yaml", sum))
+		code, stdout, stderr := callCLI(t, "-regressions", manifest, "-version", "-json")
+		if code != exitSetup || stdout != "" || !strings.Contains(stderr, "-version") {
+			t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
 }
 
 func TestCLIRegressionsTamperExit3(t *testing.T) {

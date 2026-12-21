@@ -102,7 +102,7 @@ func RenderMarkdown(r Report) string {
 
 	if r.Mode == "regressions" {
 		writeRegressions(&b, r)
-		return capMarkdown(b.String())
+		return finishMarkdown(b.String())
 	}
 
 	if r.ExitCode == 3 {
@@ -112,13 +112,13 @@ func RenderMarkdown(r Report) string {
 		if r.ControlError != "" {
 			fmt.Fprintf(&b, "- **Control detail:** `%s`\n", escapeCell(r.ControlError))
 		}
-		return capMarkdown(b.String())
+		return finishMarkdown(b.String())
 	}
 
 	if r.Mode == "replay" {
 		writeReplayTable(&b, r)
 		writeZeroFaultWarning(&b, r)
-		return capMarkdown(b.String())
+		return finishMarkdown(b.String())
 	}
 
 	faults, faultTrials := faultTotals(r.Trials)
@@ -133,7 +133,11 @@ func RenderMarkdown(r Report) string {
 	writeZeroFaultWarning(&b, r)
 	writeSometimes(&b, r.Sometimes)
 	writeFailingSeeds(&b, r)
-	return capMarkdown(b.String())
+	return finishMarkdown(b.String())
+}
+
+func finishMarkdown(s string) string {
+	return strings.TrimRight(capMarkdown(s), "\n") + "\n"
 }
 
 // WriteMarkdown appends markdown to path. Empty path is a no-op. "-" writes
@@ -142,16 +146,23 @@ func WriteMarkdown(path, markdown string) error {
 	if path == "" {
 		return nil
 	}
-	payload := "\n" + strings.TrimRight(markdown, "\n") + "\n\n"
+	payload := strings.TrimRight(markdown, "\n") + "\n"
 	if path == "-" {
 		_, err := os.Stderr.WriteString(payload)
 		return err
+	}
+	needSep := false
+	if st, err := os.Stat(path); err == nil && st.Size() > 0 {
+		needSep = true
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
+	if needSep {
+		payload = "\n" + payload
+	}
 	_, err = f.WriteString(payload)
 	return err
 }
@@ -270,10 +281,19 @@ func writeReplayTable(b *strings.Builder, r Report) {
 	if r.ReplayMatch && r.ExitCode == 0 {
 		match = "match"
 	}
-	fmt.Fprintf(b, "| Saved verdict | Replayed verdict | Match | Exit | Command |\n")
-	fmt.Fprintf(b, "|---|---|---|---:|---|\n")
-	fmt.Fprintf(b, "| `%s` | `%s` | `%s` | `%d` | `fuss -replay-bundle %s -json` |\n",
-		escapeCell(r.SavedVerdict), escapeCell(r.ReplayVerdict), match, r.ExitCode, shellQuote(r.ReplayBundle))
+	fmt.Fprintf(b, "| Saved verdict | Replayed verdict | Match | Exit |\n")
+	fmt.Fprintf(b, "|---|---|---|---:|\n")
+	fmt.Fprintf(b, "| `%s` | `%s` | `%s` | `%d` |\n\n",
+		escapeCell(r.SavedVerdict), escapeCell(r.ReplayVerdict), match, r.ExitCode)
+	writeFencedBash(b, fmt.Sprintf("fuss -replay-bundle %s -json", shellQuote(r.ReplayBundle)))
+}
+
+func writeFencedBash(b *strings.Builder, body string) {
+	fence := "```"
+	if strings.Contains(body, "```") {
+		fence = "~~~~"
+	}
+	fmt.Fprintf(b, "%sbash\n%s\n%s\n", fence, body, fence)
 }
 
 func writeSometimes(b *strings.Builder, stats []SometimesStat) {
@@ -453,13 +473,40 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'"'"'`) + "'"
 }
 
+const markdownTruncationNotice = "\n\n… truncated at 64 KiB\n"
+
 func capMarkdown(s string) string {
 	if len(s) <= maxMarkdownBytes {
 		return s
 	}
-	cut := maxMarkdownBytes - len("\n\n… truncated at 64 KiB\n")
+	reserve := len("\n```\n") + len("</details>\n") + len(markdownTruncationNotice)
+	cut := maxMarkdownBytes - reserve
+	if cut > len(s) {
+		cut = len(s)
+	}
 	for cut > 0 && !utf8.RuneStart(s[cut]) {
 		cut--
 	}
-	return s[:cut] + "\n\n… truncated at 64 KiB\n"
+	prefix := s[:cut]
+	var b strings.Builder
+	b.Grow(maxMarkdownBytes)
+	b.WriteString(prefix)
+	if countBacktickFenceLines(prefix)%2 == 1 {
+		b.WriteString("\n```\n")
+	}
+	if strings.Count(prefix, "<details>") > strings.Count(prefix, "</details>") {
+		b.WriteString("</details>\n")
+	}
+	b.WriteString(markdownTruncationNotice)
+	return b.String()
+}
+
+func countBacktickFenceLines(s string) int {
+	n := 0
+	for _, line := range strings.Split(s, "\n") {
+		if strings.HasPrefix(strings.TrimLeft(line, " \t"), "```") {
+			n++
+		}
+	}
+	return n
 }

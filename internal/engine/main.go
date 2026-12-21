@@ -106,10 +106,6 @@ func mainCLI(args []string) int {
 	if *replayBundlePath != "" {
 		junitReplayName = replayJUnitName(*replayBundlePath)
 	}
-	if *showVersion {
-		fmt.Println(versionString())
-		return exitPass
-	}
 	if visitedFlag(fs, "regressions") {
 		var visited []string
 		fs.Visit(func(f *flag.Flag) {
@@ -124,6 +120,10 @@ func mainCLI(args []string) int {
 			return exitSetup
 		}
 		return runRegressions(*regressionsPath, *jsonFlag, *strictExit)
+	}
+	if *showVersion {
+		fmt.Println(versionString())
+		return exitPass
 	}
 
 	if *jobs < 1 || *n < 0 {

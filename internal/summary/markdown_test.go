@@ -162,6 +162,58 @@ func TestRenderMarkdownGoldens(t *testing.T) {
 	}
 }
 
+func TestReplayMarkdownKeepsSpecialBundlePath(t *testing.T) {
+	got := RenderMarkdown(Report{
+		Scenario: "bundle", Mode: "replay", ExitCode: 0,
+		ReplayBundle: "bundles/a|b`c", SavedVerdict: "PASS", ReplayVerdict: "PASS", ReplayMatch: true,
+	})
+	if !strings.Contains(got, "| Saved verdict | Replayed verdict | Match | Exit |\n") {
+		t.Fatalf("missing replay table header:\n%s", got)
+	}
+	if !strings.Contains(got, "| `PASS` | `PASS` | `match` | `0` |\n") {
+		t.Fatalf("broken replay table row:\n%s", got)
+	}
+	if strings.Contains(got, "| Command |") || strings.Contains(got, "|---|---|---|---:|---|") {
+		t.Fatalf("replay table still has a command column:\n%s", got)
+	}
+	wantCmd := "fuss -replay-bundle 'bundles/a|b`c' -json"
+	if !strings.Contains(got, "```bash\n"+wantCmd+"\n```\n") {
+		t.Fatalf("missing verbatim replay command:\n%s", got)
+	}
+}
+
+func TestReplayMarkdownFenceSurvivesTripleBackticks(t *testing.T) {
+	got := RenderMarkdown(Report{
+		Scenario: "bundle", Mode: "replay", ExitCode: 1,
+		ReplayBundle: "bundles/a```b", SavedVerdict: "LOST WRITE", ReplayVerdict: "PASS", ReplayMatch: false,
+	})
+	wantCmd := "fuss -replay-bundle 'bundles/a```b' -json"
+	if !strings.Contains(got, "~~~~bash\n"+wantCmd+"\n~~~~\n") {
+		t.Fatalf("triple-backtick path did not use a tilde fence:\n%s", got)
+	}
+}
+
+func TestCapMarkdownClosesOpenFenceAndDetails(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("<details>\n<summary>Copy-paste replay commands</summary>\n\n```bash\n")
+	for b.Len() < maxMarkdownBytes+4096 {
+		b.WriteString("./fuss -replay-bundle 'bundles/seed-1' -json\n")
+	}
+	out := capMarkdown(b.String())
+	if len(out) > maxMarkdownBytes {
+		t.Fatalf("len=%d exceeds 64 KiB", len(out))
+	}
+	if countBacktickFenceLines(out)%2 != 0 {
+		t.Fatalf("odd fence count in truncated markdown:\n%s", out[len(out)-80:])
+	}
+	if strings.Count(out, "<details>") != strings.Count(out, "</details>") {
+		t.Fatalf("unbalanced details tags:\n%s", out[len(out)-80:])
+	}
+	if !strings.Contains(out, "truncated at 64 KiB") {
+		t.Fatalf("missing truncation notice")
+	}
+}
+
 func TestRenderMarkdownEscapesTableCells(t *testing.T) {
 	got := RenderMarkdown(Report{
 		Scenario: "x.yaml", Mode: "sweep", ExitCode: 1, FailCount: 1,
@@ -194,6 +246,9 @@ func TestWriteMarkdownAppendAndNoop(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "one") || !strings.Contains(string(body), "two") {
 		t.Fatalf("append body = %q", body)
+	}
+	if string(body) != "one\n\ntwo\n" {
+		t.Fatalf("append separation = %q", body)
 	}
 }
 

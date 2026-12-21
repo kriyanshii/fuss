@@ -9,4 +9,3 @@
 
 > [!WARNING]
 > crashfs was active and `dropped_dir_ops=0`. The power-cut path did not drop directory operations.
-

@@ -3,4 +3,3 @@
 | Verdict | Exit | Trials (`PASS / FAIL / INC`) | Failing verdicts | `fault_action_fired` | `dropped_dir_ops` | Duration |
 |---|---:|---|---|---:|---:|---:|
 | **PASS** | `0` | `2 / 0 / 0` | — | `2` (`2/2` trials) | `n/a` | `1s` |
-

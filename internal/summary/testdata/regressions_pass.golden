@@ -8,4 +8,3 @@
 |---|---:|---|---|---|---:|---:|---|
 | `pass-1` | `1` | `PASS` | `PASS` | `MATCH` | `0` | `n/a` | `` |
 | `lost-1` | `1` | `LOST WRITE` | `LOST WRITE` | `MATCH` | `0` | `n/a` | `` |
-

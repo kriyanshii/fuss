@@ -846,6 +846,53 @@ every node is a probe failure, not a match.
 **`check.convergence.on_timeout`** (`inconclusive` default, or `fail`).
 Unreachable replicas or a missed settle window yield `CONVERGENCE TIMEOUT`.
 
+### List-append isolation (`check.list_append`)
+
+Presence of `check.list_append.endpoint` enables a concurrent HTTP/JSON
+list-append workload and an Elle isolation check. `check.kind` stays `""` or
+`invariants`. The workers start after nodes pass readiness and run with
+nemesis during the fault window, or until `txns` complete when `nemesis` is
+omitted. In-flight requests drain, bounded by `txn_timeout`, before
+`heal_all` finishes and `check.convergence` starts.
+
+When `porcupine` and `set` are unset, list-append is the sole workload.
+Each `200 OK` response with `"status": "ok"` increments `evidence.acks`.
+When those checkers are also set, both worker pools run and both increment
+`acks`. `ISOLATION VIOLATION` replaces `PASS` and inconclusive verdicts.
+A primary `NONLINEARIZABLE`, `LOST WRITE`, or `FAIL` stays.
+`ISOLATION UNKNOWN` never overwrites a primary correctness failure and is
+not upgraded to `PASS` by a passing convergence poll.
+
+If `check.list_append` is present and `endpoint` is empty, load fails with
+exit `2`.
+
+**`check.list_append.endpoint`** (string, required to enable). `POST` URL
+for `{"ops":[{"op":"r","k":"..."},{"op":"append","k":"...","v":1}]}`.
+Expanded with `${addr}`, `${addr_*}`, `${id}`, and the other topology
+placeholders used by `check.convergence`.
+
+**`check.list_append.models`** (list, default `[strict-serializable]`).
+Elle models: `read-uncommitted`, `read-committed`, `repeatable-read`,
+`snapshot-isolation`, `strong-session-snapshot-isolation`,
+`strong-snapshot-isolation`, `serializable`, `strict-serializable`.
+
+**`check.list_append.concurrency`** (int, default `8`). Concurrent HTTP workers.
+
+**`check.list_append.ops_per_txn`** (int, default `4`). Micro-ops per transaction.
+
+**`check.list_append.key_count`** (int, default `8`). Active keys.
+
+**`check.list_append.max_writes_per_key`** (int, default `32`). Writes before a key rotates.
+
+**`check.list_append.txns`** (int, default `200`). Stop dispatching after this many transactions.
+
+**`check.list_append.txn_timeout`** (duration, default `2s`). Per-request HTTP timeout and drain bound.
+
+**`check.list_append.cycle_search_timeout`** (duration, default `1s`). Elle per-SCC search budget.
+
+**`check.list_append.min_ok_txns`** (int, default `10`). Fewer successful
+transactions yield `ISOLATION UNKNOWN` with reason `min_ok_txns`.
+
 ### Ack check
 
 **`check.for_each`** (string, default: empty). Empty and `ack` walk each ack

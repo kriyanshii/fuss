@@ -1,0 +1,134 @@
+[
+  {
+    "f": "txn",
+    "index": 0,
+    "process": 0,
+    "type": "invoke",
+    "value": [
+      [
+        "r",
+        "x",
+        []
+      ],
+      [
+        "r",
+        "y",
+        [
+          1
+        ]
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 1,
+    "process": 1,
+    "type": "invoke",
+    "value": [
+      [
+        "append",
+        "x",
+        1
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 2,
+    "process": 2,
+    "type": "invoke",
+    "value": [
+      [
+        "r",
+        "x",
+        [
+          1
+        ]
+      ],
+      [
+        "r",
+        "y",
+        []
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 3,
+    "process": 3,
+    "type": "invoke",
+    "value": [
+      [
+        "append",
+        "y",
+        1
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 4,
+    "process": 0,
+    "type": "ok",
+    "value": [
+      [
+        "r",
+        "x",
+        []
+      ],
+      [
+        "r",
+        "y",
+        [
+          1
+        ]
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 5,
+    "process": 1,
+    "type": "ok",
+    "value": [
+      [
+        "append",
+        "x",
+        1
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 6,
+    "process": 2,
+    "type": "ok",
+    "value": [
+      [
+        "r",
+        "x",
+        [
+          1
+        ]
+      ],
+      [
+        "r",
+        "y",
+        []
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 7,
+    "process": 3,
+    "type": "ok",
+    "value": [
+      [
+        "append",
+        "y",
+        1
+      ]
+    ]
+  }
+]

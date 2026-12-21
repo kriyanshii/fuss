@@ -1,0 +1,5 @@
+[
+  {"type": "ok", "f": "txn", "process": 0, "index": 0, "value": [["r", "x", []], ["r", "y", []], ["append", "x", 1]]},
+  {"type": "ok", "f": "txn", "process": 1, "index": 1, "value": [["r", "x", []], ["append", "y", 1]]},
+  {"type": "ok", "f": "txn", "process": 0, "index": 2, "value": [["r", "y", []]]}
+]

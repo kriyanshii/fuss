@@ -1,0 +1,379 @@
+[
+  {
+    "expected_anomalies": null,
+    "expected_not_models": null,
+    "expected_valid": true,
+    "file": "clean_ss.json",
+    "forbidden_anomalies": null,
+    "models": [
+      "strict-serializable"
+    ]
+  },
+  {
+    "expected_anomalies": [
+      "G-single-realtime"
+    ],
+    "expected_not_models": [
+      "strict-serializable"
+    ],
+    "expected_valid": true,
+    "file": "clean_serializable_stale.json",
+    "forbidden_anomalies": null,
+    "models": [
+      "serializable"
+    ]
+  },
+  {
+    "expected_anomalies": [
+      "G2-item"
+    ],
+    "expected_not_models": [
+      "serializable"
+    ],
+    "expected_valid": true,
+    "file": "clean_si_write_skew.json",
+    "forbidden_anomalies": [
+      "G-nonadjacent"
+    ],
+    "models": [
+      "snapshot-isolation"
+    ]
+  },
+  {
+    "expected_anomalies": [
+      "G-single"
+    ],
+    "expected_not_models": [
+      "snapshot-isolation"
+    ],
+    "expected_valid": true,
+    "file": "clean_rc_long_fork.json",
+    "forbidden_anomalies": null,
+    "models": [
+      "read-committed"
+    ]
+  },
+  {
+    "expected_anomalies": [
+      "internal"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "internal_missing.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "internal"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "internal_regression.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G1c",
+      "internal"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "internal_future.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "duplicate-elements"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "duplicate.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G1a"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g1a.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G1b"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g1b.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "incompatible-order"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "incompatible.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G0"
+    ],
+    "expected_not_models": [
+      "read-uncommitted"
+    ],
+    "expected_valid": false,
+    "file": "g0.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G0-process"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g0_process.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G0-realtime"
+    ],
+    "expected_not_models": [
+      "strict-serializable"
+    ],
+    "expected_valid": false,
+    "file": "g0_realtime.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G1c"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g1c.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G1c-process"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g1c_process.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G1c-realtime"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g1c_realtime.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G-single"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g_single.json",
+    "forbidden_anomalies": [
+      "G-nonadjacent"
+    ],
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G-single-process"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g_single_process.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G-single-realtime"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g_single_realtime.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G-nonadjacent"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g_nonadjacent.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G-nonadjacent-process"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g_nonadjacent_process.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G-nonadjacent-realtime"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g_nonadjacent_realtime.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G2-item"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g2_item.json",
+    "forbidden_anomalies": [
+      "G-nonadjacent"
+    ],
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G2-item-process"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g2_item_process.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G2-item-realtime"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "g2_item_realtime.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "lost-update"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "lost_update.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": null,
+    "expected_not_models": null,
+    "expected_valid": true,
+    "file": "info_observed.json",
+    "forbidden_anomalies": null,
+    "models": [
+      "strict-serializable"
+    ]
+  },
+  {
+    "expected_anomalies": null,
+    "expected_not_models": null,
+    "expected_valid": true,
+    "file": "info_unobserved.json",
+    "forbidden_anomalies": [
+      "G1a"
+    ],
+    "models": [
+      "strict-serializable"
+    ]
+  },
+  {
+    "expected_anomalies": [
+      "lost-update"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "unobserved_tail_p4.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": null,
+    "expected_not_models": [
+      "strict-serializable"
+    ],
+    "expected_valid": false,
+    "file": "multi_rel_ww_wr_rt.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "lost-update"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "multi_rel_ww_rw.json",
+    "forbidden_anomalies": null,
+    "models": null
+  },
+  {
+    "expected_anomalies": [
+      "G2-item"
+    ],
+    "expected_not_models": null,
+    "expected_valid": false,
+    "file": "wrap_adjacent_not_nonadjacent.json",
+    "forbidden_anomalies": [
+      "G-nonadjacent"
+    ],
+    "models": null
+  },
+  {
+    "expected_anomalies": null,
+    "expected_not_models": null,
+    "expected_valid": true,
+    "file": "empty_read_rw.json",
+    "forbidden_anomalies": null,
+    "models": [
+      "strict-serializable"
+    ]
+  },
+  {
+    "expected_anomalies": null,
+    "expected_not_models": null,
+    "expected_valid": true,
+    "file": "numeric_keys_null_read.json",
+    "forbidden_anomalies": null,
+    "models": [
+      "strict-serializable"
+    ]
+  }
+]

@@ -1,0 +1,94 @@
+[
+  {
+    "f": "txn",
+    "index": 0,
+    "process": 0,
+    "type": "invoke",
+    "value": [
+      [
+        "r",
+        "x",
+        []
+      ],
+      [
+        "r",
+        "y",
+        []
+      ],
+      [
+        "append",
+        "x",
+        1
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 1,
+    "process": 1,
+    "type": "invoke",
+    "value": [
+      [
+        "r",
+        "x",
+        []
+      ],
+      [
+        "r",
+        "y",
+        []
+      ],
+      [
+        "append",
+        "y",
+        1
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 2,
+    "process": 0,
+    "type": "ok",
+    "value": [
+      [
+        "r",
+        "x",
+        []
+      ],
+      [
+        "r",
+        "y",
+        []
+      ],
+      [
+        "append",
+        "x",
+        1
+      ]
+    ]
+  },
+  {
+    "f": "txn",
+    "index": 3,
+    "process": 1,
+    "type": "ok",
+    "value": [
+      [
+        "r",
+        "x",
+        []
+      ],
+      [
+        "r",
+        "y",
+        []
+      ],
+      [
+        "append",
+        "y",
+        1
+      ]
+    ]
+  }
+]

@@ -71,6 +71,9 @@ func TestClassifyTrialMatrixAndJUnitParity(t *testing.T) {
 		{name: "empty history", facts: TrialFacts{Verdict: "UNKNOWN", Reason: "empty_history"}, want: ClassInconclusive},
 		{name: "bank_read_back", facts: TrialFacts{Verdict: "UNKNOWN", Reason: "bank_read_back"}, want: ClassInconclusive},
 		{name: "harness abort", facts: TrialFacts{}, want: ClassInconclusive},
+		{name: "REPLICA DIVERGENCE", facts: TrialFacts{Verdict: "REPLICA DIVERGENCE", Reason: "replica_divergence"}, want: ClassCorrectnessFail},
+		{name: "CONVERGENCE TIMEOUT inconclusive", facts: TrialFacts{Verdict: "CONVERGENCE TIMEOUT", Reason: "convergence_timeout"}, want: ClassInconclusive},
+		{name: "CONVERGENCE TIMEOUT fail", facts: TrialFacts{Verdict: "CONVERGENCE TIMEOUT", Reason: "convergence_timeout_fail"}, want: ClassCorrectnessFail},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

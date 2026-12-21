@@ -151,6 +151,8 @@ type replayFacts struct {
 	FailureSummary string
 	Properties     []PropertyOutcome
 	Invariants     []InvariantResult
+	Convergence    ConvergenceReport
+	HasConvergence bool
 	// LogLines is the combined target.log, already split. writeTriage caps it.
 	LogLines     []string
 	LogTruncated bool
@@ -340,6 +342,10 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 	if result != nil {
 		facts.Properties = append([]PropertyOutcome(nil), result.properties...)
 		facts.Invariants = append([]InvariantResult(nil), result.invariants...)
+		if result.convergence != nil {
+			facts.Convergence = *result.convergence
+			facts.HasConvergence = true
+		}
 		facts.Topology = append([]TopologyNode(nil), result.topology...)
 		if len(result.roleBinaries) > 0 {
 			facts.RoleBinaries = make(map[string]string, len(result.roleBinaries))
@@ -538,6 +544,16 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 			return err
 		}
 	}
+	if facts.HasConvergence {
+		body, err := json.MarshalIndent(facts.Convergence, "", "  ")
+		if err != nil {
+			return err
+		}
+		body = append(body, '\n')
+		if err := os.WriteFile(filepath.Join(dir, "convergence.json"), body, 0o644); err != nil {
+			return err
+		}
+	}
 	if facts.FailureSummary != "" {
 		body := facts.FailureSummary
 		if !strings.HasSuffix(body, "\n") {
@@ -705,6 +721,9 @@ func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
 	if want.Minimized || got.HasNemesis {
 		if got.Verdict != want.Verdict || got.CheckReason != want.CheckReason {
 			return fmt.Errorf("verdict %s (%s), bundle %s (%s)", got.Verdict, got.CheckReason, want.Verdict, want.CheckReason)
+		}
+		if want.Verdict == verdictReplicaDivergence && (!got.HasConvergence || got.Convergence.AgreeingGroups < 2) {
+			return fmt.Errorf("replica divergence agreeing_groups %d, want >= 2", got.Convergence.AgreeingGroups)
 		}
 		return nil
 	}

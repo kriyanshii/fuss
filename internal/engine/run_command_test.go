@@ -39,6 +39,9 @@ nemesis:
 				if a.Name != "run_command" || a.Target != "random" || a.OnError != "record" || a.cmdTimeout != 10*time.Second || len(a.HealCmd) != 0 || a.holdFor != 0 {
 					t.Fatalf("defaults %+v timeout %s hold %s", a, a.cmdTimeout, a.holdFor)
 				}
+				if len(a.expectExit) != 1 || a.expectExit[0] != 0 {
+					t.Fatalf("expect_exit default %+v", a.expectExit)
+				}
 			},
 		},
 		{
@@ -91,6 +94,9 @@ nemesis:
 		{"target follower", "    - type: run_command\n      target: follower\n      cmd: [\"/bin/true\"]\n", "follower"},
 		{"node_99", "    - type: run_command\n      target: node_99\n      cmd: [\"/bin/true\"]\n", "outside"},
 		{"bad on_error", "    - type: run_command\n      cmd: [\"/bin/true\"]\n      on_error: abort\n", "on_error"},
+		{"empty expect_exit", "    - type: run_command\n      cmd: [\"/bin/true\"]\n      expect_exit: []\n", "expect_exit"},
+		{"expect_exit range", "    - type: run_command\n      cmd: [\"/bin/true\"]\n      expect_exit: [256]\n", "expect_exit"},
+		{"expect_exit on kill", "    - type: kill_node\n      target: random\n      expect_exit: [0]\n", "expect_exit"},
 	}
 	for _, tc := range invalid {
 		t.Run(tc.name, func(t *testing.T) {
@@ -953,4 +959,162 @@ func TestRunCommandActionFiredVacuous(t *testing.T) {
 			t.Fatalf("empty phase exit 0 must fire: %+v", legacy)
 		}
 	})
+}
+
+func TestRunCommandExpectExit(t *testing.T) {
+	t.Run("listed exit lands", func(t *testing.T) {
+		body := runCommandYAML(1, false, `
+  duration: 40ms
+  interval: 40ms
+  actions:
+    - type: run_command
+      name: maybe
+      target: node_0
+      cmd: ["/bin/sh", "-c", "exit 7"]
+      expect_exit: [0, 7]
+      on_error: record
+      timeout: 2s
+`, "    - else: PASS\n")
+		result := runCommandTrial(t, body, 4)
+		if result.verdict != "PASS" {
+			t.Fatalf("verdict %s reason %s %v", result.verdict, result.reason, result.problems)
+		}
+		ev := findRunEvent(t, result.nemesis, "maybe", "inject")
+		if ev.ExitCode == nil || *ev.ExitCode != 7 || !ev.Landed || !nemesisActionFired(ev) {
+			t.Fatalf("exit 7 in expect_exit must land: %+v", ev)
+		}
+		if !faultActionFired(result.nemesis, "run_command") || !faultActionFired(result.nemesis, "maybe") {
+			t.Fatalf("named and type fired checks: %+v", result.nemesis)
+		}
+		tally := result.commands["maybe"]
+		if tally.Attempted < 1 || tally.Landed < 1 || tally.TimedOut != 0 {
+			t.Fatalf("tally %+v", result.commands)
+		}
+	})
+	t.Run("unlisted exit is attempted only", func(t *testing.T) {
+		body := runCommandYAML(1, false, `
+  duration: 40ms
+  interval: 40ms
+  actions:
+    - type: run_command
+      name: boom
+      target: node_0
+      cmd: ["/bin/sh", "-c", "exit 7"]
+      on_error: record
+      timeout: 2s
+`, "    - else: PASS\n")
+		result := runCommandTrial(t, body, 5)
+		if result.verdict != "PASS" {
+			t.Fatalf("verdict %s reason %s %v", result.verdict, result.reason, result.problems)
+		}
+		ev := findRunEvent(t, result.nemesis, "boom", "inject")
+		if ev.ExitCode == nil || *ev.ExitCode != 7 || ev.Landed || nemesisActionFired(ev) {
+			t.Fatalf("exit 7 must not land: %+v", ev)
+		}
+		if faultActionFired(result.nemesis, "run_command") || faultActionFired(result.nemesis, "boom") {
+			t.Fatalf("unlisted exit must not fire: %+v", result.nemesis)
+		}
+		tally := result.commands["boom"]
+		if tally.Attempted < 1 || tally.Landed != 0 {
+			t.Fatalf("tally %+v", result.commands)
+		}
+	})
+	t.Run("fail_trial accepts listed exit", func(t *testing.T) {
+		body := runCommandYAML(1, false, `
+  duration: 40ms
+  interval: 40ms
+  actions:
+    - type: run_command
+      name: listed
+      target: node_0
+      cmd: ["/bin/sh", "-c", "exit 7"]
+      expect_exit: [7]
+      on_error: fail_trial
+      timeout: 2s
+`, "    - else: PASS\n")
+		result := runCommandTrial(t, body, 6)
+		if result.verdict != "PASS" {
+			t.Fatalf("verdict %s reason %s %v", result.verdict, result.reason, result.problems)
+		}
+		ev := findRunEvent(t, result.nemesis, "listed", "inject")
+		if !ev.Landed {
+			t.Fatalf("fail_trial listed exit must land: %+v", ev)
+		}
+	})
+}
+
+func TestRunCommandNamedFaultActionLoads(t *testing.T) {
+	path := writeYAML(t, `
+name: named-run
+topology:
+  nodes: 1
+  start: ["true"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+    - type: run_command
+      name: boom
+      cmd: ["/bin/true"]
+properties:
+  sometimes:
+    - fault_action_fired:
+        action: boom
+`)
+	a, err := LoadYAMLTarget(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(a.cfg.Properties.Sometimes) != 1 || a.cfg.Properties.Sometimes[0].FaultActionFired.Action != "boom" {
+		t.Fatalf("sometimes %+v", a.cfg.Properties.Sometimes)
+	}
+	if a.cfg.Properties.Sometimes[0].Name != "fault_action_fired_boom" {
+		t.Fatalf("name %q", a.cfg.Properties.Sometimes[0].Name)
+	}
+}
+
+func TestRunCommandJSONKeepsAcksUnderEvidence(t *testing.T) {
+	body := runCommandYAML(1, false, `
+  duration: 40ms
+  interval: 40ms
+  actions:
+    - type: run_command
+      name: mark
+      target: node_0
+      cmd: ["/bin/sh", "-c", "exit 0"]
+      timeout: 2s
+`, "    - else: PASS\n")
+	scenario := writeYAML(t, body)
+	code, stdout, stderr := callCLI(t, "-target-config", scenario, "-seed", "1", "-n", "1", "-json")
+	if code != 0 {
+		t.Fatalf("exit %d stderr %s stdout %s", code, stderr, stdout)
+	}
+	var trial map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(stdout), "\n") {
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(line), &obj); err != nil {
+			t.Fatal(err)
+		}
+		if obj["type"] == "trial" {
+			trial = obj
+		}
+	}
+	if trial == nil {
+		t.Fatalf("no trial line in %s", stdout)
+	}
+	if _, ok := trial["acks"]; ok {
+		t.Fatalf("acks must stay under evidence: %#v", trial)
+	}
+	ev, _ := trial["evidence"].(map[string]any)
+	if ev == nil {
+		t.Fatalf("missing evidence: %#v", trial)
+	}
+	if _, ok := ev["acks"]; !ok {
+		t.Fatalf("evidence missing acks: %#v", ev)
+	}
+	cmds, _ := trial["commands"].(map[string]any)
+	mark, _ := cmds["mark"].(map[string]any)
+	if mark == nil || mark["landed"].(float64) < 1 || mark["attempted"].(float64) < 1 {
+		t.Fatalf("commands %+v", trial["commands"])
+	}
 }

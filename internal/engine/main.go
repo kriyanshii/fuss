@@ -649,6 +649,12 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 			"dir_kept": result.verdict != "PASS",
 			"evidence": ev,
 		}
+		if len(result.commands) > 0 {
+			record["commands"] = result.commands
+		}
+		if result.convergence != nil {
+			record["convergence"] = result.convergence
+		}
 		if strings.HasPrefix(result.reason, "bank_") {
 			record["reason"] = result.reason
 		}
@@ -801,6 +807,8 @@ type adapterTrialResult struct {
 	porcupineHTML []byte
 	properties    []PropertyOutcome
 	invariants    []InvariantResult
+	commands      map[string]commandTally
+	convergence   *ConvergenceReport
 	summary       string
 	unmountFailed bool
 }
@@ -1022,6 +1030,7 @@ func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, bi
 		result.pause = rt.pauseEvidence()
 		result.startedReady = rt.AllReady
 		result.nemesis, result.nemesisRan = rt.nemesisEvents()
+		result.commands = tallyRunCommands(result.nemesis)
 		if result.nemesisRan {
 			if err := rt.auditProcs(); err != nil {
 				rt.reapProcs()
@@ -1045,6 +1054,10 @@ func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, bi
 	}
 	if inv, ok := at.Data()["invariants"].([]InvariantResult); ok {
 		result.invariants = append([]InvariantResult(nil), inv...)
+	}
+	if conv, ok := at.Data()["convergence"].(ConvergenceReport); ok {
+		copied := conv
+		result.convergence = &copied
 	}
 	if bt, ok := at.(*BaseTrial); ok {
 		if log, ok := bt.Data()["history"].(*history.Log); ok && log != nil {

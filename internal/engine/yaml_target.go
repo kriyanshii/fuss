@@ -840,8 +840,15 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 	if !ok {
 		return CheckResult{Verdict: "FAIL", Problems: []error{fmt.Errorf("expected *BaseTrial, got %T", at)}}
 	}
-	if rt, ok := t.Data()["topology"].(*topologyRuntime); ok {
+	rt, _ := t.Data()["topology"].(*topologyRuntime)
+	if rt != nil {
 		defer y.stopTopology(rt)
+	}
+	return y.finishWithConvergence(t, y.checkNamedPrimary(t, killed, phase, rt))
+}
+
+func (y *YAMLAdapter) checkNamedPrimary(t *BaseTrial, killed bool, phase string, rt *topologyRuntime) CheckResult {
+	if rt != nil {
 		if !rt.AllReady {
 			return y.finishCheck(t, CheckResult{
 				Verdict:  "UNKNOWN",

@@ -249,6 +249,7 @@ type yamlNemesisAction struct {
 	Duration      string   `yaml:"duration"`
 	Timeout       string   `yaml:"timeout"`
 	OnError       string   `yaml:"on_error"`
+	ExpectExit    []int    `yaml:"expect_exit"`
 
 	latency      time.Duration
 	jitter       time.Duration
@@ -256,6 +257,7 @@ type yamlNemesisAction struct {
 	pauseFor     time.Duration
 	holdFor      time.Duration
 	cmdTimeout   time.Duration
+	expectExit   []int
 	tornSeed     int64
 	tornSeedSet  bool
 }
@@ -282,8 +284,10 @@ type NemesisEvent struct {
 	DurationMS   int64    `json:"duration_ms,omitempty"`
 	TimeoutMS    int64    `json:"timeout_ms,omitempty"`
 	OnError      string   `json:"on_error,omitempty"`
+	ExpectExit   []int    `json:"expect_exit,omitempty"`
 	ExitCode     *int     `json:"exit_code,omitempty"`
 	TimedOut     bool     `json:"timed_out,omitempty"`
+	Landed       bool     `json:"landed,omitempty"`
 	StdoutTail   string   `json:"stdout_tail,omitempty"`
 	StderrTail   string   `json:"stderr_tail,omitempty"`
 	// Pair ties an inject event to its heal event so shrink drops both.
@@ -471,7 +475,24 @@ type yamlCheck struct {
 	Set           *yamlSetCheck        `yaml:"set"`
 	Eventually    *yamlEventuallyCheck `yaml:"eventually_available"`
 	AllNodesReady *yamlFlag            `yaml:"all_nodes_ready"`
+	Convergence   *yamlConvergence     `yaml:"convergence"`
 	timeout       time.Duration
+}
+
+// yamlConvergence polls per-node digest commands after heal_all.
+// Presence of cmd enables the check. Other fields without cmd fail load.
+type yamlConvergence struct {
+	Cmd          []string `yaml:"cmd"`
+	Timeout      string   `yaml:"timeout"`
+	PollInterval string   `yaml:"poll_interval"`
+	SettleReads  int      `yaml:"settle_reads"`
+	Normalize    string   `yaml:"normalize"`
+	AllowEmpty   bool     `yaml:"allow_empty"`
+	OnTimeout    string   `yaml:"on_timeout"`
+
+	timeout time.Duration
+	poll    time.Duration
+	settle  int
 }
 
 // yamlProperties is optional coverage next to check:. always and eventually
@@ -784,6 +805,9 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	if err := validateInvariantsCheck(path, &cfg.Check); err != nil {
 		return nil, err
 	}
+	if err := validateConvergence(path, &cfg); err != nil {
+		return nil, err
+	}
 	if err := validateWorkload(path, &cfg); err != nil {
 		return nil, err
 	}
@@ -897,10 +921,12 @@ func knownBugOptional(path, where, field, raw string, ok func(string) bool) (str
 
 func knownBugAllowedVerdicts(cfg *yamlTarget) map[string]struct{} {
 	allowed := map[string]struct{}{
-		"NONLINEARIZABLE": {},
-		"LOST WRITE":      {},
-		"FAIL":            {},
-		"UNAVAILABLE":     {},
+		"NONLINEARIZABLE":     {},
+		"LOST WRITE":          {},
+		"FAIL":                {},
+		"UNAVAILABLE":         {},
+		"REPLICA DIVERGENCE":  {},
+		"CONVERGENCE TIMEOUT": {},
 	}
 	add := func(raw string) {
 		v := strings.TrimSpace(raw)
@@ -1147,7 +1173,7 @@ func validateProperties(path string, cfg *yamlTarget) error {
 		if prop.hasAlwaysChecker() || prop.Eventually != nil || prop.AllNodesReady != nil {
 			return fmt.Errorf("target-config %s: properties.sometimes %q cannot include a check", path, prop.Name)
 		}
-		if prop.FaultActionFired != nil && !knownNemesisAction(prop.FaultActionFired.Action) {
+		if prop.FaultActionFired != nil && !knownFaultAction(cfg, prop.FaultActionFired.Action) {
 			return fmt.Errorf("target-config %s: properties.sometimes %q fault_action_fired.action %q is not a nemesis action", path, prop.Name, prop.FaultActionFired.Action)
 		}
 		if prop.LeaderChanged != nil && strings.TrimSpace(prop.LeaderChanged.NodeFile) == "" {
@@ -1192,6 +1218,22 @@ func knownNemesisAction(action string) bool {
 	default:
 		return false
 	}
+}
+
+// knownFaultAction accepts a built-in nemesis action or a named run_command.
+func knownFaultAction(cfg *yamlTarget, action string) bool {
+	if knownNemesisAction(action) {
+		return true
+	}
+	if cfg == nil || strings.TrimSpace(action) == "" {
+		return false
+	}
+	for _, a := range cfg.Nemesis.Actions {
+		if a.Type == "run_command" && a.Name == action {
+			return true
+		}
+	}
+	return false
 }
 
 func (p yamlProperty) hasRuleCheck() bool {
@@ -1296,6 +1338,9 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	}
 	if a.TornWrites && a.Type != "power_cut" {
 		return fmt.Errorf("target-config %s: torn_writes is only valid on power_cut", path)
+	}
+	if a.ExpectExit != nil && a.Type != "run_command" {
+		return fmt.Errorf("target-config %s: expect_exit is only valid on run_command", path)
 	}
 	if a.SectorSize != 0 && !a.TornWrites {
 		return fmt.Errorf("target-config %s: sector_size requires torn_writes: true", path)
@@ -1466,6 +1511,9 @@ func validateRunCommand(path string, cfg *yamlTarget, a *yamlNemesisAction) erro
 			return fmt.Errorf("target-config %s: run_command timeout must be > 0", path)
 		}
 		a.cmdTimeout = d
+	}
+	if err := validateExpectExit(path, a); err != nil {
+		return err
 	}
 	switch strings.TrimSpace(a.Target) {
 	case "random", "none":

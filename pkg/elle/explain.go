@@ -160,7 +160,7 @@ func explainWW(inf *inferred, from, to uint32) (string, string) {
 				if fi >= 0 && ti == fi+1 {
 					return key, fmt.Sprintf("T%d appended %d before T%d appended %d on %s", inf.nodes[from].complete.Index, fv, inf.nodes[to].complete.Index, tv, key)
 				}
-				if fi >= 0 && ti < 0 && fi == len(vers)-1 {
+				if fi >= 0 && ti < 0 && fi == len(vers)-1 && inf.nodes[to].complete.Type == OpOk {
 					return key, fmt.Sprintf("unobserved tail: T%d appended %d after T%d appended %d on %s", inf.nodes[to].complete.Index, tv, inf.nodes[from].complete.Index, fv, key)
 				}
 			}
@@ -170,6 +170,9 @@ func explainWW(inf *inferred, from, to uint32) (string, string) {
 }
 
 func explainWR(inf *inferred, from, to uint32) (string, string) {
+	if inf.nodes[to].complete.Type != OpOk {
+		return "", fmt.Sprintf("wr T%d -> T%d", inf.nodes[from].complete.Index, inf.nodes[to].complete.Index)
+	}
 	fromApp := appendsOf(inf.nodes[from])
 	for _, mop := range inf.nodes[to].complete.Value {
 		if mop.Kind != MicroRead || len(mop.Read) == 0 {
@@ -197,13 +200,13 @@ func explainRW(inf *inferred, from, to uint32) (string, string) {
 		for _, tv := range tvs {
 			ti := indexOfVal(vers, tv)
 			for _, rd := range rds {
-				if len(rd) == 0 && (ti == 0 || (ti < 0 && len(vers) == 0)) {
+				if len(rd) == 0 && (ti == 0 || (ti < 0 && len(vers) == 0 && inf.nodes[to].complete.Type == OpOk)) {
 					return key, fmt.Sprintf("T%d read empty %s; T%d appended %d", inf.nodes[from].complete.Index, key, inf.nodes[to].complete.Index, tv)
 				}
 				if len(rd) > 0 {
 					end := rd[len(rd)-1]
 					ei := indexOfVal(vers, end)
-					if ti == ei+1 || (ti < 0 && ei == len(vers)-1) {
+					if ti == ei+1 || (ti < 0 && ei == len(vers)-1 && inf.nodes[to].complete.Type == OpOk) {
 						return key, fmt.Sprintf("T%d read %s ending at %d; T%d appended later value %d", inf.nodes[from].complete.Index, key, end, inf.nodes[to].complete.Index, tv)
 					}
 				}
@@ -225,6 +228,9 @@ func appendsOf(t pairedTxn) map[string][]int64 {
 
 func readsOf(t pairedTxn) map[string][][]int64 {
 	out := make(map[string][][]int64)
+	if t.complete.Type != OpOk {
+		return out
+	}
 	for _, mop := range t.complete.Value {
 		if mop.Kind == MicroRead {
 			out[mop.Key] = append(out[mop.Key], mop.Read)

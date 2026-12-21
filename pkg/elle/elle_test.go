@@ -310,3 +310,22 @@ func TestCompletionOnlyHistory(t *testing.T) {
 		t.Fatalf("completion-only SS failed: %s", Explain(res))
 	}
 }
+
+func TestOpInfoCommittedNilReadNoFalsePositive(t *testing.T) {
+	// T1 (OpInfo) has unobserved nil reads alongside an append that commits
+	// and is observed by T2. Its nil reads must not emit rw edges, lost-update,
+	// or internal anomalies.
+	h := []Op{
+		inv(0, 0, rd("k0"), ap("k0", 1), ap("k1", 1)),
+		ok(0, 1, rd("k0"), ap("k0", 1), ap("k1", 1)),
+		inv(1, 2, rd("k0"), rd("k1"), ap("k0", 2), rd("k0")),
+		info(1, 3, rd("k0"), rd("k1"), ap("k0", 2), rd("k0")),
+		inv(2, 4, rd("k0"), rd("k1")),
+		ok(2, 5, rd("k0", 1, 2), rd("k1", 1)),
+	}
+	res := Check(h, Options{ConsistencyModels: []Model{ModelStrictSerializable}})
+	if !res.Valid || res.Unknown || len(res.Anomalies) > 0 {
+		t.Fatalf("committed OpInfo with nil reads falsely flagged: valid=%v unknown=%v anomalies=%+v\n%s",
+			res.Valid, res.Unknown, res.Anomalies, Explain(res))
+	}
+}

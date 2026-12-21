@@ -106,7 +106,7 @@ func inferGraph(history []Op) (*inferred, *graphBuilder, map[AnomalyKind][]Anoma
 
 	direct := detectDirect(txns, aborted)
 
-	// Collect keys and observed values from ok/info reads.
+	// Collect keys and observed values from ok reads.
 	hasInfo := false
 	for _, t := range txns {
 		if t.complete.Type == OpInfo {
@@ -120,7 +120,7 @@ func inferGraph(history []Op) (*inferred, *graphBuilder, map[AnomalyKind][]Anoma
 		for _, mop := range t.complete.Value {
 			inf.keys[mop.Key] = struct{}{}
 		}
-		if t.complete.Type != OpOk && t.complete.Type != OpInfo {
+		if t.complete.Type != OpOk {
 			continue
 		}
 		for _, mop := range t.complete.Value {
@@ -252,6 +252,9 @@ func inferGraph(history []Op) (*inferred, *graphBuilder, map[AnomalyKind][]Anoma
 	finalRead := make(map[uint32]map[string][]int64) // node -> key -> last read list
 
 	for _, t := range inf.nodes {
+		if t.complete.Type != OpOk {
+			continue
+		}
 		id := inf.nodeOf[t.complete.Index]
 		last := make(map[string][]int64)
 		for _, mop := range t.complete.Value {
@@ -401,6 +404,9 @@ func detectLostUpdates(inf *inferred) []Anomaly {
 	}
 	byKey := make(map[string]map[string]*coll)
 	for _, t := range inf.nodes {
+		if t.complete.Type != OpOk {
+			continue
+		}
 		id := inf.nodeOf[t.complete.Index]
 		firstRead := make(map[string][]int64)
 		wrote := make(map[string]struct{})

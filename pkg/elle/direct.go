@@ -3,7 +3,7 @@ package elle
 import "fmt"
 
 func readable(op Op) bool {
-	return op.Type == OpOk || op.Type == OpInfo
+	return op.Type == OpOk
 }
 
 func detectDirect(txns []pairedTxn, aborted map[string]map[int64]int) map[AnomalyKind][]Anomaly {
@@ -308,7 +308,7 @@ func g1bAnomalies(t pairedTxn, inter map[string]map[int64]intermediate) []Anomal
 func incompatibleOrders(txns []pairedTxn) []Anomaly {
 	reads := make(map[string][][]int64)
 	for _, t := range txns {
-		if t.complete.Type != OpOk && t.complete.Type != OpInfo {
+		if t.complete.Type != OpOk {
 			continue
 		}
 		for _, mop := range t.complete.Value {

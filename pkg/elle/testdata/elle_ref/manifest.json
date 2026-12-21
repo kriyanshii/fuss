@@ -375,5 +375,22 @@
     "models": [
       "strict-serializable"
     ]
+  },
+  {
+    "expected_anomalies": null,
+    "expected_not_models": null,
+    "expected_valid": true,
+    "file": "opinfo_committed_nil_read.json",
+    "forbidden_anomalies": [
+      "internal",
+      "lost-update",
+      "G-single",
+      "G-single-realtime",
+      "G2-item",
+      "G2-item-realtime"
+    ],
+    "models": [
+      "strict-serializable"
+    ]
   }
 ]

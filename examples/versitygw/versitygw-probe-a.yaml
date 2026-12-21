@@ -1,0 +1,83 @@
+# Probe A (Target Hypothesis): New Bucket (CreateBucket) + Acknowledged PutObject under --fsync.
+# Promise: cmd/internal/gwcli/posix.go:164-166 (--fsync / VGW_FSYNC):
+#   "flush each new object's data, metadata and directory entries to stable storage
+#    before acknowledging the write (slower; acknowledged objects survive power loss)"
+# and backend/posix/posix.go:338-341.
+# Not run in CI. No known_bugs entry: an unmodified build at 52e7ce28 is LOST WRITE
+# and exits 1.
+name: versitygw-probe-a
+binary:
+  default: versitygw
+env:
+  ROOT_ACCESS_KEY_ID: vgw-admin
+  ROOT_SECRET_ACCESS_KEY: fuss-vgw-secret-key
+  VGW_FSYNC: "true"
+topology:
+  nodes: 1
+  crash_fs: true
+  crash_fs_io_mode: write_through
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/sh
+    - examples/versitygw/scripts/start-versitygw.sh
+    - "${data_dir}"
+    - "${client_port}"
+    - "${binary}"
+  ready:
+    command:
+      - curl
+      - -fsS
+      - --connect-timeout
+      - "1"
+      - --max-time
+      - "2"
+      - "http://127.0.0.1:${client_port}/health"
+    contains: "OK"
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 16s
+  interval: 16s
+  quiet_period: 8s
+  actions:
+    - type: power_cut
+      scope: single
+      target: "0"
+      restart_delay: 500ms
+workload:
+  driver: exec_op
+  workers: 2
+  rate: 4
+  keyspace: 256
+  timeout: 8s
+  targets: "${client_addrs}"
+  exec:
+    put:
+      - examples/versitygw/bin/s3op
+      - put-new
+      - "http://${target}"
+      - "${key}"
+      - "${value}"
+      - vgw-admin
+      - fuss-vgw-secret-key
+    get:
+      - examples/versitygw/bin/s3op
+      - get-new
+      - "http://${target}"
+      - "${key}"
+      - ignored
+      - vgw-admin
+      - fuss-vgw-secret-key
+properties:
+  always:
+    - set: {}
+  eventually:
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired:
+        action: power_cut

@@ -10,6 +10,7 @@ RUN go mod download
 COPY *.go ./
 COPY history ./history
 COPY internal ./internal
+COPY pkg ./pkg
 COPY proxy ./proxy
 
 ARG TARGETOS

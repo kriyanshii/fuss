@@ -88,6 +88,7 @@ type BundleExplanation struct {
 	Seed          int64             `json:"seed"`
 	Explanation   string            `json:"explanation"`
 	Invariants    []InvariantResult `json:"invariants,omitempty"`
+	ListAppend    *ListAppendReport `json:"list_append,omitempty"`
 	Timeline      []ExplainEvent    `json:"timeline"`
 	LogClues      []ExplainLogClue  `json:"log_clues"`
 	ReplayCommand string            `json:"replay_command"`
@@ -191,6 +192,18 @@ func ExplainBundle(dir string, opts ExplainOptions) (*BundleExplanation, error) 
 			Kind:    "note",
 			Summary: "no operation history was recorded",
 		}}, exp.Timeline...)
+	}
+	if report, _, err := loadListAppendBundle(clean); err == nil {
+		copied := report
+		exp.ListAppend = &copied
+		extra := boundBytes(listAppendMarkdown(report.Proof, report.NotModels), triageReasonMax)
+		if extra != "" {
+			if exp.Explanation != "" {
+				exp.Explanation = strings.TrimSpace(exp.Explanation) + " " + extra
+			} else {
+				exp.Explanation = extra
+			}
+		}
 	}
 	if hits, attempts, rate := readTriageRepro(clean); attempts > 0 {
 		exp.ReproHits = hits

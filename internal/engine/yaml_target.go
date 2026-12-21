@@ -844,7 +844,11 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 	if rt != nil {
 		defer y.stopTopology(rt)
 	}
-	return y.finishWithConvergence(t, y.checkNamedPrimary(t, killed, phase, rt))
+	primary := y.checkNamedPrimary(t, killed, phase, rt)
+	if y.listAppendEnabled() {
+		primary = mergeListAppend(primary, y.checkListAppend(t))
+	}
+	return y.finishWithConvergence(t, primary)
 }
 
 func (y *YAMLAdapter) checkNamedPrimary(t *BaseTrial, killed bool, phase string, rt *topologyRuntime) CheckResult {
@@ -934,6 +938,9 @@ func (y *YAMLAdapter) checkNamedPrimary(t *BaseTrial, killed bool, phase string,
 	}
 	if y.propertiesActive() {
 		return y.finishCheck(t, CheckResult{Verdict: "PASS", Evidence: 1})
+	}
+	if y.listAppendEnabled() && !y.historyChecks() && !y.usesRulesCheck() && y.cfg.Check.Kind != "invariants" {
+		return y.finishCheck(t, CheckResult{Verdict: "PASS", Evidence: 0})
 	}
 	return y.checkAcks(t)
 }

@@ -655,6 +655,9 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		if result.convergence != nil {
 			record["convergence"] = result.convergence
 		}
+		if result.listAppend != nil {
+			record["list_append"] = result.listAppend.json()
+		}
 		if strings.HasPrefix(result.reason, "bank_") {
 			record["reason"] = result.reason
 		}
@@ -809,6 +812,7 @@ type adapterTrialResult struct {
 	invariants    []InvariantResult
 	commands      map[string]commandTally
 	convergence   *ConvergenceReport
+	listAppend    *ListAppendReport
 	summary       string
 	unmountFailed bool
 }
@@ -920,6 +924,19 @@ func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, bi
 	if bt, ok := at.(*BaseTrial); ok && bt.stopWorkload != nil {
 		defer bt.stopWorkload()
 	}
+	if y != nil && y.listAppendEnabled() && !y.nemesisActive() {
+		if bt, ok := at.(*BaseTrial); ok {
+			rng, _ := bt.Data()["rng"].(*rand.Rand)
+			if rng == nil {
+				rng = rand.New(rand.NewSource(seed))
+			}
+			stopList, startErr := y.startListAppend(bt, deriveRand(rng))
+			if startErr != nil {
+				return nil, fmt.Errorf("list_append: %w", startErr)
+			}
+			defer stopList()
+		}
+	}
 
 	done := make(chan struct{})
 	if cmd.ProcessState != nil {
@@ -984,6 +1001,14 @@ func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, bi
 
 	if bt, ok := at.(*BaseTrial); ok && bt.stopWorkload != nil {
 		bt.stopWorkload()
+	}
+	if y != nil {
+		if bt, ok := at.(*BaseTrial); ok {
+			if y.listAppendEnabled() && !y.nemesisActive() {
+				y.waitListAppendTxns(bt)
+			}
+			y.ensureListAppendStopped(bt)
+		}
 	}
 
 	// Get status
@@ -1058,6 +1083,10 @@ func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, bi
 	if conv, ok := at.Data()["convergence"].(ConvergenceReport); ok {
 		copied := conv
 		result.convergence = &copied
+	}
+	if la, ok := at.Data()["list_append"].(ListAppendReport); ok {
+		copied := la
+		result.listAppend = &copied
 	}
 	if bt, ok := at.(*BaseTrial); ok {
 		if log, ok := bt.Data()["history"].(*history.Log); ok && log != nil {

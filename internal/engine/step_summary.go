@@ -217,6 +217,11 @@ func trialDetail(result *adapterTrialResult) string {
 	if result == nil {
 		return ""
 	}
+	if result.listAppend != nil {
+		if detail := boundBytes(listAppendMarkdown(result.listAppend.Proof, result.listAppend.NotModels), triageReasonMax); detail != "" {
+			return detail
+		}
+	}
 	if len(result.problems) > 0 {
 		parts := make([]string, 0, len(result.problems))
 		for _, p := range result.problems {

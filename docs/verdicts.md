@@ -13,6 +13,8 @@ Read the `verdict` on each `type: "trial"` JSON line. It describes one seed unde
 | `FAIL` | The scenario check failed without a more specific verdict, or a YAML rule selected `FAIL`. |
 | `REPLICA DIVERGENCE` | After `heal_all`, at least two reachable replicas returned different `check.convergence` digests for the full timeout. |
 | `CONVERGENCE TIMEOUT` | After `heal_all`, `check.convergence` did not observe `settle_reads` matching snapshots before `timeout`. Default `on_timeout: inconclusive` classifies this as inconclusive. `on_timeout: fail` classifies it as a correctness failure. |
+| `ISOLATION VIOLATION` | `check.list_append` found a list-append history that rules out a configured consistency model. The failure bundle records `list_append_history.json` and `list_append.json`. |
+| `ISOLATION UNKNOWN` | `check.list_append` could not decide: fewer than `min_ok_txns` successful transactions, or Elle cycle search timed out. |
 | `UNKNOWN` | The trial could not establish a result. Common causes include an unverified fault, an inconclusive read-back, and a checker timeout. |
 
 ## Bank reasons
@@ -44,12 +46,15 @@ The engine also uses the reason codes below internally. For a command-based chec
 | `invariants_exec_error` | A `check.kind: invariants` command failed to start or exited non-zero. |
 | `invariants_empty` | A `check.kind: invariants` command exited 0 but emitted zero JSONL records. |
 | `invariants_invalid_jsonl` | A `check.kind: invariants` command emitted malformed JSONL, unknown fields, missing `passed`, invalid `kind`, or a duplicate `name`. |
+| `isolation_violation` | `check.list_append` found an Elle anomaly that rules out a configured model. |
+| `min_ok_txns` | `check.list_append` completed fewer than `min_ok_txns` successful transactions. |
+| `cycle_search_timeout` | Elle cycle search timed out before `check.list_append` could accept or reject the configured models. |
 
 ## Verdict precedence
 
 When declared properties disagree, Fuss selects the highest-ranked failing verdict.
 
-`NONLINEARIZABLE` > `LOST WRITE` > `FAIL` / `REPLICA DIVERGENCE` > `UNAVAILABLE` > `UNKNOWN` / `CONVERGENCE TIMEOUT`
+`NONLINEARIZABLE` > `LOST WRITE` > `FAIL` / `REPLICA DIVERGENCE` / `ISOLATION VIOLATION` > `UNAVAILABLE` > `UNKNOWN` / `CONVERGENCE TIMEOUT` / `ISOLATION UNKNOWN`
 
 A property verdict at `FAIL` or above overrides a base `UNAVAILABLE` or `UNKNOWN`, including `nodes_not_ready`. Any other non-`PASS` base verdict stays. A YAML rule list uses the first matching rule.
 

@@ -78,6 +78,10 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 	}
 	spec := y.cfg.Nemesis
 	workloadRNG := deriveRand(rng)
+	var listRNG *rand.Rand
+	if y.listAppendEnabled() {
+		listRNG = deriveRand(rng)
+	}
 	weights := make([]int, len(spec.Actions))
 	for i, a := range spec.Actions {
 		weights[i] = a.Weight
@@ -109,6 +113,15 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 		}
 		defer stop()
 	}
+	var stopList func()
+	if y.listAppendEnabled() {
+		var err error
+		stopList, err = y.startListAppend(t, listRNG)
+		if err != nil {
+			return err
+		}
+		defer stopList()
+	}
 	schedCtx, schedCancel := beginNemesisSchedule(t)
 	defer schedCancel()
 	quietStart, quietEnd := scheduleNemesis(schedCtx, spec.warmup, spec.duration, spec.interval, spec.quiet, fires, func(i int) {
@@ -117,6 +130,9 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 		}
 		y.fireNemesis(t, rt, spec.Actions[picks[i]], rng, origin)
 	}, func() {
+		if stopList != nil {
+			stopList()
+		}
 		y.nemesisRecover(t, rt, origin)
 	}, func() {
 		if stop != nil {
@@ -247,6 +263,10 @@ func (w *leaderWatch) finish() map[string][]string {
 // restarts, quiet_period, and the seeded workload still run.
 func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *rand.Rand, events []NemesisEvent) error {
 	workloadRNG := deriveRand(rng)
+	var listRNG *rand.Rand
+	if y.listAppendEnabled() {
+		listRNG = deriveRand(rng)
+	}
 	rt.mu.Lock()
 	if rt.Nemesis == nil {
 		rt.Nemesis = &nemesisRun{}
@@ -268,6 +288,15 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 		}
 		defer stop()
 	}
+	var stopList func()
+	if y.listAppendEnabled() {
+		var err error
+		stopList, err = y.startListAppend(t, listRNG)
+		if err != nil {
+			return err
+		}
+		defer stopList()
+	}
 	spec := y.cfg.Nemesis
 	windowEnd := spec.warmup + spec.duration
 	schedCtx, schedCancel := beginNemesisSchedule(t)
@@ -275,6 +304,9 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 	quietStart, quietEnd := scheduleFixedNemesis(schedCtx, origin, windowEnd, spec.quiet, shrinkableFaults(events), func(ev NemesisEvent) {
 		y.replayNemesisEvent(t, rt, ev, rng, origin)
 	}, func() {
+		if stopList != nil {
+			stopList()
+		}
 		y.nemesisRecover(t, rt, origin)
 	}, func() {
 		if stop != nil {

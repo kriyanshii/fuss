@@ -69,6 +69,7 @@ func mainCLI(args []string) int {
 	saveFailedBundle := fs.String("save-failed-bundle", "", "for each non-PASS seed, write a replay bundle under <dir>/seed-<seed>/")
 	exportEDN := fs.String("export-edn", "", "after one seed, write a Jepsen history.edn for the trial")
 	replayBundlePath := fs.String("replay-bundle", "", "replay a saved bundle and print the acknowledgement, applied partition, and read")
+	repeat := fs.Int("repeat", 1, "replay attempts for -replay-bundle, or the final shrink verification count; values below 1 exit 2")
 	shrinkBundle := fs.String("shrink-bundle", "", "delta-debug a failure bundle down to the smallest nemesis schedule that still reproduces its verdict")
 	shrinkOut := fs.String("shrink-out", "", "directory for the shrunk bundle (default: <shrink-bundle>-shrunk)")
 	shrinkAttempts := fs.Int("shrink-attempts", 3, "replays of each candidate schedule before it is rejected")
@@ -100,6 +101,10 @@ func mainCLI(args []string) int {
 		fmt.Fprintf(os.Stderr, "fuss: unexpected argument %q (subcommands: %s)\n", fs.Arg(0), strings.Join(RootSubcommands, ", "))
 		return exitSetup
 	}
+	if *repeat < 1 {
+		fmt.Fprintln(os.Stderr, "fuss: -repeat must be at least 1")
+		return exitSetup
+	}
 	junitXMLPath = *junitXML
 	stepSummaryPath = *stepSummary
 	junitReplayName = ""
@@ -120,6 +125,10 @@ func mainCLI(args []string) int {
 			return exitSetup
 		}
 		return runRegressions(*regressionsPath, *jsonFlag, *strictExit)
+	}
+	if visitedFlag(fs, "repeat") && *replayBundlePath == "" && *shrinkBundle == "" {
+		fmt.Fprintln(os.Stderr, "fuss: -repeat is only supported with -replay-bundle or -shrink-bundle")
+		return exitSetup
 	}
 	if *showVersion {
 		fmt.Println(versionString())
@@ -148,7 +157,13 @@ func mainCLI(args []string) int {
 			return exitSetup
 		}
 	}
-	if *strictExit && (*replayBundlePath != "" || *shrinkBundle != "") {
+	if *strictExit && *shrinkBundle != "" {
+		fmt.Fprintln(os.Stderr, strictExitModeError)
+		return exitSetup
+	}
+	// -repeat=1 keeps the historical rejection. A multi-attempt replay may
+	// use -strict-exit so an inconclusive-only miss exits 4.
+	if *strictExit && *replayBundlePath != "" && *repeat <= 1 {
 		fmt.Fprintln(os.Stderr, strictExitModeError)
 		return exitSetup
 	}
@@ -165,14 +180,18 @@ func mainCLI(args []string) int {
 		if *targetConfig != "" || *adapterName != "" {
 			fatal(fmt.Errorf("-shrink-bundle loads the scenario from the bundle"))
 		}
-		return shrinkSavedBundle(*shrinkBundle, *shrinkOut, *target, *shrinkAttempts, 0, *jsonFlag)
+		verify := *shrinkAttempts
+		if visitedFlag(fs, "repeat") {
+			verify = *repeat
+		}
+		return shrinkSavedBundle(*shrinkBundle, *shrinkOut, *target, *shrinkAttempts, 0, *jsonFlag, verify)
 	}
 	if *replayBundlePath != "" {
 		if *targetConfig != "" || *adapterName != "" {
 			fatal(fmt.Errorf("-replay-bundle loads the scenario from the bundle"))
 		}
-		noteStepScenario(*replayBundlePath, "replay", false, "", *replayBundlePath)
-		return replaySavedBundle(*replayBundlePath, *target, *jsonFlag)
+		noteStepScenario(*replayBundlePath, "replay", *strictExit && *repeat > 1, "", *replayBundlePath)
+		return replaySavedBundle(*replayBundlePath, *target, *jsonFlag, *repeat, *strictExit)
 	}
 	if *exportEDN != "" && *n != 1 {
 		fatal(fmt.Errorf("-export-edn records one seed; -n must be 1"))
@@ -246,29 +265,40 @@ func firstNonEmpty(values ...string) string {
 // shrinkCommand runs `fuss shrink <bundle-dir>`. Each schedule is replayed
 // sequentially up to -attempts times, reusing the bundle seed.
 func shrinkCommand(args []string) int {
-	fs, out, attempts, maxSteps := newShrinkCommandFlags()
+	fs, out, attempts, maxSteps, repeat, jsonFlag := newShrinkCommandFlags()
 	if err := fs.Parse(reorderShrinkArgs(args)); err != nil {
 		return exitSetup
+	}
+	repeatN := *attempts
+	if visitedFlag(fs, "repeat") {
+		if *repeat < 1 {
+			fmt.Fprintln(os.Stderr, "fuss: -repeat must be at least 1")
+			return exitSetup
+		}
+		repeatN = *repeat
 	}
 	if *attempts < 1 {
 		fmt.Fprintln(os.Stderr, "fuss: -attempts must be at least 1")
 		return exitSetup
 	}
 	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "fuss: usage: fuss shrink <bundle-dir> [-out dir] [-attempts N] [-max-steps N]")
+		fmt.Fprintln(os.Stderr, "fuss: usage: fuss shrink <bundle-dir> [-out dir] [-attempts N] [-max-steps N] [-repeat N]")
 		return exitSetup
 	}
-	return shrinkSavedBundle(fs.Arg(0), *out, "", *attempts, *maxSteps, false)
+	return shrinkSavedBundle(fs.Arg(0), *out, "", *attempts, *maxSteps, *jsonFlag, repeatN)
 }
 
 // newShrinkCommandFlags builds the fuss shrink flag set. -attempts defaults to 3.
-func newShrinkCommandFlags() (fs *flag.FlagSet, out *string, attempts *int, maxSteps *int) {
+// -repeat defaults to 0, which means "use -attempts" for the final verification.
+func newShrinkCommandFlags() (fs *flag.FlagSet, out *string, attempts *int, maxSteps *int, repeat *int, jsonFlag *bool) {
 	fs = flag.NewFlagSet("fuss shrink", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	out = fs.String("out", "", "directory for the shrunk bundle (default: <bundle-dir>-shrunk)")
 	attempts = fs.Int("attempts", 3, "sequential replays of each schedule before it is rejected")
 	maxSteps = fs.Int("max-steps", 0, "maximum candidate replays; 0 means no cap")
-	return fs, out, attempts, maxSteps
+	repeat = fs.Int("repeat", 0, "final verification attempts on the minimal schedule; 0 uses -attempts")
+	jsonFlag = fs.Bool("json", false, "print the shrink report as one JSON object")
+	return fs, out, attempts, maxSteps, repeat, jsonFlag
 }
 
 // reorderShrinkArgs lets flags follow the bundle directory. The standard
@@ -284,7 +314,7 @@ func reorderShrinkArgs(args []string) []string {
 		if len(a) > 1 && strings.HasPrefix(a, "-") {
 			flags = append(flags, a)
 			name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
-			if (name == "out" || name == "max-steps" || name == "attempts") && !hasValue {
+			if (name == "out" || name == "max-steps" || name == "attempts" || name == "repeat") && !hasValue {
 				i++
 				if i < len(args) {
 					flags = append(flags, args[i])

@@ -37,6 +37,9 @@ type shrinkReport struct {
 	capped        bool
 	kept          []NemesisEvent
 	out           string
+	reproHits     int
+	reproAttempts int
+	reproRate     string
 }
 
 // shrinkCall is one sequential replay of a candidate schedule.
@@ -151,9 +154,12 @@ func canonicalPath(path string) string {
 	}
 }
 
-func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json bool) int {
+func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json bool, repeat int) int {
 	if attempts < 1 {
 		fatal(fmt.Errorf("-shrink-attempts must be at least 1"))
+	}
+	if repeat < 1 {
+		repeat = attempts
 	}
 	if maxSteps < 0 {
 		fatal(fmt.Errorf("-max-steps must be nonnegative"))
@@ -231,9 +237,50 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json
 			}
 			return exitSetup
 		}
+		hits, err := verifyShrinkRepro(ctx, adapter, bin, b, rep.kept, repeat)
+		if err != nil {
+			if ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "fuss: shrink: %s\n", err)
+			}
+			return exitSetup
+		}
+		if err := annotateTriageRepro(rep.out, hits, repeat); err != nil {
+			fmt.Fprintf(os.Stderr, "fuss: shrink: %s\n", err)
+			return exitSetup
+		}
+		rep.reproHits = hits
+		rep.reproAttempts = repeat
+		rep.reproRate = reproRate(hits, repeat)
 		printShrinkReport(rep)
+		if hits == 0 {
+			return exitFail
+		}
 		return exitPass
 	})
+}
+
+// verifyShrinkRepro replays the minimal schedule repeat times and counts
+// attempts whose verdict and check reason still match the saved bundle.
+// It does not write into the input bundle.
+func verifyShrinkRepro(ctx context.Context, adapter *YAMLAdapter, bin string, b *replayBundle, events []NemesisEvent, repeat int) (int, error) {
+	hits := 0
+	for attempt := 1; attempt <= repeat; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return hits, err
+		}
+		verdict, obs, err := adapter.runShrinkTrial(ctx, b.Seed, bin, !b.NoKill, append([]NemesisEvent(nil), events...))
+		dropShrinkDir(obs)
+		if err != nil {
+			return hits, err
+		}
+		if b.CheckReason != "" && obs.facts.CheckReason != b.CheckReason {
+			verdict = ""
+		}
+		if verdict == b.Verdict {
+			hits++
+		}
+	}
+	return hits, nil
 }
 
 func autoShrinkTrial(ctx context.Context, y *YAMLAdapter, bin string, seed int64, result *adapterTrialResult, attempts int, doKill bool) (map[string]any, error) {
@@ -609,10 +656,13 @@ func printShrinkReport(rep shrinkReport) {
 		say("  %s\n", lines[i])
 	}
 	say("wrote %s\n", rep.out)
+	if rep.reproAttempts > 0 {
+		say("reproduced %s\n", rep.reproRate)
+	}
 	if rep.capped {
 		say("stopped at -max-steps with the smallest reproducing schedule found so far\n")
 	}
-	emit(map[string]any{
+	rec := map[string]any{
 		"type":           "shrink",
 		"before":         rep.before,
 		"after":          rep.after,
@@ -622,7 +672,13 @@ func printShrinkReport(rep shrinkReport) {
 		"capped":         rep.capped,
 		"out":            rep.out,
 		"events":         lines,
-	})
+	}
+	if rep.reproAttempts > 0 {
+		rec["repro_hits"] = rep.reproHits
+		rec["repro_attempts"] = rep.reproAttempts
+		rec["repro_rate"] = rep.reproRate
+	}
+	emit(rec)
 }
 
 func formatShrinkEvent(ev NemesisEvent) string {

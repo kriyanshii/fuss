@@ -28,6 +28,9 @@ type Report struct {
 	SavedVerdict  string
 	ReplayVerdict string
 	ReplayMatch   bool
+	ReproHits     int
+	ReproAttempts int
+	ReproRate     string
 	PassCount     int
 	FailCount     int
 	IncCount      int
@@ -285,6 +288,17 @@ func writeReplayTable(b *strings.Builder, r Report) {
 	fmt.Fprintf(b, "|---|---|---|---:|\n")
 	fmt.Fprintf(b, "| `%s` | `%s` | `%s` | `%d` |\n\n",
 		escapeCell(r.SavedVerdict), escapeCell(r.ReplayVerdict), match, r.ExitCode)
+	if r.ReproAttempts > 1 {
+		rate := r.ReproRate
+		if rate == "" {
+			rate = fmt.Sprintf("%d/%d", r.ReproHits, r.ReproAttempts)
+		}
+		pct := 0
+		if r.ReproAttempts > 0 {
+			pct = r.ReproHits * 100 / r.ReproAttempts
+		}
+		fmt.Fprintf(b, "Reproduced: `%s` (%d%%)\n\n", escapeCell(rate), pct)
+	}
 	writeFencedBash(b, fmt.Sprintf("fuss -replay-bundle %s -json", shellQuote(r.ReplayBundle)))
 }
 

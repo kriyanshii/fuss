@@ -41,6 +41,9 @@ type triageDoc struct {
 	OpExcerpt            []opExcerpt       `json:"op_excerpt"`
 	OpExcerptTruncated   bool              `json:"op_excerpt_truncated"`
 	LogTails             []triageLogTail   `json:"log_tails"`
+	ReproHits            int               `json:"repro_hits,omitempty"`
+	ReproAttempts        int               `json:"repro_attempts,omitempty"`
+	ReproRate            string            `json:"repro_rate,omitempty"`
 }
 
 // opExcerpt is one history operation plus the node that owned its target.
@@ -299,6 +302,48 @@ func shrinkReasons(doc *triageDoc) bool {
 		}
 	}
 	return shrunk
+}
+
+// annotateTriageRepro records the final verification rate on an existing
+// triage.json. A missing file is left alone so a PASS bundle stays without one.
+func annotateTriageRepro(dir string, hits, attempts int) error {
+	path := filepath.Join(dir, "triage.json")
+	body, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var doc triageDoc
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return fmt.Errorf("triage.json: %w", err)
+	}
+	doc.ReproHits = hits
+	doc.ReproAttempts = attempts
+	doc.ReproRate = reproRate(hits, attempts)
+	if err := fitTriage(&doc); err != nil {
+		return err
+	}
+	out, err := marshalTriage(doc)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, out, 0o644)
+}
+
+// readTriageRepro returns the optional reproduction fields. A missing or
+// unreadable triage.json, or one that omits the fields, reports attempts 0.
+func readTriageRepro(dir string) (hits, attempts int, rate string) {
+	body, err := os.ReadFile(filepath.Join(dir, "triage.json"))
+	if err != nil {
+		return 0, 0, ""
+	}
+	var doc triageDoc
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return 0, 0, ""
+	}
+	return doc.ReproHits, doc.ReproAttempts, doc.ReproRate
 }
 
 func marshalTriage(doc triageDoc) ([]byte, error) {

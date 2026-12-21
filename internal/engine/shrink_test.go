@@ -1178,7 +1178,7 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 	const seed int64 = 42
 
 	t.Run("default flag is 3", func(t *testing.T) {
-		fs, _, attempts, _ := newShrinkCommandFlags()
+		fs, _, attempts, _, _, _ := newShrinkCommandFlags()
 		if err := fs.Parse([]string{}); err != nil {
 			t.Fatal(err)
 		}

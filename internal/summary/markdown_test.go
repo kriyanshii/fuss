@@ -99,6 +99,22 @@ func TestRenderMarkdownGoldens(t *testing.T) {
 			},
 		},
 		{
+			name: "replay_repro_flaky",
+			report: Report{
+				Scenario: "bundles/seed-1", Mode: "replay", ExitCode: 0,
+				ReplayBundle: "bundles/seed-1", SavedVerdict: "LOST WRITE", ReplayVerdict: "LOST WRITE", ReplayMatch: true,
+				ReproHits: 2, ReproAttempts: 3, ReproRate: "2/3",
+			},
+		},
+		{
+			name: "replay_repro_deterministic",
+			report: Report{
+				Scenario: "bundles/seed-1", Mode: "replay", ExitCode: 0,
+				ReplayBundle: "bundles/seed-1", SavedVerdict: "LOST WRITE", ReplayVerdict: "LOST WRITE", ReplayMatch: true,
+				ReproHits: 3, ReproAttempts: 3, ReproRate: "3/3",
+			},
+		},
+		{
 			name: "regressions_pass",
 			report: Report{
 				Mode: "regressions", Manifest: "regressions.yaml", ExitCode: 0,

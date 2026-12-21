@@ -1,0 +1,79 @@
+# Probe B (Positive Control): Pre-Existing Synced Bucket + PutObject under --fsync.
+# Pre-creates preexisting-bucket via S3 CreateBucket and fsyncs both <root>/preexisting-bucket
+# and <root> once before warmup starts. Workload performs PutObject + GetObject into
+# preexisting-bucket across crashfs power_cut.
+name: versitygw-probe-b
+binary:
+  default: versitygw
+env:
+  ROOT_ACCESS_KEY_ID: vgw-admin
+  ROOT_SECRET_ACCESS_KEY: fuss-vgw-secret-key
+  VGW_FSYNC: "true"
+topology:
+  nodes: 1
+  crash_fs: true
+  crash_fs_io_mode: write_through
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/sh
+    - examples/versitygw/scripts/start-versitygw.sh
+    - "${data_dir}"
+    - "${client_port}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/versitygw/scripts/ready-preexisting.sh
+      - "${client_port}"
+      - "${data_dir}"
+      - "${dir}"
+      - examples/versitygw/bin/s3op
+    contains: "OK"
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 16s
+  interval: 16s
+  quiet_period: 8s
+  actions:
+    - type: power_cut
+      scope: single
+      target: "0"
+      restart_delay: 500ms
+workload:
+  driver: exec_op
+  workers: 2
+  rate: 4
+  keyspace: 256
+  timeout: 8s
+  targets: "${client_addrs}"
+  exec:
+    put:
+      - examples/versitygw/bin/s3op
+      - put-preexisting
+      - "http://${target}"
+      - "${key}"
+      - "${value}"
+      - vgw-admin
+      - fuss-vgw-secret-key
+    get:
+      - examples/versitygw/bin/s3op
+      - get-preexisting
+      - "http://${target}"
+      - "${key}"
+      - ignored
+      - vgw-admin
+      - fuss-vgw-secret-key
+properties:
+  always:
+    - set: {}
+  eventually:
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired:
+        action: power_cut

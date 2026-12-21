@@ -1718,6 +1718,48 @@ func TestVaultS3YAMLLoads(t *testing.T) {
 	}
 }
 
+func TestVersityGWYAMLLoads(t *testing.T) {
+	for _, tc := range []struct {
+		path, name, putOp, getOp, readySubstr string
+	}{
+		{"examples/versitygw/versitygw-probe-a.yaml", "versitygw-probe-a", "put-new", "get-new", "curl"},
+		{"examples/versitygw/versitygw-probe-b.yaml", "versitygw-probe-b", "put-preexisting", "get-preexisting", "examples/versitygw/scripts/ready-preexisting.sh"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := LoadYAMLTarget(tc.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if a.cfg.Name != tc.name || len(a.cfg.KnownBugs) != 0 {
+				t.Fatalf("name %q known_bugs %d", a.cfg.Name, len(a.cfg.KnownBugs))
+			}
+			if a.cfg.Env["VGW_FSYNC"] != "true" {
+				t.Fatalf("VGW_FSYNC = %q, want true", a.cfg.Env["VGW_FSYNC"])
+			}
+			topo := a.cfg.Topology
+			if topo.Nodes != 1 || !topo.CrashFS || topo.CrashFSIOMode != "write_through" || !topo.ClientViaProxy {
+				t.Fatalf("topology %+v", topo)
+			}
+			start := strings.Join(topo.Start, " ")
+			if !strings.Contains(start, "examples/versitygw/scripts/start-versitygw.sh") || !strings.Contains(start, "${binary}") {
+				t.Fatalf("start %v", topo.Start)
+			}
+			ready := strings.Join(topo.Ready.Command, " ")
+			if !strings.Contains(ready, tc.readySubstr) || topo.Ready.Contains != "OK" {
+				t.Fatalf("ready %+v", topo.Ready)
+			}
+			put := strings.Join(a.cfg.Workload.Exec.Put, " ")
+			get := strings.Join(a.cfg.Workload.Exec.Get, " ")
+			if !strings.Contains(put, "examples/versitygw/bin/s3op "+tc.putOp) || !strings.Contains(get, "examples/versitygw/bin/s3op "+tc.getOp) {
+				t.Fatalf("put %v get %v", a.cfg.Workload.Exec.Put, a.cfg.Workload.Exec.Get)
+			}
+			if a.cfg.Workload.Driver != "exec_op" {
+				t.Fatalf("driver %s", a.cfg.Workload.Driver)
+			}
+		})
+	}
+}
+
 func TestWoodpeckerYAMLLoads(t *testing.T) {
 	for _, tc := range []struct {
 		path, name, action string

@@ -227,7 +227,7 @@ For node-targeted nemesis actions, set `target` to an explicit index such as `"0
 
 ### Membership commands
 
-`run_command` execs `cmd` directly (no shell unless `cmd` starts one). `target` is `random`, `none`, or a node id such as `node_1`. The default `on_error` is `record`: a non-zero exit is stored on the nemesis event and the trial continues. `fail_trial` aborts the nemesis. `timeout` defaults to `10s`.
+`run_command` execs `cmd` directly (no shell unless `cmd` starts one). `target` is `random`, `none`, or a node id such as `node_1`. The default `on_error` is `record`: an exit outside `expect_exit` is stored on the nemesis event and the trial continues. `fail_trial` aborts the nemesis when the inject does not land. `timeout` defaults to `10s`. `expect_exit` defaults to `[0]`. An inject lands only when it exits with a listed code and does not time out; `fault_action_fired` for `run_command` or the action `name` counts landed injects only.
 
 `heal_cmd` requires `duration` greater than zero. Fuss runs `heal_cmd` for the same target after that hold. Replay fires the recorded inject and heal in order. Shrink drops or keeps that pair together.
 

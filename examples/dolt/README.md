@@ -16,9 +16,18 @@ Zero-dependency MySQL v10 wire-protocol `pipe_op` worker and `pkg/elle` (`check.
   - [`scenario_dolt_faults.yaml`](scenario_dolt_faults.yaml): Cross-platform (macOS & Linux) scenario combining `SERIALIZABLE` `check.list_append` with `pause_node` (`SIGSTOP`/`SIGCONT`) and `kill_node` (`SIGKILL` + restart).
   - [`scenario_dolt_crashfs.yaml`](scenario_dolt_crashfs.yaml): Linux `/dev/fuse` `crashfs` (`write_through`) durability scenario combining `power_cut` (unsynced rollback + `torn_writes: true`, `sector_size: 4096`), `kill_node` restarts, mid-run `run_command` (`expect_exit: [0]`), and post-heal `check.convergence` verifying every acknowledged append survives in `list_ops`.
 - Lifecycle & verification scripts:
-  - [`scripts/start-dolt.sh`](scripts/start-dolt.sh): Initializes a Dolt repo only when `${data_dir}/.dolt` is absent (preserving state across restarts) and `exec`s `dolt sql-server --host 127.0.0.1 --port <port> --user root --password ""`.
+  - [`scripts/start-dolt.sh`](scripts/start-dolt.sh): Initializes a Dolt repo only when `${data_dir}/.dolt` is absent (preserving state across restarts) and `exec`s `dolt sql-server --host 127.0.0.1 --port <port>` (Dolt v2.x defaults to user `root` with empty password).
   - [`scripts/ready-dolt.sh`](scripts/ready-dolt.sh): Zero-dependency readiness probe via `doltworker -ping`.
   - [`scripts/verify-dolt-acks.sh`](scripts/verify-dolt-acks.sh): Post-heal durability verifier via `doltworker -verify-acks`.
+
+## Verified Live Results (Dolt v2.8.6)
+
+Recorded directly from Fuss `-json` output on macOS (`darwin/arm64`) against unmodified `dolt version 2.8.6` (`/usr/local/bin/dolt`). On connection setup, Dolt v2.8.6 accepts `SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE` and reports `@@transaction_isolation=SERIALIZABLE`, yet commits concurrent overlapping read-then-append transactions with zero serialization aborts:
+
+| Target | Scenario | Mode / Isolation | Seeds | Verdict (`-json`) | Total Acks (per seed) | Exit | Notes |
+| --- | --- | --- | ---: | --- | --- | ---: | --- |
+| Dolt `2.8.6` | [`scenario_dolt_serializable.yaml`](scenario_dolt_serializable.yaml) | `SERIALIZABLE` (`@@transaction_isolation=SERIALIZABLE`) | 3 | `3/3 ISOLATION VIOLATION` | `1,200` (`400 / 400 / 400`) | `1` | `incompatible-order` across keys on all 3 seeds (seed 1: `k0: [1 4 5 3] vs [1 2 4 5 3 ...]`, seed 2: `k7: [1..9] vs [1..8 10 9 ...]`, seed 3: `k0: [5] vs [2 5 6 4 1 3 ...]`; rules out `read-committed` through `strict-serializable`). `-replay-bundle /tmp/dolt-serializable-failed/seed-1` exited `0`; `fuss shrink` minimized `3 faults -> 0 faults` (`3/3` reproduced, witness `k13: [1] vs [2 1 3 ...]`). |
+| Dolt `2.8.6` | [`scenario_dolt_faults.yaml`](scenario_dolt_faults.yaml) | `SERIALIZABLE` (`pause_node` + `kill_node`) | 2 | `2/2 ISOLATION VIOLATION` | `3,868` (`1,867 / 2,001`) | `1` | `all_nodes_ready: 2/2`, `pause_node: 2/2`, `kill_node: 1/2`; `incompatible-order` on both seeds (seed 1: `k45`, seed 2: `k48`). |
 
 ## Prerequisites
 

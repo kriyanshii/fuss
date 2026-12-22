@@ -32,6 +32,4 @@ fi
 
 exec "$dolt_bin" sql-server \
   --host 127.0.0.1 \
-  --port "$client_port" \
-  --user root \
-  --password ""
+  --port "$client_port"

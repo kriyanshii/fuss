@@ -143,6 +143,9 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 		}
 	}
 	needsRead := cfg.Check.Porcupine != nil || cfg.Check.Set != nil
+	if needsRead && w.Driver == "pipe_op" && cfg.Check.ListAppend != nil && cfg.Check.ListAppend.configured() {
+		return fmt.Errorf("target-config %s: check.porcupine and check.set cannot be combined with workload.driver pipe_op and check.list_append", path)
+	}
 	if needsRead && w.Driver == "http_kv" && w.Get.URL == "" {
 		return fmt.Errorf("target-config %s: porcupine and set need workload.get", path)
 	}

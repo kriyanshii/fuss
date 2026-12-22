@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,14 +26,15 @@ type pipeSlot struct {
 
 // pipePool is a 1:1 slot pool backing pipe_kv and pipe_op.
 type pipePool struct {
-	cfg     PipeConfig
-	addrs   []string
-	slots   []pipeSlot
-	nextPID atomic.Int64
-	closed  atomic.Bool
-	fatalMu sync.Mutex
-	fatal   error
-	cancel  context.CancelFunc
+	cfg         PipeConfig
+	addrs       []string
+	slots       []pipeSlot
+	nextPID     atomic.Int64
+	closed      atomic.Bool
+	fatalMu     sync.Mutex
+	fatal       error
+	cancel      context.CancelFunc
+	trialCancel context.CancelFunc
 }
 
 func startPipePool(cfg PipeConfig, workers int, addrs []string) (*pipePool, error) {
@@ -67,7 +69,20 @@ func (p *pipePool) setCancel(cancel context.CancelFunc) {
 	p.fatalMu.Unlock()
 }
 
+func (p *pipePool) setTrialCancel(cancel context.CancelFunc) {
+	if p == nil {
+		return
+	}
+	p.fatalMu.Lock()
+	p.trialCancel = cancel
+	p.fatalMu.Unlock()
+}
+
 func (p *pipePool) Fatal() error {
+	return p.FatalErr()
+}
+
+func (p *pipePool) FatalErr() error {
 	if p == nil {
 		return nil
 	}
@@ -85,9 +100,13 @@ func (p *pipePool) tripFatal(err error) {
 		p.fatal = err
 	}
 	cancel := p.cancel
+	trialCancel := p.trialCancel
 	p.fatalMu.Unlock()
 	if cancel != nil {
 		cancel()
+	}
+	if trialCancel != nil {
+		trialCancel()
 	}
 	_ = p.Close()
 }
@@ -160,20 +179,22 @@ func (p *pipePool) Call(ctx context.Context, slot int, req PipeRequest) (PipeRes
 		wdead.kill()
 		s.mu.Lock()
 		p.noteCrashLocked(s, tail)
-		s.pid = int(p.nextPID.Add(1))
-		pid = s.pid
 		if s.tripped != nil {
 			trip := s.tripped
+			oldPID := s.pid
+			s.pid = int(p.nextPID.Add(1))
 			s.mu.Unlock()
 			p.tripFatal(trip)
-			return PipeResponse{Status: PipeStatusInfo, Error: trip.Error()}, pid, trip
+			return PipeResponse{Status: PipeStatusInfo, Error: trip.Error()}, oldPID, trip
 		}
 	}
 	if s.worker == nil {
 		if err := p.spawnLocked(s, slot); err != nil {
+			oldPID := s.pid
+			s.pid = int(p.nextPID.Add(1))
 			s.mu.Unlock()
 			p.tripFatal(err)
-			return PipeResponse{Status: PipeStatusInfo, Error: err.Error()}, pid, err
+			return PipeResponse{Status: PipeStatusInfo, Error: err.Error()}, oldPID, err
 		}
 	}
 	w := s.worker
@@ -368,16 +389,23 @@ func (p *pipePool) kv(ctx context.Context, slot int, op, key, value, old, target
 }
 
 func (p *pipePool) txn(ctx context.Context, slot int, target string, invoke []elle.MicroOp) ([]elle.MicroOp, elle.OpType, int) {
+	return p.txnTimeout(ctx, slot, target, invoke, p.cfg.OpTimeout)
+}
+
+func (p *pipePool) txnTimeout(ctx context.Context, slot int, target string, invoke []elle.MicroOp, timeout time.Duration) ([]elle.MicroOp, elle.OpType, int) {
 	raw, err := encodeElleMops(invoke)
 	pid := p.PID(slot)
 	if err != nil {
 		return nil, elle.OpInfo, pid
 	}
+	if timeout <= 0 {
+		timeout = p.cfg.OpTimeout
+	}
 	req := PipeRequest{
 		Op:        "txn",
 		Target:    target,
 		Mops:      raw,
-		TimeoutMS: p.cfg.OpTimeout.Milliseconds(),
+		TimeoutMS: timeout.Milliseconds(),
 	}
 	resp, usedPID, callErr := p.Call(ctx, slot, req)
 	if callErr != nil {
@@ -389,6 +417,7 @@ func (p *pipePool) txn(ctx context.Context, slot int, target string, invoke []el
 	case PipeStatusOK:
 		completed, ok := decodeElleMops(resp.Mops, invoke)
 		if !ok {
+			p.resetSlot(slot)
 			return nil, elle.OpInfo, usedPID
 		}
 		return completed, elle.OpOk, usedPID
@@ -414,7 +443,7 @@ func encodeElleMops(mops []elle.MicroOp) (json.RawMessage, error) {
 }
 
 func decodeElleMops(raw json.RawMessage, invoke []elle.MicroOp) ([]elle.MicroOp, bool) {
-	if len(raw) == 0 {
+	if len(raw) == 0 || string(raw) == "null" {
 		return nil, false
 	}
 	var rows [][]json.RawMessage
@@ -427,7 +456,7 @@ func decodeElleMops(raw json.RawMessage, invoke []elle.MicroOp) ([]elle.MicroOp,
 	out := make([]elle.MicroOp, len(invoke))
 	for i, want := range invoke {
 		parts := rows[i]
-		if len(parts) < 2 {
+		if len(parts) != 3 {
 			return nil, false
 		}
 		var kind, key string
@@ -442,25 +471,20 @@ func decodeElleMops(raw json.RawMessage, invoke []elle.MicroOp) ([]elle.MicroOp,
 		}
 		switch want.Kind {
 		case elle.MicroRead:
-			if kind != "r" && kind != "read" {
+			if kind != "r" {
 				return nil, false
 			}
-			var vals []int64
-			if len(parts) >= 3 && string(parts[2]) != "null" {
-				if err := json.Unmarshal(parts[2], &vals); err != nil {
-					return nil, false
-				}
+			vals, ok := decodeElleReadList(parts[2])
+			if !ok {
+				return nil, false
 			}
 			out[i] = elle.MicroOp{Kind: elle.MicroRead, Key: want.Key, Read: vals}
 		case elle.MicroAppend:
-			if kind != "append" && kind != "w" {
+			if kind != "append" {
 				return nil, false
 			}
-			if len(parts) < 3 {
-				return nil, false
-			}
-			var v int64
-			if err := json.Unmarshal(parts[2], &v); err != nil || v != want.Append {
+			v, ok := parseJSONInt64Token(parts[2])
+			if !ok || v != want.Append {
 				return nil, false
 			}
 			out[i] = elle.MicroOp{Kind: elle.MicroAppend, Key: want.Key, Append: v}
@@ -469,6 +493,44 @@ func decodeElleMops(raw json.RawMessage, invoke []elle.MicroOp) ([]elle.MicroOp,
 		}
 	}
 	return out, true
+}
+
+func decodeElleReadList(raw json.RawMessage) ([]int64, bool) {
+	trim := strings.TrimSpace(string(raw))
+	if trim == "" || trim == "null" || trim[0] != '[' {
+		return nil, false
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(raw, &elems); err != nil {
+		return nil, false
+	}
+	vals := make([]int64, 0, len(elems))
+	for _, elem := range elems {
+		v, ok := parseJSONInt64Token(elem)
+		if !ok {
+			return nil, false
+		}
+		vals = append(vals, v)
+	}
+	return vals, true
+}
+
+func parseJSONInt64Token(raw json.RawMessage) (int64, bool) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" || s == "true" || s == "false" {
+		return 0, false
+	}
+	if s[0] == '"' || s[0] == '{' || s[0] == '[' {
+		return 0, false
+	}
+	if strings.ContainsAny(s, ".eE") {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 func isPipeDriver(driver string) bool {

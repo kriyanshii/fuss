@@ -53,11 +53,13 @@ type yamlListAppend struct {
 	CycleSearchTimeout string   `yaml:"cycle_search_timeout"`
 	MinOkTxns          *int     `yaml:"min_ok_txns"`
 
-	present            bool
-	models             []elle.Model
-	txnTimeout         time.Duration
-	cycleSearchTimeout time.Duration
-	minOkTxns          int
+	present             bool
+	models              []elle.Model
+	txnTimeout          time.Duration
+	txnTimeoutExplicit  bool
+	concurrencyExplicit bool
+	cycleSearchTimeout  time.Duration
+	minOkTxns           int
 }
 
 func (c *yamlListAppend) UnmarshalYAML(n *yaml.Node) error {
@@ -144,6 +146,9 @@ type listAppendRun struct {
 	workersDone <-chan struct{}
 }
 
+// testListAppendBeforeElle is set by tests to observe pool teardown order.
+var testListAppendBeforeElle func()
+
 func validateListAppend(path string, cfg *yamlTarget) error {
 	if cfg == nil || cfg.Check.ListAppend == nil {
 		return nil
@@ -159,6 +164,9 @@ func validateListAppend(path string, cfg *yamlTarget) error {
 	} else if err := validateListAppendTemplates(path, c.Endpoint); err != nil {
 		return err
 	}
+	if cfg.Workload.Driver == "pipe_op" && (cfg.Check.Porcupine != nil || cfg.Check.Set != nil) {
+		return fmt.Errorf("target-config %s: check.porcupine and check.set cannot be combined with workload.driver pipe_op and check.list_append", path)
+	}
 	if len(c.Models) == 0 {
 		c.Models = []string{listAppendDefaultModels}
 	}
@@ -170,11 +178,23 @@ func validateListAppend(path string, cfg *yamlTarget) error {
 		}
 		c.models = append(c.models, m)
 	}
+	if c.Concurrency != 0 {
+		c.concurrencyExplicit = true
+	}
 	if c.Concurrency == 0 {
 		c.Concurrency = listAppendDefaultConcurrency
 	}
 	if c.Concurrency < 1 {
 		return fmt.Errorf("target-config %s: check.list_append concurrency must be >= 1", path)
+	}
+	if cfg.Workload.Driver == "pipe_op" && c.concurrencyExplicit {
+		workers := cfg.Workload.Workers
+		if workers <= 0 {
+			workers = 1
+		}
+		if c.Concurrency != workers {
+			return fmt.Errorf("target-config %s: check.list_append concurrency %d does not match workload.workers %d; configure workload.workers", path, c.Concurrency, workers)
+		}
 	}
 	if c.OpsPerTxn == 0 {
 		c.OpsPerTxn = listAppendDefaultOpsPerTxn
@@ -208,6 +228,7 @@ func validateListAppend(path string, cfg *yamlTarget) error {
 			return fmt.Errorf("target-config %s: check.list_append txn_timeout %q must be > 0", path, c.TxnTimeout)
 		}
 		c.txnTimeout = d
+		c.txnTimeoutExplicit = true
 	}
 	if strings.TrimSpace(c.CycleSearchTimeout) == "" {
 		c.cycleSearchTimeout = listAppendDefaultCycleSearchTimeout
@@ -336,12 +357,24 @@ func (y *YAMLAdapter) startListAppend(t *BaseTrial, rng *rand.Rand) (func(), err
 	for w := 0; w < workers; w++ {
 		workerRNG[w] = deriveRand(rng)
 	}
-	targets := splitTargets(expandWorkload(y.cfg.Workload.Targets, y.workloadVars(t, nil)))
+	targetSpec := y.cfg.Workload.Targets
+	if usePipe && strings.TrimSpace(targetSpec) == "" {
+		targetSpec = "${client_addrs}"
+	}
+	targets := splitTargets(expandWorkload(targetSpec, y.workloadVars(t, nil)))
 	if rt, ok := t.Data()["topology"].(*topologyRuntime); ok {
-		targets = splitTargets(expandWorkload(y.cfg.Workload.Targets, y.workloadVars(t, rt)))
+		targets = splitTargets(expandWorkload(targetSpec, y.workloadVars(t, rt)))
 	}
 	if len(targets) == 0 {
 		targets = []string{""}
+	}
+	txnTimeout := cfg.txnTimeout
+	if usePipe && !cfg.txnTimeoutExplicit {
+		if y.cfg.Workload.timeout > 0 {
+			txnTimeout = y.cfg.Workload.timeout
+		} else {
+			txnTimeout = pipeDefaultOpTimeout
+		}
 	}
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
@@ -366,7 +399,9 @@ func (y *YAMLAdapter) startListAppend(t *BaseTrial, rng *rand.Rand) (func(), err
 				var status elle.OpType
 				if usePipe {
 					target := targets[slot%len(targets)]
-					completed, status, proc = pool.txn(ctx, slot, target, invoke)
+					txnCtx, txnCancel := context.WithTimeout(ctx, txnTimeout)
+					completed, status, proc = pool.txnTimeout(txnCtx, slot, target, invoke, txnTimeout)
+					txnCancel()
 				} else {
 					completed, status = postListAppendTxn(ctx, client, endpoint, invoke, cfg.txnTimeout)
 				}
@@ -397,12 +432,26 @@ func (y *YAMLAdapter) startListAppend(t *BaseTrial, rng *rand.Rand) (func(), err
 	stop := func() {
 		once.Do(func() {
 			cancel()
-			timer := time.NewTimer(cfg.txnTimeout)
+			timer := time.NewTimer(txnTimeout)
 			defer timer.Stop()
 			select {
 			case <-workersDone:
 			case <-timer.C:
 				<-workersDone
+			}
+			if usePipe && pool != nil {
+				_ = pool.Close()
+			}
+			if usePipe && pool != nil {
+				if fatal := pool.FatalErr(); fatal != nil {
+					t.Data()["pipe_fatal"] = fatal
+					t.Data()["list_append_skipped"] = true
+					close(done)
+					return
+				}
+			}
+			if testListAppendBeforeElle != nil {
+				testListAppendBeforeElle()
 			}
 			mu.Lock()
 			hist := append([]elle.Op(nil), history...)

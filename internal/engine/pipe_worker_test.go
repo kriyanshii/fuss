@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"strconv"
@@ -129,11 +130,47 @@ func TestPipeHelperProcess(t *testing.T) {
 			delete(store, req.Key)
 			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK})
 		case "txn":
+			if path := os.Getenv("GO_PIPE_TARGET_FILE"); path != "" {
+				_ = os.WriteFile(path, []byte(req.Target), 0o644)
+			}
 			if mode == "toolong" {
 				fmt.Fprintln(os.Stdout, strings.Repeat("x", 300))
 				continue
 			}
+			if mode == "txnhang" {
+				select {}
+			}
+			if mode == "crashloopmid" {
+				if flag := os.Getenv("GO_PIPE_CRASH_FLAG"); flag != "" {
+					_ = os.WriteFile(flag, []byte("1"), 0o644)
+				}
+				fmt.Fprintln(os.Stderr, "pipe-helper-crashop")
+				os.Exit(1)
+			}
+			if mode == "txnnullread" {
+				fmt.Fprintf(os.Stdout, "{\"id\":%d,\"status\":\"ok\",\"mops\":[[\"r\",\"k0\",null],[\"append\",\"k0\",1]]}\n", req.ID)
+				continue
+			}
+			if mode == "txnomitread" {
+				fmt.Fprintf(os.Stdout, "{\"id\":%d,\"status\":\"ok\",\"mops\":[[\"r\",\"k0\"],[\"append\",\"k0\",1]]}\n", req.ID)
+				continue
+			}
+			if mode == "txnshortmops" {
+				flag := os.Getenv("GO_PIPE_SHORT_FLAG")
+				if flag == "" {
+					flag = os.TempDir() + "/pipe-short-flag"
+				}
+				if _, err := os.Stat(flag); err != nil {
+					_ = os.WriteFile(flag, []byte("1"), 0o644)
+					fmt.Fprintf(os.Stdout, "{\"id\":%d,\"status\":\"ok\",\"mops\":[[\"r\",\"k0\",[]]]}\n", req.ID)
+					continue
+				}
+			}
 			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK, Mops: helperTxnMops(req.Mops, mode == "largetxn")})
+			if mode == "txnstray" && !strayOnce {
+				strayOnce = true
+				writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK, Mops: helperTxnMops(req.Mops, false)})
+			}
 		default:
 			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusFail, Error: "unknown op"})
 		}
@@ -816,4 +853,315 @@ func TestPipePoolMidTrialCrashLoopCancelsWorkloadAndPreservesStderr(t *testing.T
 	if !dead {
 		t.Fatalf("sibling pid %d still alive after crash loop", sibling)
 	}
+}
+
+func TestPipeOpTxnRejectsNullAndOmittedReadOnOK(t *testing.T) {
+	invoke := []elle.MicroOp{{Kind: elle.MicroRead, Key: "k0"}, {Kind: elle.MicroAppend, Key: "k0", Append: 1}}
+	for _, mode := range []string{"txnnullread", "txnomitread"} {
+		cfg := pipeHelperConfig(t, mode, nil)
+		pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldPID := pool.PID(0)
+		oldOS := pool.OSPid(0)
+		_, status, used := pool.txn(context.Background(), 0, "127.0.0.1:1", invoke)
+		if status != elle.OpInfo {
+			_ = pool.Close()
+			t.Fatalf("%s status %s, want info", mode, status)
+		}
+		if used != oldPID {
+			_ = pool.Close()
+			t.Fatalf("%s used pid %d, want %d", mode, used, oldPID)
+		}
+		if pool.PID(0) == oldPID {
+			_ = pool.Close()
+			t.Fatalf("%s did not retire pid %d", mode, oldPID)
+		}
+		if pool.OSPid(0) == oldOS {
+			_ = pool.Close()
+			t.Fatalf("%s did not replace worker pid %d", mode, oldOS)
+		}
+		_ = pool.Close()
+	}
+}
+
+func TestPipeOpDecodeElleMopsRejectsNullElementsAndBadArity(t *testing.T) {
+	invoke := []elle.MicroOp{{Kind: elle.MicroRead, Key: "k0"}, {Kind: elle.MicroAppend, Key: "k0", Append: 1}}
+	rejects := []string{
+		`[["r","k0",[null]],["append","k0",1]]`,
+		`[["r","k0",[1,null]],["append","k0",1]]`,
+		`[["r","k0",[1.5]],["append","k0",1]]`,
+		`[["r","k0",["1"]],["append","k0",1]]`,
+		`[[],["append","k0",1]]`,
+		`[["r"],["append","k0",1]]`,
+		`[["r","k0"],["append","k0",1]]`,
+		`[["r","k0",[],"extra"],["append","k0",1]]`,
+	}
+	for _, raw := range rejects {
+		if _, ok := decodeElleMops(json.RawMessage(raw), invoke); ok {
+			t.Fatalf("decode accepted %s", raw)
+		}
+	}
+	got, ok := decodeElleMops(json.RawMessage(`[["r","k0",[]],["append","k0",1]]`), invoke)
+	if !ok || len(got) != 2 || got[0].Read == nil || len(got[0].Read) != 0 {
+		t.Fatalf("empty read decode = %+v ok=%v, want non-nil empty []int64{}", got, ok)
+	}
+	got, ok = decodeElleMops(json.RawMessage(`[["r","k0",[1,1]],["append","k0",1]]`), invoke)
+	if !ok || len(got[0].Read) != 2 || got[0].Read[0] != 1 || got[0].Read[1] != 1 {
+		t.Fatalf("duplicate read decode = %+v ok=%v", got, ok)
+	}
+}
+
+func TestPipeOpNeedsResetPreservesInvokeCompletePID(t *testing.T) {
+	cfg := pipeHelperConfig(t, "txnstray", nil)
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	invoke := []elle.MicroOp{{Kind: elle.MicroRead, Key: "k0"}, {Kind: elle.MicroAppend, Key: "k0", Append: 1}}
+
+	invokePID := pool.PID(0)
+	_, status, completePID := pool.txn(context.Background(), 0, "127.0.0.1:1", invoke)
+	if status != elle.OpOk {
+		t.Fatalf("first txn status %s", status)
+	}
+	if completePID != invokePID {
+		t.Fatalf("first pair invoke=%d complete=%d", invokePID, completePID)
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	invokePID = pool.PID(0)
+	_, status, completePID = pool.txn(context.Background(), 0, "127.0.0.1:1", invoke)
+	if status != elle.OpOk {
+		t.Fatalf("second txn status %s", status)
+	}
+	if completePID != invokePID {
+		t.Fatalf("second pair invoke=%d complete=%d", invokePID, completePID)
+	}
+
+	kvCfg := pipeHelperConfig(t, "strayline", nil)
+	kvPool, err := startPipePool(kvCfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kvPool.Close()
+	if _, _, err := kvPool.Call(context.Background(), 0, PipeRequest{Op: "get", Key: "missing"}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	kvPID := kvPool.PID(0)
+	resp, used, err := kvPool.Call(context.Background(), 0, PipeRequest{Op: "put", Key: "k", Value: "v"})
+	if err != nil || resp.Status != PipeStatusOK {
+		t.Fatalf("kv after stray: resp=%+v err=%v", resp, err)
+	}
+	if used != kvPID {
+		t.Fatalf("pipe_kv call pid %d, want invoke pid %d", used, kvPID)
+	}
+}
+
+func TestPipeOpMalformedOKMopsKillsWorkerAndRetiresPID(t *testing.T) {
+	cfg := pipeHelperConfig(t, "txnshortmops", map[string]string{"GO_PIPE_SHORT_FLAG": t.TempDir() + "/short"})
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	invoke := []elle.MicroOp{{Kind: elle.MicroRead, Key: "k0"}, {Kind: elle.MicroAppend, Key: "k0", Append: 1}}
+	oldPID := pool.PID(0)
+	oldOS := pool.OSPid(0)
+	_, status, used := pool.txn(context.Background(), 0, "127.0.0.1:1", invoke)
+	if status != elle.OpInfo {
+		t.Fatalf("status %s, want info", status)
+	}
+	if used != oldPID || pool.PID(0) == oldPID {
+		t.Fatalf("pid used=%d old=%d now=%d", used, oldPID, pool.PID(0))
+	}
+	if pool.OSPid(0) == 0 || pool.OSPid(0) == oldOS {
+		t.Fatalf("os pid did not change: old=%d now=%d", oldOS, pool.OSPid(0))
+	}
+	_, status, _ = pool.txn(context.Background(), 0, "127.0.0.1:1", invoke)
+	if status != elle.OpOk {
+		t.Fatalf("fresh worker txn status %s", status)
+	}
+}
+
+func pipeOpListAppendAdapter(t *testing.T, mode string, extra map[string]string, timeout time.Duration, explicitTxn bool) (*YAMLAdapter, *pipePool, *BaseTrial) {
+	t.Helper()
+	cfg := pipeHelperConfig(t, mode, extra)
+	cfg.OpTimeout = timeout
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:9"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	minOk := 0
+	la := &yamlListAppend{
+		present:            true,
+		Txns:               1,
+		OpsPerTxn:          2,
+		KeyCount:           1,
+		MaxWritesPerKey:    4,
+		Concurrency:        1,
+		txnTimeout:         timeout,
+		txnTimeoutExplicit: explicitTxn,
+		minOkTxns:          minOk,
+		models:             []elle.Model{elle.ModelStrictSerializable},
+		cycleSearchTimeout: time.Second,
+	}
+	y := &YAMLAdapter{cfg: yamlTarget{
+		Workload: yamlWorkload{Driver: "pipe_op", Workers: 1, timeout: timeout, Cmd: cfg.Cmd},
+		Check:    yamlCheck{ListAppend: la},
+	}}
+	trial := NewBaseTrial(1, t.TempDir(), os.Args[0], "pipeop")
+	trial.Data()["pipe_pool"] = pool
+	return y, pool, trial
+}
+
+func TestPipeOpListAppendHonorsHostTxnTimeout(t *testing.T) {
+	y, pool, trial := pipeOpListAppendAdapter(t, "txnhang", nil, 200*time.Millisecond, true)
+	defer pool.Close()
+	stop, err := y.startListAppend(trial, rand.New(rand.NewSource(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	start := time.Now()
+	stop()
+	if time.Since(start) > time.Second {
+		t.Fatalf("stop hung for %s", time.Since(start))
+	}
+	raw, ok := trial.Data()["list_append"].(ListAppendReport)
+	if !ok {
+		t.Fatal("missing list_append report")
+	}
+	sawInfo := false
+	for _, op := range raw.History {
+		if op.Type == elle.OpInfo {
+			sawInfo = true
+			break
+		}
+	}
+	if !sawInfo {
+		t.Fatalf("hung txn history=%+v, want OpInfo", raw.History)
+	}
+}
+
+func TestPipeOpListAppendDefaultsTargetsToClientAddrs(t *testing.T) {
+	targetFile := t.TempDir() + "/target"
+	y, pool, trial := pipeOpListAppendAdapter(t, "kv", map[string]string{"GO_PIPE_TARGET_FILE": targetFile}, time.Second, false)
+	defer pool.Close()
+	trial.Data()["topology"] = &topologyRuntime{ClientProxies: []string{"127.0.0.1:19001"}}
+	y.cfg.Topology.ClientViaProxy = true
+	stop, err := y.startListAppend(trial, rand.New(rand.NewSource(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var got string
+	for time.Now().Before(deadline) {
+		b, rerr := os.ReadFile(targetFile)
+		if rerr == nil && len(b) > 0 {
+			got = string(b)
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	stop()
+	if got != "127.0.0.1:19001" {
+		t.Fatalf("req.target %q, want client proxy 127.0.0.1:19001", got)
+	}
+}
+
+func TestPipeOpListAppendClosesPoolBeforeElleAndSkipsElleOnCrashLoop(t *testing.T) {
+	t.Run("close_before_elle", func(t *testing.T) {
+		y, pool, trial := pipeOpListAppendAdapter(t, "kv", nil, time.Second, false)
+		pid := pool.OSPid(0)
+		if pid == 0 {
+			t.Fatal("missing worker pid")
+		}
+		testListAppendBeforeElle = func() {
+			if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
+				t.Errorf("worker pid %d still alive before Elle: %v", pid, err)
+			}
+		}
+		t.Cleanup(func() { testListAppendBeforeElle = nil })
+		stop, err := y.startListAppend(trial, rand.New(rand.NewSource(1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		stop()
+		if _, ok := trial.Data()["list_append"]; !ok {
+			t.Fatal("expected Elle report on normal completion")
+		}
+	})
+
+	t.Run("crash_loop_skips_elle", func(t *testing.T) {
+		flag := t.TempDir() + "/crashed"
+		y, pool, trial := pipeOpListAppendAdapter(t, "crashloopmid", map[string]string{"GO_PIPE_CRASH_FLAG": flag}, time.Second, false)
+		_ = pool.Close()
+		cfg := pipeHelperConfig(t, "crashloopmid", map[string]string{"GO_PIPE_CRASH_FLAG": flag})
+		cfg.StartTimeout = time.Second
+		cfg.OpTimeout = time.Second
+		pool, err := startPipePool(cfg, 2, []string{"127.0.0.1:1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		trial.Data()["pipe_pool"] = pool
+		y.cfg.Workload.Workers = 2
+		nemesisCtx, nemesisCancel := context.WithCancel(context.Background())
+		defer nemesisCancel()
+		pool.setTrialCancel(nemesisCancel)
+		sibling := pool.OSPid(1)
+		elleRan := false
+		testListAppendBeforeElle = func() { elleRan = true }
+		t.Cleanup(func() { testListAppendBeforeElle = nil })
+		stop, err := y.startListAppend(trial, rand.New(rand.NewSource(1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if pool.FatalErr() != nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if pool.FatalErr() == nil || !strings.Contains(pool.FatalErr().Error(), "worker_crash_loop") {
+			stop()
+			t.Fatalf("fatal=%v", pool.FatalErr())
+		}
+		select {
+		case <-nemesisCtx.Done():
+		case <-time.After(2 * time.Second):
+			stop()
+			t.Fatal("crash loop did not cancel nemesis context")
+		}
+		stop()
+		if elleRan {
+			t.Fatal("evaluateListAppend ran after worker_crash_loop")
+		}
+		if _, ok := trial.Data()["list_append"]; ok {
+			t.Fatal("crash loop stored a list_append Elle report")
+		}
+		if skipped, _ := trial.Data()["list_append_skipped"].(bool); !skipped {
+			t.Fatal("crash loop did not skip Elle")
+		}
+		if sibling != 0 {
+			dead := false
+			until := time.Now().Add(2 * time.Second)
+			for time.Now().Before(until) {
+				if err := syscall.Kill(sibling, 0); err == syscall.ESRCH {
+					dead = true
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if !dead {
+				t.Fatalf("sibling pid %d still alive", sibling)
+			}
+		}
+	})
 }

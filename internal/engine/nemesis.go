@@ -124,6 +124,9 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 	}
 	schedCtx, schedCancel := beginNemesisSchedule(t)
 	defer schedCancel()
+	if pool, _ := t.Data()["pipe_pool"].(*pipePool); pool != nil {
+		pool.setTrialCancel(schedCancel)
+	}
 	quietStart, quietEnd := scheduleNemesis(schedCtx, spec.warmup, spec.duration, spec.interval, spec.quiet, fires, func(i int) {
 		if i < 0 || i >= len(picks) {
 			return
@@ -304,6 +307,9 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 	windowEnd := spec.warmup + spec.duration
 	schedCtx, schedCancel := beginNemesisSchedule(t)
 	defer schedCancel()
+	if pool, _ := t.Data()["pipe_pool"].(*pipePool); pool != nil {
+		pool.setTrialCancel(schedCancel)
+	}
 	quietStart, quietEnd := scheduleFixedNemesis(schedCtx, origin, windowEnd, spec.quiet, shrinkableFaults(events), func(ev NemesisEvent) {
 		y.replayNemesisEvent(t, rt, ev, rng, origin)
 	}, func() {

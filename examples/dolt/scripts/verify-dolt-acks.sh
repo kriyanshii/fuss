@@ -1,6 +1,6 @@
 #!/bin/sh
 # Post-heal / mid-run durability verification for dolt sql-server.
-# Checks every acknowledged (k, v) append recorded outside data_dir is present in list_ops.
+# Checks every acknowledged (k, v) append recorded outside data_dir is present in list_state.
 # Arguments: $1 client port, $2 ack log path, $3 worker binary, [$4 extra flag].
 set -eu
 

@@ -112,12 +112,11 @@ func (c Config) explicitAddr() string {
 func (c Config) schemaStatements() []string {
 	if c.Dialect == dialectImmudb {
 		return []string{
-			"CREATE TABLE IF NOT EXISTS list_ops (k INTEGER NOT NULL, seq INTEGER AUTO_INCREMENT, v INTEGER NOT NULL, PRIMARY KEY (seq))",
+			"CREATE TABLE IF NOT EXISTS list_state (k INTEGER NOT NULL, vals VARCHAR(65535) NOT NULL, PRIMARY KEY (k))",
 		}
 	}
 	return []string{
-		"CREATE TABLE IF NOT EXISTS list_ops (k INT NOT NULL, seq BIGSERIAL PRIMARY KEY, v INT NOT NULL)",
-		"CREATE INDEX IF NOT EXISTS idx_list_ops_k_seq ON list_ops (k, seq)",
+		"CREATE TABLE IF NOT EXISTS list_state (k INT PRIMARY KEY, vals TEXT NOT NULL)",
 	}
 }
 
@@ -460,7 +459,7 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 					return infoResp(err)
 				}
 			}
-			sql := fmt.Sprintf("SELECT v FROM list_ops WHERE k = %d ORDER BY seq ASC", mop.sqlKey)
+			sql := fmt.Sprintf("SELECT vals FROM list_state WHERE k = %d", mop.sqlKey)
 			qres, err := w.conn.SimpleQuery(sql, deadline)
 			if err != nil {
 				if _, isPG := asPGError(err); isPG {
@@ -469,29 +468,55 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 				}
 				return infoResp(err)
 			}
-			vals := make([]int64, 0, len(qres.Rows))
-			for _, row := range qres.Rows {
-				if len(row) == 0 {
-					w.rollbackBestEffort(deadline)
-					return infoResp(errors.New("pg wire: empty row in SELECT v"))
-				}
-				v, perr := strconv.ParseInt(strings.TrimSpace(row[0]), 10, 64)
-				if perr != nil {
-					w.rollbackBestEffort(deadline)
-					return infoResp(fmt.Errorf("pg wire: parse integer %q: %w", row[0], perr))
-				}
-				vals = append(vals, v)
+			vals, perr := decodeListStateRows(qres.Rows)
+			if perr != nil {
+				w.rollbackBestEffort(deadline)
+				return infoResp(perr)
 			}
 			reads[i] = vals
 
 		case "append":
-			sql := fmt.Sprintf("INSERT INTO list_ops (k, v) VALUES (%d, %d)", mop.sqlKey, mop.appendVal)
-			if _, err := w.conn.SimpleQuery(sql, deadline); err != nil {
-				if _, isPG := asPGError(err); isPG {
-					w.rollbackBestEffort(deadline)
-					return PipeResponse{ID: req.ID, Status: "fail", Error: err.Error()}
+			if w.cfg.Dialect == dialectImmudb {
+				selSQL := fmt.Sprintf("SELECT vals FROM list_state WHERE k = %d", mop.sqlKey)
+				qres, err := w.conn.SimpleQuery(selSQL, deadline)
+				if err != nil {
+					if _, isPG := asPGError(err); isPG {
+						w.rollbackBestEffort(deadline)
+						return PipeResponse{ID: req.ID, Status: "fail", Error: err.Error()}
+					}
+					return infoResp(err)
 				}
-				return infoResp(err)
+				var writeSQL string
+				if len(qres.Rows) == 0 {
+					writeSQL = fmt.Sprintf("INSERT INTO list_state (k, vals) VALUES (%d, '%d')", mop.sqlKey, mop.appendVal)
+				} else {
+					existing, perr := decodeListStateRows(qres.Rows)
+					if perr != nil {
+						w.rollbackBestEffort(deadline)
+						return infoResp(perr)
+					}
+					updated := formatValsList(append(existing, mop.appendVal))
+					writeSQL = fmt.Sprintf("UPDATE list_state SET vals = '%s' WHERE k = %d", updated, mop.sqlKey)
+				}
+				if _, err := w.conn.SimpleQuery(writeSQL, deadline); err != nil {
+					if _, isPG := asPGError(err); isPG {
+						w.rollbackBestEffort(deadline)
+						return PipeResponse{ID: req.ID, Status: "fail", Error: err.Error()}
+					}
+					return infoResp(err)
+				}
+			} else {
+				sql := fmt.Sprintf(
+					"INSERT INTO list_state (k, vals) VALUES (%d, '%d') ON CONFLICT (k) DO UPDATE SET vals = list_state.vals || ',' || EXCLUDED.vals",
+					mop.sqlKey, mop.appendVal,
+				)
+				if _, err := w.conn.SimpleQuery(sql, deadline); err != nil {
+					if _, isPG := asPGError(err); isPG {
+						w.rollbackBestEffort(deadline)
+						return PipeResponse{ID: req.ID, Status: "fail", Error: err.Error()}
+					}
+					return infoResp(err)
+				}
 			}
 		}
 	}
@@ -527,7 +552,55 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 }
 
 func formatRangeProbeSQL(k int64) string {
-	return fmt.Sprintf("SELECT COUNT(*) FROM list_ops WHERE k BETWEEN %d AND %d", k-1, k+1)
+	return fmt.Sprintf("SELECT COUNT(*) FROM list_state WHERE k BETWEEN %d AND %d", k-1, k+1)
+}
+
+func parseValsList(raw string) ([]int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []int64{}, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	vals := make([]int64, 0, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			return nil, fmt.Errorf("pg wire: empty element in vals %q", raw)
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("pg wire: parse integer %q in vals %q: %w", s, raw, err)
+		}
+		vals = append(vals, v)
+	}
+	return vals, nil
+}
+
+func formatValsList(vals []int64) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for i, v := range vals {
+		if i > 0 {
+			b.WriteByte(',')
+		}
+		b.WriteString(strconv.FormatInt(v, 10))
+	}
+	return b.String()
+}
+
+func decodeListStateRows(rows [][]string) ([]int64, error) {
+	if len(rows) == 0 {
+		return []int64{}, nil
+	}
+	if len(rows) > 1 {
+		return nil, fmt.Errorf("pg wire: expected at most 1 row for primary key lookup, got %d", len(rows))
+	}
+	if len(rows[0]) == 0 {
+		return nil, errors.New("pg wire: empty row in SELECT vals")
+	}
+	return parseValsList(rows[0][0])
 }
 
 func appendAckLog(path string, mops []parsedMop) error {
@@ -554,7 +627,7 @@ func appendAckLog(path string, mops []parsedMop) error {
 }
 
 // VerifyAcks checks that every acknowledged (k, v) append recorded in ackPath
-// is present in list_ops and returns a deterministic digest for check.convergence.
+// is present in list_state and returns a deterministic digest for check.convergence.
 func (w *Worker) VerifyAcks(ackPath string, allowEmpty bool) (string, error) {
 	raw, err := os.ReadFile(ackPath)
 	if err != nil {
@@ -621,25 +694,31 @@ func (w *Worker) VerifyAcks(ackPath string, allowEmpty bool) (string, error) {
 
 	h := sha256.New()
 	deadline := time.Now().Add(w.cfg.DialTimeout)
+	qres, err := conn.SimpleQuery("SELECT k, vals FROM list_state", deadline)
+	if err != nil {
+		return "", fmt.Errorf("verify query list_state: %w", err)
+	}
+	gotByKey := make(map[int64][]int64, len(qres.Rows))
+	for _, row := range qres.Rows {
+		if len(row) < 2 {
+			return "", errors.New("verify query: expected 2 columns (k, vals)")
+		}
+		k, err1 := strconv.ParseInt(strings.TrimSpace(row[0]), 10, 64)
+		if err1 != nil {
+			return "", fmt.Errorf("verify parse key %q: %w", row[0], err1)
+		}
+		vals, err2 := parseValsList(row[1])
+		if err2 != nil {
+			return "", fmt.Errorf("verify parse vals for k=%d: %w", k, err2)
+		}
+		gotByKey[k] = vals
+	}
 	var missing []string
 	for _, k := range keys {
-		sql := fmt.Sprintf("SELECT v FROM list_ops WHERE k = %d ORDER BY seq ASC", k)
-		qres, err := conn.SimpleQuery(sql, deadline)
-		if err != nil {
-			return "", fmt.Errorf("verify query k=%d: %w", k, err)
-		}
-		present := make(map[int64]struct{}, len(qres.Rows))
-		got := make([]int64, 0, len(qres.Rows))
-		for _, row := range qres.Rows {
-			if len(row) == 0 {
-				continue
-			}
-			v, perr := strconv.ParseInt(strings.TrimSpace(row[0]), 10, 64)
-			if perr != nil {
-				return "", fmt.Errorf("verify parse k=%d val=%q: %w", k, row[0], perr)
-			}
+		got := gotByKey[k]
+		present := make(map[int64]struct{}, len(got))
+		for _, v := range got {
 			present[v] = struct{}{}
-			got = append(got, v)
 		}
 		for _, wantV := range wantByKey[k] {
 			if _, ok := present[wantV]; !ok {

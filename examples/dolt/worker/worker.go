@@ -109,7 +109,7 @@ func (c Config) useDBStatement() string {
 }
 
 func (c Config) createTableStatement() string {
-	return "CREATE TABLE IF NOT EXISTS list_ops (k INT NOT NULL, seq BIGINT NOT NULL AUTO_INCREMENT, v INT NOT NULL, PRIMARY KEY (seq), INDEX idx_list_ops_k_seq (k, seq))"
+	return "CREATE TABLE IF NOT EXISTS list_state (k INT NOT NULL, vals TEXT NOT NULL, PRIMARY KEY (k))"
 }
 
 func (c Config) setIsolationStatement() string {
@@ -474,7 +474,7 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 	for i, mop := range mops {
 		switch mop.kind {
 		case "r":
-			sql := fmt.Sprintf("SELECT v FROM list_ops WHERE k = %d ORDER BY seq ASC", mop.sqlKey)
+			sql := fmt.Sprintf("SELECT vals FROM list_state WHERE k = %d", mop.sqlKey)
 			qres, err := w.conn.Query(sql, deadline)
 			if err != nil {
 				if _, isMySQL := asMySQLError(err); isMySQL {
@@ -483,23 +483,18 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 				}
 				return infoResp(err)
 			}
-			vals := make([]int64, 0, len(qres.Rows))
-			for rIdx, row := range qres.Rows {
-				if len(row) == 0 || (rIdx < len(qres.Nulls) && len(qres.Nulls[rIdx]) > 0 && qres.Nulls[rIdx][0]) {
-					w.rollbackBestEffort(deadline)
-					return infoResp(errors.New("mysql wire: empty or NULL row in SELECT v"))
-				}
-				v, perr := strconv.ParseInt(strings.TrimSpace(row[0]), 10, 64)
-				if perr != nil {
-					w.rollbackBestEffort(deadline)
-					return infoResp(fmt.Errorf("mysql wire: parse integer %q: %w", row[0], perr))
-				}
-				vals = append(vals, v)
+			vals, perr := decodeListStateRows(qres.Rows, qres.Nulls)
+			if perr != nil {
+				w.rollbackBestEffort(deadline)
+				return infoResp(perr)
 			}
 			reads[i] = vals
 
 		case "append":
-			sql := fmt.Sprintf("INSERT INTO list_ops (k, v) VALUES (%d, %d)", mop.sqlKey, mop.appendVal)
+			sql := fmt.Sprintf(
+				"INSERT INTO list_state (k, vals) VALUES (%d, '%d') ON DUPLICATE KEY UPDATE vals = CONCAT(vals, ',', VALUES(vals))",
+				mop.sqlKey, mop.appendVal,
+			)
 			if _, err := w.conn.Query(sql, deadline); err != nil {
 				if _, isMySQL := asMySQLError(err); isMySQL {
 					w.rollbackBestEffort(deadline)
@@ -562,6 +557,40 @@ func (w *Worker) reconnectAfterError(addr string, deadline time.Time) {
 	_ = w.ensureConn(addr, budget, true)
 }
 
+func parseValsList(raw string) ([]int64, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return []int64{}, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	vals := make([]int64, 0, len(parts))
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			return nil, fmt.Errorf("mysql wire: empty element in vals %q", raw)
+		}
+		v, err := strconv.ParseInt(s, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("mysql wire: parse integer %q in vals %q: %w", s, raw, err)
+		}
+		vals = append(vals, v)
+	}
+	return vals, nil
+}
+
+func decodeListStateRows(rows [][]string, nulls [][]bool) ([]int64, error) {
+	if len(rows) == 0 {
+		return []int64{}, nil
+	}
+	if len(rows) > 1 {
+		return nil, fmt.Errorf("mysql wire: expected at most 1 row for primary key lookup, got %d", len(rows))
+	}
+	if len(rows[0]) == 0 || (len(nulls) > 0 && len(nulls[0]) > 0 && nulls[0][0]) {
+		return nil, errors.New("mysql wire: empty or NULL row in SELECT vals")
+	}
+	return parseValsList(rows[0][0])
+}
+
 func appendAckLog(path string, mops []parsedMop) error {
 	var buf bytes.Buffer
 	for _, mop := range mops {
@@ -586,7 +615,7 @@ func appendAckLog(path string, mops []parsedMop) error {
 }
 
 // VerifyAcks verifies every acknowledged (k, v) append in ackPath exists in
-// list_ops after restart and returns a deterministic digest for check.convergence.
+// list_state after restart and returns a deterministic digest for check.convergence.
 func (w *Worker) VerifyAcks(ackPath string, allowEmpty bool) (string, error) {
 	raw, err := os.ReadFile(ackPath)
 	if err != nil {
@@ -653,25 +682,34 @@ func (w *Worker) VerifyAcks(ackPath string, allowEmpty bool) (string, error) {
 
 	h := sha256.New()
 	deadline := time.Now().Add(w.cfg.DialTimeout)
+	qres, err := conn.Query("SELECT k, vals FROM list_state", deadline)
+	if err != nil {
+		return "", fmt.Errorf("verify query list_state: %w", err)
+	}
+	gotByKey := make(map[int64][]int64, len(qres.Rows))
+	for rIdx, row := range qres.Rows {
+		if len(row) < 2 {
+			return "", errors.New("verify query: expected 2 columns (k, vals)")
+		}
+		if rIdx < len(qres.Nulls) && len(qres.Nulls[rIdx]) >= 2 && (qres.Nulls[rIdx][0] || qres.Nulls[rIdx][1]) {
+			return "", errors.New("verify query: unexpected NULL column in list_state")
+		}
+		k, err1 := strconv.ParseInt(strings.TrimSpace(row[0]), 10, 64)
+		if err1 != nil {
+			return "", fmt.Errorf("verify parse key %q: %w", row[0], err1)
+		}
+		vals, err2 := parseValsList(row[1])
+		if err2 != nil {
+			return "", fmt.Errorf("verify parse vals for k=%d: %w", k, err2)
+		}
+		gotByKey[k] = vals
+	}
 	var missing []string
 	for _, k := range keys {
-		sql := fmt.Sprintf("SELECT v FROM list_ops WHERE k = %d ORDER BY seq ASC", k)
-		qres, err := conn.Query(sql, deadline)
-		if err != nil {
-			return "", fmt.Errorf("verify query k=%d: %w", k, err)
-		}
-		present := make(map[int64]struct{}, len(qres.Rows))
-		got := make([]int64, 0, len(qres.Rows))
-		for _, row := range qres.Rows {
-			if len(row) == 0 {
-				continue
-			}
-			v, perr := strconv.ParseInt(strings.TrimSpace(row[0]), 10, 64)
-			if perr != nil {
-				return "", fmt.Errorf("verify parse k=%d val=%q: %w", k, row[0], perr)
-			}
+		got := gotByKey[k]
+		present := make(map[int64]struct{}, len(got))
+		for _, v := range got {
 			present[v] = struct{}{}
-			got = append(got, v)
 		}
 		for _, wantV := range wantByKey[k] {
 			if _, ok := present[wantV]; !ok {

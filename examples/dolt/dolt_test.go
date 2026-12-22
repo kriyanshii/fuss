@@ -224,10 +224,7 @@ func (s *mockMySQLServer) serveConn(conn net.Conn, connID int) {
 
 	sessionIso := "REPEATABLE-READ"
 	inTx := false
-	var pendingWrites []struct {
-		k int64
-		v int64
-	}
+	pendingRows := map[int64][]int64{}
 
 	for {
 		pkt, cseq, err := readMockPacket(r)
@@ -252,7 +249,7 @@ func (s *mockMySQLServer) serveConn(conn net.Conn, connID int) {
 				}
 				if f.errCode != 0 || f.message != "" {
 					if strings.EqualFold(sql, "COMMIT") {
-						pendingWrites = nil
+						pendingRows = map[int64][]int64{}
 						inTx = false
 					}
 					if err := writeMockERR(w, cseq+1, f.errCode, f.sqlState, f.message); err != nil {
@@ -291,54 +288,76 @@ func (s *mockMySQLServer) serveConn(conn net.Conn, connID int) {
 				_ = writeMockSingleColResultset(w, cseq+1, "1", []string{"1"})
 			case upper == "BEGIN":
 				inTx = true
-				pendingWrites = nil
+				pendingRows = map[int64][]int64{}
 				_ = writeMockOK(w, cseq+1, 0, 0)
 			case upper == "COMMIT":
 				s.mu.Lock()
-				for _, pw := range pendingWrites {
-					s.store[pw.k] = append(s.store[pw.k], pw.v)
+				for k, vals := range pendingRows {
+					s.store[k] = append([]int64(nil), vals...)
 				}
 				s.mu.Unlock()
-				pendingWrites = nil
+				pendingRows = map[int64][]int64{}
 				inTx = false
 				_ = writeMockOK(w, cseq+1, 0, 0)
 			case upper == "ROLLBACK":
-				pendingWrites = nil
+				pendingRows = map[int64][]int64{}
 				inTx = false
 				_ = writeMockOK(w, cseq+1, 0, 0)
-			case strings.HasPrefix(upper, "SELECT V FROM LIST_OPS WHERE K = "):
+			case upper == "SELECT K, VALS FROM LIST_STATE":
+				s.mu.Lock()
+				snap := make(map[int64][]int64, len(s.store))
+				for k, vals := range s.store {
+					snap[k] = append([]int64(nil), vals...)
+				}
+				s.mu.Unlock()
+				for k, vals := range pendingRows {
+					snap[k] = append([]int64(nil), vals...)
+				}
+				rows := make([][2]string, 0, len(snap))
+				for k, vals := range snap {
+					rows = append(rows, [2]string{strconv.FormatInt(k, 10), joinInt64CSV(vals)})
+				}
+				_ = writeMockTwoColResultset(w, cseq+1, "k", "vals", rows)
+			case strings.HasPrefix(upper, "SELECT VALS FROM LIST_STATE WHERE K = "):
 				k, ok := parseSelectKey(sql)
 				if !ok {
 					_ = writeMockERR(w, cseq+1, 1064, "42000", "bad select: "+sql)
 					continue
 				}
-				s.mu.Lock()
-				vals := append([]int64(nil), s.store[k]...)
-				s.mu.Unlock()
-				for _, pw := range pendingWrites {
-					if pw.k == k {
-						vals = append(vals, pw.v)
+				vals, exists := pendingRows[k]
+				if !exists {
+					s.mu.Lock()
+					if stored, ok := s.store[k]; ok {
+						vals = append([]int64(nil), stored...)
+						exists = true
 					}
+					s.mu.Unlock()
 				}
-				rows := make([]string, len(vals))
-				for i, v := range vals {
-					rows[i] = strconv.FormatInt(v, 10)
+				if exists {
+					_ = writeMockSingleColResultset(w, cseq+1, "vals", []string{joinInt64CSV(vals)})
+				} else {
+					_ = writeMockSingleColResultset(w, cseq+1, "vals", nil)
 				}
-				_ = writeMockSingleColResultset(w, cseq+1, "v", rows)
-			case strings.HasPrefix(upper, "INSERT INTO LIST_OPS (K, V) VALUES ("):
-				k, v, ok := parseInsertKV(sql)
+			case strings.HasPrefix(upper, "INSERT INTO LIST_STATE (K, VALS) VALUES ("):
+				k, v, ok := parseUpsertKV(sql)
 				if !ok {
-					_ = writeMockERR(w, cseq+1, 1064, "42000", "bad insert: "+sql)
+					_ = writeMockERR(w, cseq+1, 1064, "42000", "bad upsert: "+sql)
 					continue
 				}
+				cur, exists := pendingRows[k]
+				if !exists {
+					s.mu.Lock()
+					if stored, ok := s.store[k]; ok {
+						cur = append([]int64(nil), stored...)
+					}
+					s.mu.Unlock()
+				}
+				next := append(append([]int64(nil), cur...), v)
 				if inTx {
-					pendingWrites = append(pendingWrites, struct {
-						k int64
-						v int64
-					}{k: k, v: v})
+					pendingRows[k] = next
 				} else {
 					s.mu.Lock()
-					s.store[k] = append(s.store[k], v)
+					s.store[k] = next
 					s.mu.Unlock()
 				}
 				_ = writeMockOK(w, cseq+1, 1, 1)
@@ -490,8 +509,8 @@ func writeMockSingleColResultset(w *bufio.Writer, seq byte, colName string, valu
 	var col bytes.Buffer
 	writeLenEncStr(&col, "def")
 	writeLenEncStr(&col, "fuss_dolt")
-	writeLenEncStr(&col, "list_ops")
-	writeLenEncStr(&col, "list_ops")
+	writeLenEncStr(&col, "list_state")
+	writeLenEncStr(&col, "list_state")
 	writeLenEncStr(&col, colName)
 	writeLenEncStr(&col, colName)
 	col.WriteByte(0x0c)
@@ -515,29 +534,74 @@ func writeMockSingleColResultset(w *bufio.Writer, seq byte, colName string, valu
 	return writeMockEOF(w, seq)
 }
 
+func writeMockTwoColResultset(w *bufio.Writer, seq byte, col1, col2 string, rows [][2]string) error {
+	if err := writeMockPacket(w, seq, []byte{0x02}); err != nil {
+		return err
+	}
+	seq++
+	for _, colName := range []string{col1, col2} {
+		var col bytes.Buffer
+		writeLenEncStr(&col, "def")
+		writeLenEncStr(&col, "fuss_dolt")
+		writeLenEncStr(&col, "list_state")
+		writeLenEncStr(&col, "list_state")
+		writeLenEncStr(&col, colName)
+		writeLenEncStr(&col, colName)
+		col.WriteByte(0x0c)
+		col.Write(make([]byte, 12))
+		if err := writeMockPacket(w, seq, col.Bytes()); err != nil {
+			return err
+		}
+		seq++
+	}
+	if err := writeMockEOF(w, seq); err != nil {
+		return err
+	}
+	seq++
+	for _, r := range rows {
+		var row bytes.Buffer
+		writeLenEncStr(&row, r[0])
+		writeLenEncStr(&row, r[1])
+		if err := writeMockPacket(w, seq, row.Bytes()); err != nil {
+			return err
+		}
+		seq++
+	}
+	return writeMockEOF(w, seq)
+}
+
+func joinInt64CSV(vals []int64) string {
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		parts[i] = strconv.FormatInt(v, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
 func parseSelectKey(sql string) (int64, bool) {
-	const prefix = "SELECT v FROM list_ops WHERE k = "
-	const suffix = " ORDER BY seq ASC"
-	if !strings.HasPrefix(sql, prefix) || !strings.HasSuffix(sql, suffix) {
+	const prefix = "SELECT vals FROM list_state WHERE k = "
+	if !strings.HasPrefix(sql, prefix) {
 		return 0, false
 	}
-	kStr := strings.TrimSpace(sql[len(prefix) : len(sql)-len(suffix)])
+	kStr := strings.TrimSpace(sql[len(prefix):])
 	k, err := strconv.ParseInt(kStr, 10, 64)
 	return k, err == nil
 }
 
-func parseInsertKV(sql string) (int64, int64, bool) {
-	const prefix = "INSERT INTO list_ops (k, v) VALUES ("
-	if !strings.HasPrefix(sql, prefix) || !strings.HasSuffix(sql, ")") {
+func parseUpsertKV(sql string) (int64, int64, bool) {
+	const prefix = "INSERT INTO list_state (k, vals) VALUES ("
+	const suffix = ") ON DUPLICATE KEY UPDATE vals = CONCAT(vals, ',', VALUES(vals))"
+	if !strings.HasPrefix(sql, prefix) || !strings.HasSuffix(sql, suffix) {
 		return 0, 0, false
 	}
-	inner := sql[len(prefix) : len(sql)-1]
+	inner := sql[len(prefix) : len(sql)-len(suffix)]
 	parts := strings.Split(inner, ",")
 	if len(parts) != 2 {
 		return 0, 0, false
 	}
 	k, err1 := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
-	v, err2 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	vStr := strings.Trim(strings.TrimSpace(parts[1]), "'")
+	v, err2 := strconv.ParseInt(vStr, 10, 64)
 	return k, v, err1 == nil && err2 == nil
 }
 
@@ -726,12 +790,12 @@ func TestInitSessionIsolationAndEmptyVsPopulatedReads(t *testing.T) {
 	for _, want := range []string{
 		"CREATE DATABASE IF NOT EXISTS fuss_dolt",
 		"USE fuss_dolt",
-		"CREATE TABLE IF NOT EXISTS list_ops (k INT NOT NULL, seq BIGINT NOT NULL AUTO_INCREMENT, v INT NOT NULL, PRIMARY KEY (seq), INDEX idx_list_ops_k_seq (k, seq))",
+		"CREATE TABLE IF NOT EXISTS list_state (k INT NOT NULL, vals TEXT NOT NULL, PRIMARY KEY (k))",
 		"SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
 		"SELECT @@transaction_isolation",
 		"BEGIN",
-		"SELECT v FROM list_ops WHERE k = 0 ORDER BY seq ASC",
-		"INSERT INTO list_ops (k, v) VALUES (0, 1)",
+		"SELECT vals FROM list_state WHERE k = 0",
+		"INSERT INTO list_state (k, vals) VALUES (0, '1') ON DUPLICATE KEY UPDATE vals = CONCAT(vals, ',', VALUES(vals))",
 		"COMMIT",
 	} {
 		if !strings.Contains(joined, want) {
@@ -749,21 +813,21 @@ func TestConflictErrors1213And1205ReturnFailNeverRetry(t *testing.T) {
 	}
 
 	// 1. MySQL 1213 (40001) on INSERT.
-	srv.AddFault(queryFault{matchSubstr: "INSERT INTO list_ops", errCode: 1213, sqlState: "40001", message: "Deadlock found when trying to get lock"})
+	srv.AddFault(queryFault{matchSubstr: "INSERT INTO list_state", errCode: 1213, sqlState: "40001", message: "Deadlock found when trying to get lock"})
 	r1 := w.call(t, fmt.Sprintf(`{"id":1,"op":"txn","target":%q,"mops":[["r","k0",null],["append","k0",1]],"timeout_ms":2000}`, srv.Addr()))
 	if r1.Status != "fail" {
 		t.Fatalf("ERR 1213 on INSERT: got %q, want fail (%+v)", r1.Status, r1)
 	}
 
-	// 2. MySQL 1213 (40001) on COMMIT.
-	srv.AddFault(queryFault{matchSubstr: "COMMIT", errCode: 1213, sqlState: "40001", message: "serialization failure"})
+	// 2. Dolt commit-time merge conflict (ERR 1105 with conflict text on COMMIT).
+	srv.AddFault(queryFault{matchSubstr: "COMMIT", errCode: 1105, sqlState: "HY000", message: "merge conflict detected on list_state"})
 	r2 := w.call(t, fmt.Sprintf(`{"id":2,"op":"txn","target":%q,"mops":[["r","k0",null],["append","k0",2]],"timeout_ms":2000}`, srv.Addr()))
 	if r2.Status != "fail" {
-		t.Fatalf("ERR 1213 on COMMIT: got %q, want fail (%+v)", r2.Status, r2)
+		t.Fatalf("ERR 1105 merge conflict on COMMIT: got %q, want fail (%+v)", r2.Status, r2)
 	}
 
 	// 3. MySQL 1205 lock wait timeout on SELECT.
-	srv.AddFault(queryFault{matchSubstr: "SELECT v", errCode: 1205, sqlState: "HY000", message: "Lock wait timeout exceeded"})
+	srv.AddFault(queryFault{matchSubstr: "SELECT vals", errCode: 1205, sqlState: "HY000", message: "Lock wait timeout exceeded"})
 	r3 := w.call(t, fmt.Sprintf(`{"id":3,"op":"txn","target":%q,"mops":[["r","k0",null],["append","k0",3]],"timeout_ms":2000}`, srv.Addr()))
 	if r3.Status != "fail" {
 		t.Fatalf("ERR 1205 on SELECT: got %q, want fail (%+v)", r3.Status, r3)

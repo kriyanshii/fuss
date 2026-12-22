@@ -155,7 +155,7 @@ func TestDialectSchemasAndIsolation(t *testing.T) {
 	if pgCfg.beginStatement() != "BEGIN ISOLATION LEVEL REPEATABLE READ" {
 		t.Fatalf("unexpected postgres begin: %q", pgCfg.beginStatement())
 	}
-	if stmts := pgCfg.schemaStatements(); len(stmts) != 2 || !strings.Contains(stmts[0], "BIGSERIAL") || !strings.Contains(stmts[1], "idx_list_ops_k_seq") {
+	if stmts := pgCfg.schemaStatements(); len(stmts) != 1 || !strings.Contains(stmts[0], "list_state") || !strings.Contains(stmts[0], "k INT PRIMARY KEY") {
 		t.Fatalf("unexpected postgres DDL: %v", stmts)
 	}
 
@@ -166,7 +166,7 @@ func TestDialectSchemasAndIsolation(t *testing.T) {
 	if immuCfg.beginStatement() != "BEGIN TRANSACTION" {
 		t.Fatalf("unexpected immudb begin: %q", immuCfg.beginStatement())
 	}
-	if stmts := immuCfg.schemaStatements(); len(stmts) != 1 || !strings.Contains(stmts[0], "AUTO_INCREMENT") || !strings.Contains(stmts[0], "PRIMARY KEY (seq)") {
+	if stmts := immuCfg.schemaStatements(); len(stmts) != 1 || !strings.Contains(stmts[0], "list_state") || !strings.Contains(stmts[0], "VARCHAR(65535)") || !strings.Contains(stmts[0], "PRIMARY KEY (k)") {
 		t.Fatalf("unexpected immudb DDL: %v", stmts)
 	}
 
@@ -197,15 +197,33 @@ func TestRangeProbeSQLFormat(t *testing.T) {
 		k    int64
 		want string
 	}{
-		{0, "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN -1 AND 1"},
-		{3, "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN 2 AND 4"},
-		{-5, "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN -6 AND -4"},
-		{math.MinInt32, "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN -2147483649 AND -2147483647"},
-		{math.MaxInt32, "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN 2147483646 AND 2147483648"},
+		{0, "SELECT COUNT(*) FROM list_state WHERE k BETWEEN -1 AND 1"},
+		{3, "SELECT COUNT(*) FROM list_state WHERE k BETWEEN 2 AND 4"},
+		{-5, "SELECT COUNT(*) FROM list_state WHERE k BETWEEN -6 AND -4"},
+		{math.MinInt32, "SELECT COUNT(*) FROM list_state WHERE k BETWEEN -2147483649 AND -2147483647"},
+		{math.MaxInt32, "SELECT COUNT(*) FROM list_state WHERE k BETWEEN 2147483646 AND 2147483648"},
 	}
 	for _, tc := range cases {
 		if got := formatRangeProbeSQL(tc.k); got != tc.want {
 			t.Errorf("formatRangeProbeSQL(%d) = %q, want %q", tc.k, got, tc.want)
+		}
+	}
+}
+
+func TestParseValsList(t *testing.T) {
+	if got, err := parseValsList(""); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("parseValsList empty = (%v, %v), want non-nil []", got, err)
+	}
+	got, err := parseValsList("1,2,1,-5")
+	if err != nil || len(got) != 4 || got[0] != 1 || got[1] != 2 || got[2] != 1 || got[3] != -5 {
+		t.Fatalf("parseValsList valid = (%v, %v)", got, err)
+	}
+	if s := formatValsList(got); s != "1,2,1,-5" {
+		t.Fatalf("formatValsList = %q, want 1,2,1,-5", s)
+	}
+	for _, bad := range []string{"1,,2", "abc", "1,2.5"} {
+		if _, err := parseValsList(bad); err == nil {
+			t.Errorf("parseValsList(%q) unexpectedly succeeded", bad)
 		}
 	}
 }

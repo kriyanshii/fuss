@@ -183,6 +183,7 @@ func TestConflictErrorClassification(t *testing.T) {
 		{&MySQLError{Code: 1105, SQLState: "40001", Message: "unknown"}, true},
 		{&MySQLError{Code: 1105, SQLState: "HY000", Message: "serialization failure"}, true},
 		{&MySQLError{Code: 1105, SQLState: "HY000", Message: "merge conflict detected"}, true},
+		{&MySQLError{Code: 1105, SQLState: "HY000", Message: "cannot acquire lock on table"}, true},
 		{&MySQLError{Code: 1064, SQLState: "42000", Message: "syntax error"}, false},
 		{&MySQLError{Code: 2013, SQLState: "HY000", Message: "Lost connection to server"}, false},
 	}
@@ -213,8 +214,23 @@ func TestConfigValidationAndFlags(t *testing.T) {
 	if err := badDB.normalize(); err == nil {
 		t.Fatal("expected error for invalid database identifier")
 	}
-	if !strings.Contains(cfg.createTableStatement(), "AUTO_INCREMENT") {
+	if !strings.Contains(cfg.createTableStatement(), "list_state") || !strings.Contains(cfg.createTableStatement(), "PRIMARY KEY (k)") {
 		t.Fatalf("unexpected createTableStatement: %s", cfg.createTableStatement())
+	}
+}
+
+func TestParseValsList(t *testing.T) {
+	if got, err := parseValsList(""); err != nil || got == nil || len(got) != 0 {
+		t.Fatalf("parseValsList empty = (%v, %v), want non-nil []", got, err)
+	}
+	got, err := parseValsList("1,4,5,3")
+	if err != nil || len(got) != 4 || got[0] != 1 || got[1] != 4 || got[2] != 5 || got[3] != 3 {
+		t.Fatalf("parseValsList valid = (%v, %v)", got, err)
+	}
+	for _, bad := range []string{"1,,2", "abc", "1,2.5"} {
+		if _, err := parseValsList(bad); err == nil {
+			t.Errorf("parseValsList(%q) unexpectedly succeeded", bad)
+		}
 	}
 }
 

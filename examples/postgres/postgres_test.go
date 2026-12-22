@@ -190,10 +190,7 @@ func (s *mockPGServer) serveConn(conn net.Conn, connID int) {
 	}
 
 	var txStatus byte = 'I'
-	var pendingWrites []struct {
-		k int64
-		v int64
-	}
+	pendingRows := map[int64][]int64{}
 
 	for {
 		msgType, payload, err := readFrontendFrame(r)
@@ -224,7 +221,7 @@ func (s *mockPGServer) serveConn(conn net.Conn, connID int) {
 						txStatus = 'E'
 					}
 					if strings.EqualFold(sql, "COMMIT") {
-						pendingWrites = nil
+						pendingRows = map[int64][]int64{}
 						txStatus = 'I'
 					}
 					if err := writePGFrame(w, 'Z', []byte{txStatus}); err != nil {
@@ -240,86 +237,131 @@ func (s *mockPGServer) serveConn(conn net.Conn, connID int) {
 				_ = writeCommandComplete(w, "CREATE")
 			case strings.HasPrefix(upper, "BEGIN"):
 				txStatus = 'T'
-				pendingWrites = nil
+				pendingRows = map[int64][]int64{}
 				_ = writeCommandComplete(w, "BEGIN")
 			case upper == "COMMIT":
 				s.mu.Lock()
-				for _, pw := range pendingWrites {
-					s.store[pw.k] = append(s.store[pw.k], pw.v)
+				for k, vals := range pendingRows {
+					s.store[k] = append([]int64(nil), vals...)
 				}
 				s.mu.Unlock()
-				pendingWrites = nil
+				pendingRows = map[int64][]int64{}
 				txStatus = 'I'
 				_ = writeCommandComplete(w, "COMMIT")
 			case upper == "ROLLBACK":
-				pendingWrites = nil
+				pendingRows = map[int64][]int64{}
 				txStatus = 'I'
 				_ = writeCommandComplete(w, "ROLLBACK")
 			case upper == "SELECT 1":
 				_ = writeRowDescription(w, "col")
 				_ = writeDataRow(w, "1")
 				_ = writeCommandComplete(w, "SELECT 1")
-			case strings.HasPrefix(upper, "SELECT COUNT(*) FROM LIST_OPS WHERE K BETWEEN "):
+			case strings.HasPrefix(upper, "SELECT COUNT(*) FROM LIST_STATE WHERE K BETWEEN "):
 				lo, hi, ok := parseBetweenBounds(sql)
 				if !ok {
 					_ = writePGError(w, "ERROR", "42601", "bad range select: "+sql)
 					txStatus = 'E'
 					break
 				}
-				var count int
+				merged := map[int64]bool{}
 				s.mu.Lock()
 				for k, vals := range s.store {
-					if k >= lo && k <= hi {
-						count += len(vals)
+					if k >= lo && k <= hi && len(vals) > 0 {
+						merged[k] = true
 					}
 				}
 				s.mu.Unlock()
-				for _, pw := range pendingWrites {
-					if pw.k >= lo && pw.k <= hi {
-						count++
+				for k, vals := range pendingRows {
+					if k >= lo && k <= hi && len(vals) > 0 {
+						merged[k] = true
 					}
 				}
 				_ = writeRowDescription(w, "count")
-				_ = writeDataRow(w, strconv.Itoa(count))
+				_ = writeDataRow(w, strconv.Itoa(len(merged)))
 				_ = writeCommandComplete(w, "SELECT 1")
-			case strings.HasPrefix(upper, "SELECT V FROM LIST_OPS WHERE K = "):
+			case upper == "SELECT K, VALS FROM LIST_STATE":
+				s.mu.Lock()
+				snap := make(map[int64][]int64, len(s.store))
+				for k, vals := range s.store {
+					snap[k] = append([]int64(nil), vals...)
+				}
+				s.mu.Unlock()
+				for k, vals := range pendingRows {
+					snap[k] = append([]int64(nil), vals...)
+				}
+				_ = writeMultiColRowDescription(w, "k", "vals")
+				for k, vals := range snap {
+					_ = writeMultiColDataRow(w, strconv.FormatInt(k, 10), joinInt64CSV(vals))
+				}
+				_ = writeCommandComplete(w, fmt.Sprintf("SELECT %d", len(snap)))
+			case strings.HasPrefix(upper, "SELECT VALS FROM LIST_STATE WHERE K = "):
 				k, ok := parseSelectKey(sql)
 				if !ok {
 					_ = writePGError(w, "ERROR", "42601", "bad select: "+sql)
 					txStatus = 'E'
 					break
 				}
-				s.mu.Lock()
-				vals := append([]int64(nil), s.store[k]...)
-				s.mu.Unlock()
-				for _, pw := range pendingWrites {
-					if pw.k == k {
-						vals = append(vals, pw.v)
+				vals, exists := pendingRows[k]
+				if !exists {
+					s.mu.Lock()
+					if stored, ok := s.store[k]; ok {
+						vals = append([]int64(nil), stored...)
+						exists = true
 					}
+					s.mu.Unlock()
 				}
-				_ = writeRowDescription(w, "v")
-				for _, v := range vals {
-					_ = writeDataRow(w, strconv.FormatInt(v, 10))
+				_ = writeRowDescription(w, "vals")
+				if exists {
+					_ = writeDataRow(w, joinInt64CSV(vals))
+					_ = writeCommandComplete(w, "SELECT 1")
+				} else {
+					_ = writeCommandComplete(w, "SELECT 0")
 				}
-				_ = writeCommandComplete(w, fmt.Sprintf("SELECT %d", len(vals)))
-			case strings.HasPrefix(upper, "INSERT INTO LIST_OPS (K, V) VALUES ("):
-				k, v, ok := parseInsertKV(sql)
+			case strings.HasPrefix(upper, "INSERT INTO LIST_STATE (K, VALS) VALUES ("):
+				k, v, isUpsert, ok := parseInsertListState(sql)
 				if !ok {
 					_ = writePGError(w, "ERROR", "42601", "bad insert: "+sql)
 					txStatus = 'E'
 					break
 				}
+				cur, exists := pendingRows[k]
+				if !exists {
+					s.mu.Lock()
+					if stored, ok := s.store[k]; ok {
+						cur = append([]int64(nil), stored...)
+						exists = true
+					}
+					s.mu.Unlock()
+				}
+				if exists && !isUpsert {
+					_ = writePGError(w, "ERROR", "23505", "duplicate key value violates unique constraint")
+					txStatus = 'E'
+					break
+				}
+				next := append(append([]int64(nil), cur...), v)
 				if txStatus == 'T' {
-					pendingWrites = append(pendingWrites, struct {
-						k int64
-						v int64
-					}{k: k, v: v})
+					pendingRows[k] = next
 				} else {
 					s.mu.Lock()
-					s.store[k] = append(s.store[k], v)
+					s.store[k] = next
 					s.mu.Unlock()
 				}
 				_ = writeCommandComplete(w, "INSERT 0 1")
+			case strings.HasPrefix(upper, "UPDATE LIST_STATE SET VALS = '"):
+				k, vals, ok := parseUpdateListState(sql)
+				if !ok {
+					_ = writePGError(w, "ERROR", "42601", "bad update: "+sql)
+					txStatus = 'E'
+					break
+				}
+				if txStatus == 'T' {
+					pendingRows[k] = vals
+				} else {
+					s.mu.Lock()
+					s.store[k] = vals
+					s.mu.Unlock()
+				}
+				_ = writeCommandComplete(w, "UPDATE 1")
 			default:
 				_ = writePGError(w, "ERROR", "42601", "unsupported query: "+sql)
 				if txStatus == 'T' {
@@ -593,19 +635,53 @@ func writePGError(w *bufio.Writer, severity, sqlState, msg string) error {
 	return writePGFrame(w, 'E', b.Bytes())
 }
 
+func writeMultiColRowDescription(w *bufio.Writer, cols ...string) error {
+	var b bytes.Buffer
+	var n [2]byte
+	binary.BigEndian.PutUint16(n[:], uint16(len(cols)))
+	b.Write(n[:])
+	for _, col := range cols {
+		b.WriteString(col)
+		b.WriteByte(0)
+		b.Write(make([]byte, 18))
+	}
+	return writePGFrame(w, 'T', b.Bytes())
+}
+
+func writeMultiColDataRow(w *bufio.Writer, vals ...string) error {
+	var b bytes.Buffer
+	var n [2]byte
+	binary.BigEndian.PutUint16(n[:], uint16(len(vals)))
+	b.Write(n[:])
+	var l [4]byte
+	for _, val := range vals {
+		binary.BigEndian.PutUint32(l[:], uint32(len(val)))
+		b.Write(l[:])
+		b.WriteString(val)
+	}
+	return writePGFrame(w, 'D', b.Bytes())
+}
+
+func joinInt64CSV(vals []int64) string {
+	parts := make([]string, len(vals))
+	for i, v := range vals {
+		parts[i] = strconv.FormatInt(v, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
 func parseSelectKey(sql string) (int64, bool) {
-	const prefix = "SELECT v FROM list_ops WHERE k = "
-	const suffix = " ORDER BY seq ASC"
-	if !strings.HasPrefix(sql, prefix) || !strings.HasSuffix(sql, suffix) {
+	const prefix = "SELECT vals FROM list_state WHERE k = "
+	if !strings.HasPrefix(sql, prefix) {
 		return 0, false
 	}
-	kStr := strings.TrimSpace(sql[len(prefix) : len(sql)-len(suffix)])
+	kStr := strings.TrimSpace(sql[len(prefix):])
 	k, err := strconv.ParseInt(kStr, 10, 64)
 	return k, err == nil
 }
 
 func parseBetweenBounds(sql string) (int64, int64, bool) {
-	const prefix = "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN "
+	const prefix = "SELECT COUNT(*) FROM list_state WHERE k BETWEEN "
 	if !strings.HasPrefix(sql, prefix) {
 		return 0, 0, false
 	}
@@ -618,19 +694,59 @@ func parseBetweenBounds(sql string) (int64, int64, bool) {
 	return lo, hi, err1 == nil && err2 == nil
 }
 
-func parseInsertKV(sql string) (int64, int64, bool) {
-	const prefix = "INSERT INTO list_ops (k, v) VALUES ("
-	if !strings.HasPrefix(sql, prefix) || !strings.HasSuffix(sql, ")") {
-		return 0, 0, false
+func parseInsertListState(sql string) (int64, int64, bool, bool) {
+	const prefix = "INSERT INTO list_state (k, vals) VALUES ("
+	const upsertSuffix = ") ON CONFLICT (k) DO UPDATE SET vals = list_state.vals || ',' || EXCLUDED.vals"
+	if !strings.HasPrefix(sql, prefix) {
+		return 0, 0, false, false
 	}
-	inner := sql[len(prefix) : len(sql)-1]
-	parts := strings.Split(inner, ",")
+	rest := sql[len(prefix):]
+	isUpsert := false
+	if strings.HasSuffix(rest, upsertSuffix) {
+		isUpsert = true
+		rest = rest[:len(rest)-len(upsertSuffix)]
+	} else if strings.HasSuffix(rest, ")") {
+		rest = rest[:len(rest)-1]
+	} else {
+		return 0, 0, false, false
+	}
+	parts := strings.Split(rest, ",")
 	if len(parts) != 2 {
-		return 0, 0, false
+		return 0, 0, false, false
 	}
 	k, err1 := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
-	v, err2 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-	return k, v, err1 == nil && err2 == nil
+	vStr := strings.Trim(strings.TrimSpace(parts[1]), "'")
+	v, err2 := strconv.ParseInt(vStr, 10, 64)
+	return k, v, isUpsert, err1 == nil && err2 == nil
+}
+
+func parseUpdateListState(sql string) (int64, []int64, bool) {
+	const prefix = "UPDATE list_state SET vals = '"
+	const mid = "' WHERE k = "
+	if !strings.HasPrefix(sql, prefix) {
+		return 0, nil, false
+	}
+	rest := sql[len(prefix):]
+	idx := strings.Index(rest, mid)
+	if idx < 0 {
+		return 0, nil, false
+	}
+	valsCSV := rest[:idx]
+	kStr := strings.TrimSpace(rest[idx+len(mid):])
+	k, err := strconv.ParseInt(kStr, 10, 64)
+	if err != nil {
+		return 0, nil, false
+	}
+	parts := strings.Split(valsCSV, ",")
+	vals := make([]int64, 0, len(parts))
+	for _, p := range parts {
+		v, err := strconv.ParseInt(strings.TrimSpace(p), 10, 64)
+		if err != nil {
+			return 0, nil, false
+		}
+		vals = append(vals, v)
+	}
+	return k, vals, true
 }
 
 var (
@@ -812,11 +928,10 @@ func TestTransactionGroupingAndEmptyRead(t *testing.T) {
 	}
 	joined := strings.Join(sqls, "\n")
 	for _, want := range []string{
-		"CREATE TABLE IF NOT EXISTS list_ops (k INT NOT NULL, seq BIGSERIAL PRIMARY KEY, v INT NOT NULL)",
-		"CREATE INDEX IF NOT EXISTS idx_list_ops_k_seq ON list_ops (k, seq)",
+		"CREATE TABLE IF NOT EXISTS list_state (k INT PRIMARY KEY, vals TEXT NOT NULL)",
 		"BEGIN ISOLATION LEVEL REPEATABLE READ",
-		"SELECT v FROM list_ops WHERE k = 0 ORDER BY seq ASC",
-		"INSERT INTO list_ops (k, v) VALUES (0, 1)",
+		"SELECT vals FROM list_state WHERE k = 0",
+		"INSERT INTO list_state (k, vals) VALUES (0, '1') ON CONFLICT (k) DO UPDATE SET vals = list_state.vals || ',' || EXCLUDED.vals",
 		"COMMIT",
 	} {
 		if !strings.Contains(joined, want) {
@@ -840,10 +955,18 @@ func TestImmudbDialect(t *testing.T) {
 
 	r1 := w.call(t, `{"id":1,"op":"txn","mops":[["r","k3",null],["append","k3",42]],"timeout_ms":2000}`)
 	if r1.Status != "ok" {
-		t.Fatalf("immudb txn failed: %+v", r1)
+		t.Fatalf("immudb txn 1 failed: %+v", r1)
 	}
 	if string(r1.Mops) != `[["r","k3",[]],["append","k3",42]]` {
-		t.Fatalf("immudb txn mops = %s", r1.Mops)
+		t.Fatalf("immudb txn 1 mops = %s", r1.Mops)
+	}
+
+	r2 := w.call(t, `{"id":2,"op":"txn","mops":[["append","k3",43],["r","k3",null]],"timeout_ms":2000}`)
+	if r2.Status != "ok" {
+		t.Fatalf("immudb txn 2 failed: %+v", r2)
+	}
+	if string(r2.Mops) != `[["append","k3",43],["r","k3",[42,43]]]` {
+		t.Fatalf("immudb txn 2 mops = %s", r2.Mops)
 	}
 
 	conns, logs := srv.SnapshotLogs()
@@ -855,14 +978,18 @@ func TestImmudbDialect(t *testing.T) {
 		sqls = append(sqls, l.sql)
 	}
 	joined := strings.Join(sqls, "\n")
-	if !strings.Contains(joined, "CREATE TABLE IF NOT EXISTS list_ops (k INTEGER NOT NULL, seq INTEGER AUTO_INCREMENT, v INTEGER NOT NULL, PRIMARY KEY (seq))") {
-		t.Fatalf("missing immudb DDL in:\n%s", joined)
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS list_state (k INTEGER NOT NULL, vals VARCHAR(65535) NOT NULL, PRIMARY KEY (k))",
+		"BEGIN TRANSACTION",
+		"INSERT INTO list_state (k, vals) VALUES (3, '42')",
+		"UPDATE list_state SET vals = '42,43' WHERE k = 3",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing expected immudb SQL %q in:\n%s", want, joined)
+		}
 	}
-	if strings.Contains(joined, "CREATE INDEX") {
-		t.Fatalf("immudb dialect should not execute postgres CREATE INDEX:\n%s", joined)
-	}
-	if !strings.Contains(joined, "BEGIN TRANSACTION") {
-		t.Fatalf("immudb dialect should use BEGIN TRANSACTION:\n%s", joined)
+	if strings.Contains(joined, "ON CONFLICT") {
+		t.Fatalf("immudb dialect must not emit postgres ON CONFLICT:\n%s", joined)
 	}
 }
 
@@ -876,7 +1003,7 @@ func TestSerializationConflictReturnsFailNeverRetries(t *testing.T) {
 	}
 
 	// 1. SQLSTATE 40001 on INSERT.
-	srv.AddFault(queryFault{matchSubstr: "INSERT INTO list_ops", sqlState: "40001", message: "could not serialize access due to read/write dependencies among transactions"})
+	srv.AddFault(queryFault{matchSubstr: "INSERT INTO list_state", sqlState: "40001", message: "could not serialize access due to read/write dependencies among transactions"})
 	r1 := w.call(t, fmt.Sprintf(`{"id":1,"op":"txn","target":%q,"mops":[["r","k0",null],["append","k0",1]],"timeout_ms":2000}`, srv.Addr()))
 	if r1.Status != "fail" {
 		t.Fatalf("40001 on INSERT: got status %q, want fail (%+v)", r1.Status, r1)
@@ -1127,7 +1254,7 @@ func TestWorkerResilienceUnderKillAndPauseSimulation(t *testing.T) {
 
 		// Abruptly terminate socket mid-INSERT (simulating SIGKILL of postgres/immudb)
 		// and stop the listener so immediate reconnect hits connection refused.
-		srv.AddFault(queryFault{matchSubstr: "INSERT INTO list_ops", dropConn: true})
+		srv.AddFault(queryFault{matchSubstr: "INSERT INTO list_state", dropConn: true})
 		r1 := w.call(t, fmt.Sprintf(`{"id":1,"op":"txn","target":%q,"mops":[["r","k0",null],["append","k0",1]],"timeout_ms":1000}`, addr))
 		if r1.Status != "info" {
 			t.Fatalf("mid-txn SIGKILL drop: got %q, want info (%+v)", r1.Status, r1)
@@ -1231,7 +1358,7 @@ func TestRangeProbeEmitsBetweenInsideTxn(t *testing.T) {
 	}
 
 	// Range probe conflict aborts cleanly without retry.
-	srv.AddFault(queryFault{matchSubstr: "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN", sqlState: "40001", message: "tx read conflict"})
+	srv.AddFault(queryFault{matchSubstr: "SELECT COUNT(*) FROM list_state WHERE k BETWEEN", sqlState: "40001", message: "tx read conflict"})
 	r2 := w.call(t, `{"id":2,"op":"txn","mops":[["r","k1",null],["append","k1",9]],"timeout_ms":2000}`)
 	if r2.Status != "fail" {
 		t.Fatalf("range-probe conflict: got %q, want fail (%+v)", r2.Status, r2)
@@ -1247,14 +1374,15 @@ func TestRangeProbeEmitsBetweenInsideTxn(t *testing.T) {
 	}
 	wantSeq := []string{
 		"BEGIN TRANSACTION",
-		"SELECT COUNT(*) FROM list_ops WHERE k BETWEEN -1 AND 1",
-		"SELECT v FROM list_ops WHERE k = 0 ORDER BY seq ASC",
-		"INSERT INTO list_ops (k, v) VALUES (0, 7)",
-		"SELECT COUNT(*) FROM list_ops WHERE k BETWEEN 1 AND 3",
-		"SELECT v FROM list_ops WHERE k = 2 ORDER BY seq ASC",
+		"SELECT COUNT(*) FROM list_state WHERE k BETWEEN -1 AND 1",
+		"SELECT vals FROM list_state WHERE k = 0",
+		"SELECT vals FROM list_state WHERE k = 0",
+		"INSERT INTO list_state (k, vals) VALUES (0, '7')",
+		"SELECT COUNT(*) FROM list_state WHERE k BETWEEN 1 AND 3",
+		"SELECT vals FROM list_state WHERE k = 2",
 		"COMMIT",
 		"BEGIN TRANSACTION",
-		"SELECT COUNT(*) FROM list_ops WHERE k BETWEEN 0 AND 2",
+		"SELECT COUNT(*) FROM list_state WHERE k BETWEEN 0 AND 2",
 		"ROLLBACK",
 	}
 	// Skip the leading CREATE TABLE DDL entry.
@@ -1269,7 +1397,7 @@ func TestRangeProbeEmitsBetweenInsideTxn(t *testing.T) {
 	}
 
 	// Range probe timeout returns "info" with null reads, reconnects, and recovers on next txn.
-	srv.AddFault(queryFault{matchSubstr: "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN", delay: 400 * time.Millisecond})
+	srv.AddFault(queryFault{matchSubstr: "SELECT COUNT(*) FROM list_state WHERE k BETWEEN", delay: 400 * time.Millisecond})
 	r3 := w.call(t, `{"id":3,"op":"txn","mops":[["r","k2",null],["append","k2",12]],"timeout_ms":150}`)
 	if r3.Status != "info" {
 		t.Fatalf("range-probe timeout: got %q, want info (%+v)", r3.Status, r3)

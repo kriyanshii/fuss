@@ -4,7 +4,7 @@
 # torn multi-sector writes (torn_writes: true, sector_size: 4096), SIGKILL
 # restarts (kill_node), mid-run durability probes (run_command expect_exit: [0]),
 # and post-heal check.convergence verifying every acknowledged ("ok") append
-# survives restart in list_ops. Requires Linux with /dev/fuse and fusermount3.
+# survives restart in list_state. Requires Linux with /dev/fuse and fusermount3.
 name: immudb-pgsql-crashfs
 binary:
   default: immudb

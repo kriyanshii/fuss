@@ -31,10 +31,10 @@ func parseFlags(args []string) (Config, runFlags, error) {
 	fs.StringVar(&cfg.Dialect, "dialect", dialectPostgres, "SQL dialect: postgres or immudb")
 	fs.StringVar(&cfg.Isolation, "isolation", "SERIALIZABLE", "Transaction isolation level: READ COMMITTED, REPEATABLE READ, or SERIALIZABLE")
 	fs.DurationVar(&cfg.DialTimeout, "dial-timeout", 5*time.Second, "TCP dial and startup timeout")
-	fs.BoolVar(&cfg.RangeProbe, "range-probe", false, "Execute SELECT COUNT(*) FROM list_ops WHERE k BETWEEN k-1 AND k+1 before each read in the same transaction")
+	fs.BoolVar(&cfg.RangeProbe, "range-probe", false, "Execute SELECT COUNT(*) FROM list_state WHERE k BETWEEN k-1 AND k+1 before each read in the same transaction")
 	fs.StringVar(&cfg.AckLog, "ack-log", "", "Optional path (outside data_dir) to append committed '<k> <v>' pairs for post-heal durability verification")
 	fs.BoolVar(&rf.ping, "ping", false, "Connect, execute SELECT 1, print OK, and exit")
-	fs.StringVar(&rf.verifyAcks, "verify-acks", "", "Verify every committed '<k> <v>' pair in this ack log exists in list_ops and print a deterministic digest")
+	fs.StringVar(&rf.verifyAcks, "verify-acks", "", "Verify every committed '<k> <v>' pair in this ack log exists in list_state and print a deterministic digest")
 	fs.BoolVar(&rf.allowEmptyAcks, "allow-empty-acks", false, "Allow missing or empty ack log when running -verify-acks mid-workload")
 
 	if err := fs.Parse(args); err != nil {

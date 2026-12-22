@@ -1,7 +1,7 @@
 # Targeted fault-hunting scenario for immudb 1.12.3 (--pgsql-server=true):
 # Range-read predicate conflict hunt.
 # Enables -range-probe on pgworker so every ["r", k, null] micro-op first runs
-# SELECT COUNT(*) FROM list_ops WHERE k BETWEEN <k-1> AND <k+1> inside the
+# SELECT COUNT(*) FROM list_state WHERE k BETWEEN <k-1> AND <k+1> inside the
 # same BEGIN TRANSACTION block over a contiguous 5-key space (k0..k4) with
 # light pause_node jitter so adjacent-key appends race against range scans.
 name: immudb-pgsql-range-read

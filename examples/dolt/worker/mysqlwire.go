@@ -61,7 +61,8 @@ func asMySQLError(err error) (*MySQLError, bool) {
 }
 
 // isConflictError reports whether err is a definitive serialization, deadlock,
-// or lock-wait abort that must be rolled back and returned as "fail" without retry.
+// lock-wait, or Dolt commit-time cell merge conflict that must be rolled back
+// and returned as "fail" without retry.
 func isConflictError(err error) bool {
 	mErr, ok := asMySQLError(err)
 	if !ok {
@@ -75,9 +76,15 @@ func isConflictError(err error) bool {
 		return true
 	}
 	low := strings.ToLower(mErr.Message)
-	return strings.Contains(low, "deadlock") ||
+	if strings.Contains(low, "deadlock") ||
 		strings.Contains(low, "serialization") ||
-		strings.Contains(low, "conflict")
+		strings.Contains(low, "conflict") {
+		return true
+	}
+	if mErr.Code == 1105 && strings.Contains(low, "lock") {
+		return true
+	}
+	return false
 }
 
 // isUnknownDatabaseError reports MySQL error 1049 (ER_BAD_DB_ERROR) or Dolt's

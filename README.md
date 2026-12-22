@@ -8,11 +8,11 @@ Fuss starts unmodified programs, injects a seeded fault schedule, and checks the
 
 People pick the promise and approve the check. Verdicts come only from Fuss.
 
+> **Why this exists:** A checker can report a pass that the history does not support. [Three ways chaos tests lie](https://kriyanshii.github.io/blog/three-ways-chaos-tests-lie/).
+
 Paste this into a coding agent:
 
 > Read `https://raw.githubusercontent.com/kriyanshii/fuss/main/llms.txt` and `https://raw.githubusercontent.com/kriyanshii/fuss/main/skills/fuss/SKILL.md` and follow them to crash-test this program.
-
-How a checker can report a pass that the history does not support: [Three ways chaos tests lie](https://kriyanshii.github.io/blog/three-ways-chaos-tests-lie/).
 
 Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fuss verdict `NONLINEARIZABLE`. The red mark is Porcupine's first illegal linearization point.
 
@@ -41,7 +41,24 @@ Install from a release binary, or:
 go install github.com/kriyanshii/fuss@latest
 ```
 
-Then scaffold, run, explain, and replay:
+### Step 1: See a real `LOST WRITE` catch in 10 seconds
+
+Default toykv returns 200 before the write is on disk. `-adapter=toykv` loads `examples/toykv/toykv.yaml`.
+
+```bash
+go build -o toykv ./examples/toykv
+./fuss -adapter=toykv -seed=1 -n=10 -json
+```
+
+Each trial prints `"verdict":"LOST WRITE"` (exit 1). The `lost-write` control must show `"ok":true` first. Same binary with fsync on (`examples/toykv/toykv-fsync.yaml` passes `-fsync`):
+
+```bash
+./fuss -target-config=examples/toykv/toykv-fsync.yaml -seed=1 -n=10 -json
+```
+
+Each trial prints `"verdict":"PASS"` (exit 0). The demo server is [`examples/toykv/README.md`](examples/toykv/README.md). Full five-minute notes: [`docs/cli-and-faults.md`](docs/cli-and-faults.md#five-minutes-with-toykv).
+
+### Step 2: Scaffold, run, explain, and replay
 
 ```bash
 fuss init --binary ./my-server > scenario.yaml
@@ -96,24 +113,9 @@ A non-PASS trial exits `1`. `-strict-exit` exits `4` when every failure is incon
 
 Do not write into the target's data dir. Fuss does not.
 
-Default toykv returns 200 before the write is on disk. `-adapter=toykv` loads `examples/toykv/toykv.yaml`.
-
-```bash
-go build -o toykv ./examples/toykv
-./fuss -adapter=toykv -seed=1 -n=10 -json
-```
-
-Each trial prints `"verdict":"LOST WRITE"` (exit 1). The `lost-write` control must show `"ok":true` first. Same binary with fsync on (`examples/toykv/toykv-fsync.yaml` passes `-fsync`):
-
-```bash
-./fuss -target-config=examples/toykv/toykv-fsync.yaml -seed=1 -n=10 -json
-```
-
-Each trial prints `"verdict":"PASS"` (exit 0). The demo server is [`examples/toykv/README.md`](examples/toykv/README.md). Full five-minute notes: [`docs/cli-and-faults.md`](docs/cli-and-faults.md#five-minutes-with-toykv).
-
 ## Minimal scenario
 
-Three nodes, one fault family, and a history check. `check.porcupine` is the linearizability check: a legal history passes, and an illegal one is `NONLINEARIZABLE`. Isolation uses `check.list_append`. Post-heal replica agreement uses `check.convergence`. Every field is in [skills/fuss/CONFIG.md](skills/fuss/CONFIG.md). A longer layout is in [docs/quickstart.md](docs/quickstart.md).
+Three nodes, one fault family, and a history check. `check.porcupine` is the linearizability check: a legal history passes, and an illegal one is `NONLINEARIZABLE`. Every field is in [skills/fuss/CONFIG.md](skills/fuss/CONFIG.md). A longer layout is in [docs/quickstart.md](docs/quickstart.md).
 
 ```yaml
 name: mykv
@@ -163,16 +165,11 @@ workload:
 check:
   porcupine:
     timeout: 8s
-  list_append:
-    endpoint: "http://${addr}/txn"
-  convergence:
-    timeout: 10s
-    cmd: ["curl", "-sf", "http://${addr}/digest"]
 ```
 
 `crash_fs` and `power_cut` need Linux FUSE. Network faults need the TCP proxies (`peers.via_proxy` / `client_via_proxy`). `pause_node` sends `SIGSTOP` to the node process group. After the schedule, Fuss runs `heal_all`, waits `quiet_period`, and re-checks ready.
 
-Use one primary check for a first run. `list_append` and `convergence` are shown so the three check kinds are visible; a real scenario should keep the check that matches the promise. Field reference: [skills/fuss/CONFIG.md](skills/fuss/CONFIG.md). Fault catalog: [`docs/cli-and-faults.md`](docs/cli-and-faults.md).
+For `list_append` isolation checks and `convergence` replica agreement, see [skills/fuss/CONFIG.md](skills/fuss/CONFIG.md). Fault catalog: [`docs/cli-and-faults.md`](docs/cli-and-faults.md).
 
 ```bash
 fuss -target-config scenario.yaml -target /path/to/your-binary -seed 1 -n 1 -json
@@ -212,9 +209,11 @@ Fuss vs Jepsen, Antithesis, and Workers IO, plus the `crashfs` FUSE model and th
 
 ## Contributing
 
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the local verification loop, `pkg/elle` dependency rules, and repo hygiene.
+
 ```bash
-go test ./...
 go vet ./...
+go test -race ./...
 go run . -self-check
 ```
 

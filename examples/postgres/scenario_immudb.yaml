@@ -1,0 +1,55 @@
+# immudb 1.12.3 (--pgsql-server on port 5432) isolation hunt reusing the exact
+# same pure-stdlib pipe_op worker binary with -dialect immudb.
+name: immudb-pgsql-isolation
+binary:
+  default: immudb
+topology:
+  nodes: 1
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  start:
+    - /bin/sh
+    - examples/postgres/scripts/start-immudb.sh
+    - "${data_dir}"
+    - "${port}"
+    - "${dir}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/postgres/scripts/ready-immudb.sh
+      - "5432"
+      - examples/postgres/bin/pgworker
+    contains: "OK"
+    timeout: 45s
+  stop_grace: 5s
+nemesis:
+  duration: 15s
+  interval: 5s
+  quiet_period: 1s
+  actions:
+    - type: heal_all
+workload:
+  driver: pipe_op
+  cmd:
+    - examples/postgres/bin/pgworker
+    - -dialect
+    - immudb
+    - -port
+    - "5432"
+    - -isolation
+    - "SERIALIZABLE"
+  workers: 8
+  timeout: 5s
+  start_timeout: 10s
+  targets: "127.0.0.1:5432"
+check:
+  list_append:
+    models: [serializable]
+    ops_per_txn: 4
+    key_count: 4
+    max_writes_per_key: 32
+    txns: 400
+    txn_timeout: 5s
+    min_ok_txns: 20

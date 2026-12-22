@@ -1,0 +1,57 @@
+# PostgreSQL 17.12 calibration pass: SERIALIZABLE (SSI) under concurrent
+# pipe_op + check.list_append workloads.
+# PostgreSQL SERIALIZABLE enforces Serializable Snapshot Isolation and prevents
+# G2-item write skew (aborting conflicting transactions with SQLSTATE 40001),
+# so Fuss is expected to report PASS and exit 0.
+name: postgres-serializable-pass
+binary:
+  default: postgres
+topology:
+  nodes: 1
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/sh
+    - examples/postgres/scripts/start-postgres.sh
+    - "${data_dir}"
+    - "${client_port}"
+    - "${dir}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/postgres/scripts/ready-postgres.sh
+      - "${client_port}"
+      - examples/postgres/bin/pgworker
+    contains: "OK"
+    timeout: 30s
+  stop_grace: 5s
+nemesis:
+  duration: 12s
+  interval: 6s
+  quiet_period: 1s
+  actions:
+    - type: heal_all
+workload:
+  driver: pipe_op
+  cmd:
+    - examples/postgres/bin/pgworker
+    - -dialect
+    - postgres
+    - -isolation
+    - "SERIALIZABLE"
+  workers: 8
+  timeout: 5s
+  start_timeout: 10s
+  targets: "${client_addrs}"
+check:
+  list_append:
+    models: [serializable]
+    ops_per_txn: 4
+    key_count: 4
+    max_writes_per_key: 32
+    txns: 400
+    txn_timeout: 5s
+    min_ok_txns: 20

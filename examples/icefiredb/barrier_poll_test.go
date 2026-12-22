@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -56,11 +57,8 @@ func TestStartBarrierPollerExitsWithParent(t *testing.T) {
 		}
 		cmds = append(cmds, cmd)
 	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && len(pollPIDs(dir)) < 3 {
-		time.Sleep(20 * time.Millisecond)
-	}
-	if got := pollPIDs(dir); len(got) != 3 {
+	got := waitStablePollers(t, dir, 3, 3*time.Second)
+	if len(got) != 3 {
 		t.Fatalf("pollers before stop: %v", got)
 	}
 	for _, cmd := range cmds {
@@ -71,7 +69,7 @@ func TestStartBarrierPollerExitsWithParent(t *testing.T) {
 	for _, cmd := range cmds {
 		_ = cmd.Wait()
 	}
-	deadline = time.Now().Add(time.Second)
+	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) && len(pollPIDs(dir)) > 0 {
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -91,22 +89,103 @@ func freePort(t *testing.T) string {
 	return strconv.Itoa(port)
 }
 
+func waitStablePollers(t *testing.T, dir string, want int, timeout time.Duration) []int {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	var last []int
+	stable := 0
+	for time.Now().Before(deadline) {
+		got := pollPIDs(dir)
+		if len(got) == want && samePIDs(last, got) {
+			stable++
+			if stable >= 3 {
+				return got
+			}
+		} else {
+			stable = 0
+			if len(got) == want {
+				stable = 1
+			}
+		}
+		last = got
+		time.Sleep(20 * time.Millisecond)
+	}
+	return pollPIDs(dir)
+}
+
+func samePIDs(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func pollPIDs(dir string) []int {
-	out, err := exec.Command("ps", "-axww", "-o", "pid=,command=").Output()
+	out, err := exec.Command("ps", "-axww", "-o", "pid=,ppid=,command=").Output()
 	if err != nil {
 		return nil
 	}
-	var pids []int
-	for _, line := range strings.Split(string(out), "\n") {
-		if !strings.Contains(line, "--poll") || !strings.Contains(line, dir) {
-			continue
-		}
-		fields := strings.Fields(line)
-		pid, err := strconv.Atoi(fields[0])
-		if err != nil {
-			continue
-		}
-		pids = append(pids, pid)
+	type proc struct {
+		pid  int
+		ppid int
 	}
+	var matched []proc
+	for _, line := range strings.Split(string(out), "\n") {
+		pid, ppid, cmd, ok := parsePS(line)
+		if !ok || !isPoller(cmd, dir) {
+			continue
+		}
+		matched = append(matched, proc{pid: pid, ppid: ppid})
+	}
+	parents := make(map[int]bool, len(matched))
+	for _, p := range matched {
+		parents[p.pid] = true
+	}
+	var pids []int
+	for _, p := range matched {
+		if parents[p.ppid] {
+			continue
+		}
+		pids = append(pids, p.pid)
+	}
+	sort.Ints(pids)
 	return pids
+}
+
+func parsePS(line string) (pid, ppid int, cmd string, ok bool) {
+	fields := strings.Fields(line)
+	if len(fields) < 3 {
+		return 0, 0, "", false
+	}
+	pid, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return 0, 0, "", false
+	}
+	ppid, err = strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, 0, "", false
+	}
+	return pid, ppid, strings.Join(fields[2:], " "), true
+}
+
+func isPoller(cmd, dir string) bool {
+	if strings.Contains(cmd, "perl") {
+		return false
+	}
+	if !strings.Contains(cmd, "--poll") || !strings.Contains(cmd, dir) {
+		return false
+	}
+	if !strings.Contains(cmd, "start-barrier.sh") {
+		return false
+	}
+	fields := strings.Fields(cmd)
+	if len(fields) == 0 {
+		return false
+	}
+	return fields[0] == "/bin/sh" || strings.HasSuffix(fields[0], "/sh")
 }

@@ -124,6 +124,9 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 	}
 	schedCtx, schedCancel := beginNemesisSchedule(t)
 	defer schedCancel()
+	if pool, _ := t.Data()["pipe_pool"].(*pipePool); pool != nil {
+		pool.setTrialCancel(schedCancel)
+	}
 	quietStart, quietEnd := scheduleNemesis(schedCtx, spec.warmup, spec.duration, spec.interval, spec.quiet, fires, func(i int) {
 		if i < 0 || i >= len(picks) {
 			return
@@ -141,6 +144,9 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 		y.nemesisReady(t, rt)
 	})
 	if err := t.Context().Err(); err != nil {
+		return err
+	}
+	if err := pipePoolFatal(t); err != nil {
 		return err
 	}
 	if rt.Nemesis != nil && rt.Nemesis.AbortReason != "" {
@@ -301,6 +307,9 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 	windowEnd := spec.warmup + spec.duration
 	schedCtx, schedCancel := beginNemesisSchedule(t)
 	defer schedCancel()
+	if pool, _ := t.Data()["pipe_pool"].(*pipePool); pool != nil {
+		pool.setTrialCancel(schedCancel)
+	}
 	quietStart, quietEnd := scheduleFixedNemesis(schedCtx, origin, windowEnd, spec.quiet, shrinkableFaults(events), func(ev NemesisEvent) {
 		y.replayNemesisEvent(t, rt, ev, rng, origin)
 	}, func() {
@@ -315,6 +324,9 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 		y.nemesisReady(t, rt)
 	})
 	if err := t.Context().Err(); err != nil {
+		return err
+	}
+	if err := pipePoolFatal(t); err != nil {
 		return err
 	}
 	if rt.Nemesis != nil && rt.Nemesis.AbortReason != "" {

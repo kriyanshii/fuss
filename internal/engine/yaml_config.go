@@ -348,23 +348,31 @@ type yamlHTTP struct {
 }
 
 type yamlWorkload struct {
-	Until               string           `yaml:"until"`
-	WaitFirstAck        bool             `yaml:"wait_first_ack"`
-	HTTP                yamlHTTP         `yaml:"http"`
-	Ack                 yamlAck          `yaml:"ack"`
-	Driver              string           `yaml:"driver"`
-	Workers             int              `yaml:"workers"`
-	Rate                float64          `yaml:"rate"`
-	Keyspace            int              `yaml:"keyspace"`
-	Timeout             string           `yaml:"timeout"`
-	Targets             string           `yaml:"targets"`
-	InfoOnErrorContains []string         `yaml:"info_on_error_contains"`
-	Put                 yamlKVCall       `yaml:"put"`
-	Get                 yamlKVCall       `yaml:"get"`
-	Cas                 yamlKVCall       `yaml:"cas"`
-	VCas                yamlKVCall       `yaml:"vcas"`
-	Exec                yamlExecWorkload `yaml:"exec"`
+	Until               string            `yaml:"until"`
+	WaitFirstAck        bool              `yaml:"wait_first_ack"`
+	HTTP                yamlHTTP          `yaml:"http"`
+	Ack                 yamlAck           `yaml:"ack"`
+	Driver              string            `yaml:"driver"`
+	Workers             int               `yaml:"workers"`
+	Rate                float64           `yaml:"rate"`
+	Keyspace            int               `yaml:"keyspace"`
+	Timeout             string            `yaml:"timeout"`
+	Targets             string            `yaml:"targets"`
+	InfoOnErrorContains []string          `yaml:"info_on_error_contains"`
+	Put                 yamlKVCall        `yaml:"put"`
+	Get                 yamlKVCall        `yaml:"get"`
+	Cas                 yamlKVCall        `yaml:"cas"`
+	VCas                yamlKVCall        `yaml:"vcas"`
+	Exec                yamlExecWorkload  `yaml:"exec"`
+	Cmd                 []string          `yaml:"cmd"`
+	Env                 map[string]string `yaml:"env"`
+	StartTimeout        string            `yaml:"start_timeout"`
+	StopGrace           string            `yaml:"stop_grace"`
+	MaxLineBytes        int               `yaml:"max_line_bytes"`
 	timeout             time.Duration
+	startTimeout        time.Duration
+	stopGrace           time.Duration
+	maxLineBytes        int
 	bankAccounts        int
 }
 

@@ -293,6 +293,28 @@ of that value has no successful write in the history. Porcupine reports
 `NONLINEARIZABLE`. That report is about the wrapper. Leave the process
 running until fuss records `info`.
 
+### `driver: pipe_kv` / `pipe_op`
+
+Persistent NDJSON workers. Protocol frames are in [docs/cli-and-faults.md](../../docs/cli-and-faults.md). `pipe_kv` issues `put` / `get` / `cas`. `pipe_op` issues `txn` for `check.list_append`.
+
+```yaml
+workload:
+  driver: pipe_kv          # or pipe_op
+  cmd: ["./adapter.py"]
+  env: { ADAPTER_MODE: "kv" }
+  workers: 4
+  rate: 50
+  timeout: 2s              # default 2s for pipe drivers; HTTP/RESP default 200ms
+  start_timeout: 5s        # default 5s
+  stop_grace: 500ms        # default 500ms
+  max_line_bytes: 4194304  # default 4194304; minimum 64
+  targets: "${client_addrs}"
+```
+
+**`workload.cmd`** (list, required). Worker argv. **`workload.env`** (map). Extra environment; Fuss also sets `FUSS_WORKER_ID`, `FUSS_CLIENT_ADDRS`, and `FUSS_NODE_COUNT`. **`workload.workers`**, **`workload.rate`**, **`workload.timeout`**, **`workload.targets`**. Same roles as the other drivers. Omitted `workload.targets` defaults to `${client_addrs}`, so `topology.client_via_proxy: true` sends `req.target` through the client proxies.
+
+`start_timeout`, `stop_grace`, `max_line_bytes`, `cmd`, and `env` are rejected on non-pipe drivers. `check.list_append.endpoint` is optional when `workload.driver` is `pipe_op`. Combining `pipe_op` with `check.list_append` rejects `check.porcupine` and `check.set`. An explicit `check.list_append.concurrency` that differs from `workload.workers` is rejected; set `workload.workers` instead. When `txn_timeout` is omitted, `pipe_op` uses `workload.timeout`.
+
 ## `kill`
 
 `LoadYAMLTarget` accepts `kill.at` of empty, `delay`, or `file`. Anything
@@ -864,12 +886,13 @@ A primary `NONLINEARIZABLE`, `LOST WRITE`, or `FAIL` stays.
 not upgraded to `PASS` by a passing convergence poll.
 
 If `check.list_append` is present and `endpoint` is empty, load fails with
-exit `2`.
+exit `2`, unless `workload.driver` is `pipe_op`.
 
-**`check.list_append.endpoint`** (string, required to enable). `POST` URL
-for `{"ops":[{"op":"r","k":"..."},{"op":"append","k":"...","v":1}]}`.
+**`check.list_append.endpoint`** (string, required to enable except with
+`pipe_op`). `POST` URL for `{"ops":[{"op":"r","k":"..."},{"op":"append","k":"...","v":1}]}`.
 Expanded with `${addr}`, `${addr_*}`, `${id}`, and the other topology
-placeholders used by `check.convergence`.
+placeholders used by `check.convergence`. With `pipe_op`, omit `endpoint`
+and let each worker run the transaction.
 
 **`check.list_append.models`** (list, default `[strict-serializable]`).
 Elle models: `read-uncommitted`, `read-committed`, `repeatable-read`,
@@ -877,6 +900,8 @@ Elle models: `read-uncommitted`, `read-committed`, `repeatable-read`,
 `strong-snapshot-isolation`, `serializable`, `strict-serializable`.
 
 **`check.list_append.concurrency`** (int, default `8`). Concurrent HTTP workers.
+With `pipe_op`, concurrency comes from `workload.workers`. An explicit value
+that differs from `workload.workers` is a load error.
 
 **`check.list_append.ops_per_txn`** (int, default `4`). Micro-ops per transaction.
 
@@ -887,6 +912,7 @@ Elle models: `read-uncommitted`, `read-committed`, `repeatable-read`,
 **`check.list_append.txns`** (int, default `200`). Stop dispatching after this many transactions.
 
 **`check.list_append.txn_timeout`** (duration, default `2s`). Per-request HTTP timeout and drain bound.
+With `pipe_op`, an omitted value uses `workload.timeout` (pipe default `2s`).
 
 **`check.list_append.cycle_search_timeout`** (duration, default `1s`). Elle per-SCC search budget.
 

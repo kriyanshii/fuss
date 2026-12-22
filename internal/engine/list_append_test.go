@@ -39,6 +39,31 @@ func TestListAppendLoadValidation(t *testing.T) {
 	}
 }
 
+func TestPipeOpListAppendRejectsKVCheckersAndMismatchedConcurrency(t *testing.T) {
+	head := `name: pipe-list
+topology: {nodes: 1}
+nemesis: {duration: 1s, interval: 1s, actions: [{type: heal_all}]}
+workload:
+  driver: pipe_op
+  workers: 2
+  cmd: ["/bin/true"]
+`
+	rejects := []struct{ body, want string }{
+		{head + "check:\n  list_append: {txns: 4, min_ok_txns: 0}\n  porcupine: true\n", "porcupine"},
+		{head + "check:\n  list_append: {txns: 4, min_ok_txns: 0}\n  set: {}\n", "pipe_op"},
+		{head + "check:\n  list_append: {txns: 4, min_ok_txns: 0, concurrency: 8}\n", "workload.workers"},
+	}
+	for _, tc := range rejects {
+		if _, err := LoadYAMLTarget(writeYAML(t, tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("load %q err=%v want %q", tc.body, err, tc.want)
+		}
+	}
+	okBody := head + "check:\n  list_append: {txns: 4, min_ok_txns: 0, concurrency: 2}\n"
+	if _, err := LoadYAMLTarget(writeYAML(t, okBody)); err != nil {
+		t.Fatalf("matching concurrency rejected: %v", err)
+	}
+}
+
 func TestListAppendDefaults(t *testing.T) {
 	a, err := LoadYAMLTarget(writeYAML(t, listAppendYAMLHead()+"check:\n  list_append:\n    endpoint: http://127.0.0.1:9/txn\n"))
 	if err != nil {

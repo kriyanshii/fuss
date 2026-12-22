@@ -160,6 +160,95 @@ Same binary with fsync on, so a 200 means the write is on disk (`examples/toykv/
 
 Each trial prints `"verdict":"PASS"` (exit 0). Do not write into the target's data dir. Fuss does not. The demo server is [`examples/toykv/README.md`](../examples/toykv/README.md).
 
+## Persistent NDJSON workers (`pipe_kv` and `pipe_op`)
+
+`exec_op` starts one process per operation. `pipe_kv` and `pipe_op` keep one synchronous worker per `workload.workers` slot and talk NDJSON on stdin/stdout. YAML fields are in [skills/fuss/CONFIG.md](../skills/fuss/CONFIG.md).
+
+### Why and benchmark
+
+`BenchmarkExecOpVsPipeKV` drives the production `exec_op` and `pipe_kv` call paths against one loopback `toykv` (`-data-dir`, `-addr 127.0.0.1:<port>`). Both helpers are the same compiled Go test binary. The mix is deterministic 50% `put` / 50% `get` over `k0`–`k7` with values `v0`–`v7`. Both drivers use a 1s per-op timeout. Setup starts `toykv` and, for `pipe_kv`, completes the `init` handshake before the timer. Command: `go test -bench='BenchmarkExecOpVsPipeKV' -benchmem -benchtime=2s -count=3 -run='^$' ./internal/engine`. Host: `go version go1.27.4 darwin/arm64`, `darwin arm64`, Apple M4.
+
+| Driver | Workers | Median ops/s | Median ns/op | Speedup vs `exec_op` |
+| --- | ---: | ---: | ---: | ---: |
+| `exec_op` | 1 | 208.7 | 4,791,837 | 1.0x |
+| `pipe_kv` | 1 | 21,957 | 45,543 | 105.2x |
+| `exec_op` | 4 | 584.2 | 1,711,882 | 1.0x |
+| `pipe_kv` | 4 | 31,380 | 31,867 | 53.7x |
+
+Three-run `ops/s`: `exec_op` workers=1 `209.3`, `208.7`, `203.7`; `pipe_kv` workers=1 `21463`, `22006`, `21957`; `exec_op` workers=4 `633.0`, `556.2`, `584.2`; `pipe_kv` workers=4 `29953`, `31380`, `34712`.
+
+### Process and environment contract
+
+Fuss starts one persistent subprocess per worker slot with `Setpgid: true`. The host writes one JSON object per line to stdin and reads one JSON object per line from stdout. Stderr is diagnostics only and is kept in a 4 KiB ring buffer. The worker environment includes `FUSS_WORKER_ID`, `FUSS_CLIENT_ADDRS`, and `FUSS_NODE_COUNT`, plus any `workload.env` entries.
+
+### v1 wire frames
+
+Init handshake (`id` 0, protocol 1):
+
+```json
+{"id":0,"op":"init","worker_id":0,"addrs":["127.0.0.1:8001"]}
+{"id":0,"status":"ok","protocol":1}
+```
+
+`pipe_kv` put, get, cas, and delete. A successful get must include `"found": true` or `"found": false`. Omitting `found` is a protocol error.
+
+```json
+{"id":1,"op":"put","target":"127.0.0.1:8001","key":"k0","value":"v0","timeout_ms":2000}
+{"id":1,"status":"ok"}
+{"id":2,"op":"get","target":"127.0.0.1:8001","key":"k0","timeout_ms":2000}
+{"id":2,"status":"ok","found":true,"value":"v0"}
+{"id":3,"op":"get","target":"127.0.0.1:8001","key":"missing","timeout_ms":2000}
+{"id":3,"status":"ok","found":false}
+{"id":4,"op":"cas","target":"127.0.0.1:8001","key":"k0","old":"v0","new":"v1","timeout_ms":2000}
+{"id":4,"status":"ok"}
+{"id":5,"op":"delete","target":"127.0.0.1:8001","key":"k0","timeout_ms":2000}
+{"id":5,"status":"ok"}
+```
+
+`pipe_op` txn uses canonical `pkg/elle` 3-element tuples. Invoke reads send `null`; a committed read returns a JSON array.
+
+```json
+{"id":6,"op":"txn","target":"127.0.0.1:8001","mops":[["r","k0",null],["append","k0",7]],"timeout_ms":2000}
+{"id":6,"status":"ok","mops":[["r","k0",[]],["append","k0",7]]}
+```
+
+On `"status":"ok"`, Fuss rejects a missing or `null` read payload, a `[null]` element, a non-integer token, and any tuple whose arity is not 3. An empty read stays a non-nil `[]`. Duplicate integers such as `[1,1]` are preserved for Elle.
+
+`"ok"` records a successful history op. `"fail"` records a definite failure. `"info"` records an indeterminate result and retires the Jepsen `pid` without counting a crash. A timeout, bad JSON, ID mismatch, stray stdout line, or malformed `"ok"` `mops` records `OpInfo`, kills the worker `-pgid`, retires `pid`, and respawns. Repeated init or crash failures trip `worker_crash_loop`.
+
+Graceful shutdown writes `{"id":-1,"op":"shutdown"}`, closes stdin (EOF), waits `stop_grace`, then unconditionally reaps `-pgid`.
+
+### Minimal adapter
+
+```python
+#!/usr/bin/env python3
+import json, sys, urllib.error, urllib.request
+
+for line in sys.stdin:
+    req = json.loads(line)
+    op, rid = req["op"], req["id"]
+    if op == "init":
+        print(json.dumps({"id": rid, "status": "ok", "protocol": 1}), flush=True)
+        continue
+    if op == "shutdown":
+        print(json.dumps({"id": rid, "status": "ok"}), flush=True)
+        break
+    target, key = req.get("target", ""), req.get("key", "")
+    url = (target if "://" in target else "http://" + target).rstrip("/") + "/k/" + key
+    try:
+        if op == "put":
+            urllib.request.urlopen(urllib.request.Request(url, data=req.get("value", "").encode(), method="PUT")).read()
+            print(json.dumps({"id": rid, "status": "ok"}), flush=True)
+        elif op == "get":
+            value = urllib.request.urlopen(url).read().decode()
+            print(json.dumps({"id": rid, "status": "ok", "found": True, "value": value}), flush=True)
+    except urllib.error.HTTPError as err:
+        if op == "get" and err.code == 404:
+            print(json.dumps({"id": rid, "status": "ok", "found": False}), flush=True)
+        else:
+            print(json.dumps({"id": rid, "status": "fail", "error": str(err)}), flush=True)
+```
+
 ## CI
 
 A GitHub Actions step can keep stdout machine-readable, save failing bundles, and append the Markdown summary:

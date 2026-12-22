@@ -69,13 +69,16 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 	if checkers && strings.TrimSpace(w.Driver) == "" {
 		return fmt.Errorf("target-config %s: porcupine, set, and eventually_available require workload.driver", path)
 	}
+	if err := validatePipeOnlyFields(path, w); err != nil {
+		return err
+	}
 	if strings.TrimSpace(w.Driver) == "" {
 		return nil
 	}
 	switch w.Driver {
-	case "http_kv", "exec_op", "resp_kv":
+	case "http_kv", "exec_op", "resp_kv", "pipe_kv", "pipe_op":
 	default:
-		return fmt.Errorf("target-config %s: workload.driver %q not supported (http_kv, exec_op, or resp_kv)", path, w.Driver)
+		return fmt.Errorf("target-config %s: workload.driver %q not supported (http_kv, exec_op, resp_kv, pipe_kv, or pipe_op)", path, w.Driver)
 	}
 	if !cfg.Nemesis.active() {
 		return fmt.Errorf("target-config %s: workload.driver requires nemesis", path)
@@ -93,13 +96,22 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 		w.Rate = 10
 	}
 	if strings.TrimSpace(w.Timeout) == "" {
-		w.timeout = 200 * time.Millisecond
+		if isPipeDriver(w.Driver) {
+			w.timeout = pipeDefaultOpTimeout
+		} else {
+			w.timeout = 200 * time.Millisecond
+		}
 	} else {
 		d, err := time.ParseDuration(w.Timeout)
 		if err != nil || d <= 0 {
 			return fmt.Errorf("target-config %s: workload.timeout %q", path, w.Timeout)
 		}
 		w.timeout = d
+	}
+	if isPipeDriver(w.Driver) {
+		if err := validatePipeWorkload(path, w); err != nil {
+			return err
+		}
 	}
 	switch w.Driver {
 	case "http_kv":
@@ -131,6 +143,9 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 		}
 	}
 	needsRead := cfg.Check.Porcupine != nil || cfg.Check.Set != nil
+	if needsRead && w.Driver == "pipe_op" && cfg.Check.ListAppend != nil && cfg.Check.ListAppend.configured() {
+		return fmt.Errorf("target-config %s: check.porcupine and check.set cannot be combined with workload.driver pipe_op and check.list_append", path)
+	}
 	if needsRead && w.Driver == "http_kv" && w.Get.URL == "" {
 		return fmt.Errorf("target-config %s: porcupine and set need workload.get", path)
 	}
@@ -192,8 +207,75 @@ func (w yamlWorkload) opNames() []string {
 		if len(w.Exec.Cas) > 0 {
 			ops = append(ops, history.OpCas)
 		}
+	case "pipe_kv", "pipe_op":
+		ops = append(ops, history.OpPut, history.OpGet, history.OpCas)
 	}
 	return ops
+}
+
+func validatePipeOnlyFields(path string, w *yamlWorkload) error {
+	if w == nil || isPipeDriver(w.Driver) {
+		return nil
+	}
+	if strings.TrimSpace(w.StartTimeout) != "" {
+		return fmt.Errorf("target-config %s: workload.start_timeout requires pipe_kv or pipe_op", path)
+	}
+	if strings.TrimSpace(w.StopGrace) != "" {
+		return fmt.Errorf("target-config %s: workload.stop_grace requires pipe_kv or pipe_op", path)
+	}
+	if w.MaxLineBytes != 0 {
+		return fmt.Errorf("target-config %s: workload.max_line_bytes requires pipe_kv or pipe_op", path)
+	}
+	if len(w.Cmd) > 0 {
+		return fmt.Errorf("target-config %s: workload.cmd requires pipe_kv or pipe_op", path)
+	}
+	if len(w.Env) > 0 {
+		return fmt.Errorf("target-config %s: workload.env requires pipe_kv or pipe_op", path)
+	}
+	return nil
+}
+
+func validatePipeWorkload(path string, w *yamlWorkload) error {
+	if len(w.Cmd) == 0 || strings.TrimSpace(w.Cmd[0]) == "" {
+		return fmt.Errorf("target-config %s: workload.cmd is required for %s", path, w.Driver)
+	}
+	if strings.TrimSpace(w.StartTimeout) == "" {
+		w.startTimeout = pipeDefaultStartTimeout
+	} else {
+		d, err := time.ParseDuration(w.StartTimeout)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("target-config %s: workload.start_timeout %q must be > 0", path, w.StartTimeout)
+		}
+		w.startTimeout = d
+	}
+	if strings.TrimSpace(w.StopGrace) == "" {
+		w.stopGrace = pipeDefaultStopGrace
+	} else {
+		d, err := time.ParseDuration(w.StopGrace)
+		if err != nil || d <= 0 {
+			return fmt.Errorf("target-config %s: workload.stop_grace %q must be > 0", path, w.StopGrace)
+		}
+		w.stopGrace = d
+	}
+	if w.MaxLineBytes == 0 {
+		w.maxLineBytes = pipeDefaultMaxLineBytes
+	} else if w.MaxLineBytes < pipeMinLineBytes {
+		return fmt.Errorf("target-config %s: workload.max_line_bytes must be >= %d", path, pipeMinLineBytes)
+	} else {
+		w.maxLineBytes = w.MaxLineBytes
+	}
+	return nil
+}
+
+func (w yamlWorkload) pipeConfig() PipeConfig {
+	return PipeConfig{
+		Cmd:          append([]string(nil), w.Cmd...),
+		Env:          w.Env,
+		StartTimeout: w.startTimeout,
+		OpTimeout:    w.timeout,
+		StopGrace:    w.stopGrace,
+		MaxLineBytes: w.maxLineBytes,
+	}.withDefaults()
 }
 
 func clientTrialVars(rt *topologyRuntime) map[string]string {
@@ -310,7 +392,8 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 	}
 	spec := y.cfg.Workload
 	ops := spec.opNames()
-	if len(ops) == 0 {
+	pipeListAppend := spec.Driver == "pipe_op" && y.listAppendEnabled()
+	if len(ops) == 0 && !pipeListAppend {
 		return nil, fmt.Errorf("workload: no operations configured")
 	}
 	base := y.workloadVars(t, rt)
@@ -321,14 +404,48 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 	if spec.Driver == "exec_op" && strings.TrimSpace(spec.Targets) != "" && len(targets) == 0 {
 		return nil, fmt.Errorf("workload: no targets from %q", spec.Targets)
 	}
+	if isPipeDriver(spec.Driver) && strings.TrimSpace(spec.Targets) == "" {
+		spec.Targets = "${client_addrs}"
+		targets = splitTargets(expandWorkload(spec.Targets, base))
+	}
+	if isPipeDriver(spec.Driver) && strings.TrimSpace(spec.Targets) != "" && len(targets) == 0 {
+		return nil, fmt.Errorf("workload: no targets from %q", spec.Targets)
+	}
 	if len(targets) == 0 {
 		targets = []string{""}
+	}
+	var pool *pipePool
+	if isPipeDriver(spec.Driver) {
+		cfg := spec.pipeConfig()
+		cfg.Cmd = expandPipeCmd(cfg.Cmd, base)
+		cfg.Env = expandPipeEnv(cfg.Env, base)
+		var err error
+		pool, err = startPipePool(cfg, spec.Workers, targets)
+		if err != nil {
+			return nil, fmt.Errorf("workload: %w", err)
+		}
+		t.Data()["pipe_pool"] = pool
+		if pipeListAppend {
+			var once sync.Once
+			stop := func() {
+				once.Do(func() {
+					_ = pool.Close()
+					if err := pool.Fatal(); err != nil {
+						t.Data()["pipe_fatal"] = err
+					}
+				})
+			}
+			return stop, nil
+		}
 	}
 	log := history.NewLog(origin)
 	t.Data()["history"] = log
 	t.Data()["workload_targets"] = targets
 	client := &http.Client{Timeout: spec.timeout}
 	ctx, cancel := context.WithCancel(t.Context())
+	if pool != nil {
+		pool.setCancel(cancel)
+	}
 	var wg sync.WaitGroup
 	interval := time.Duration(float64(time.Second) / spec.Rate)
 	if interval <= 0 {
@@ -355,9 +472,13 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 	}()
 	for i := 0; i < spec.Workers; i++ {
 		process := i + 1
+		slot := i
+		if pool != nil {
+			process = pool.PID(slot)
+		}
 		wr := deriveRand(rng)
 		wg.Add(1)
-		go func(process int, wr *rand.Rand) {
+		go func(process int, slot int, wr *rand.Rand) {
 			defer wg.Done()
 			w := &opRunner{
 				process:  process,
@@ -370,8 +491,15 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 				last:     map[string]string{},
 				versions: map[string]int64{},
 				invokeDetail: func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (string, string, bool, *int64, string) {
+					if pool != nil {
+						status, got, absent, detail := pool.kv(ctx, slot, op, key, value, old, target)
+						return status, got, absent, nil, detail
+					}
 					return y.doOpDetail(ctx, base, client, op, key, value, old, target, process, expectedVersion)
 				},
+			}
+			if pool != nil {
+				w.refreshProcess = func() int { return pool.PID(slot) }
 			}
 			if spec.isBank() {
 				w.bankAccounts = spec.bankAccounts
@@ -380,13 +508,19 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 				}
 			}
 			w.loop(ctx, tokens)
-		}(process, wr)
+		}(process, slot, wr)
 	}
 	var once sync.Once
 	stop := func() {
 		once.Do(func() {
 			cancel()
 			wg.Wait()
+			if pool != nil {
+				_ = pool.Close()
+				if err := pool.Fatal(); err != nil {
+					t.Data()["pipe_fatal"] = err
+				}
+			}
 			time.Sleep(workloadSettle)
 		})
 	}
@@ -394,20 +528,21 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 }
 
 type opRunner struct {
-	process      int
-	rng          *rand.Rand
-	log          *history.Log
-	keyspace     int
-	ops          []string
-	targets      []string
-	timeout      time.Duration
-	last         map[string]string
-	versions     map[string]int64
-	seq          int
-	invoke       func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (status, got string, absent bool, version *int64)
-	invokeDetail func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (status, got string, absent bool, version *int64, detail string)
-	bankAccounts int
-	invokeBank   func(context.Context, history.OpRecord) history.OpRecord
+	process        int
+	rng            *rand.Rand
+	log            *history.Log
+	keyspace       int
+	ops            []string
+	targets        []string
+	timeout        time.Duration
+	last           map[string]string
+	versions       map[string]int64
+	seq            int
+	invoke         func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (status, got string, absent bool, version *int64)
+	invokeDetail   func(ctx context.Context, op, key, value, old, target string, expectedVersion int64) (status, got string, absent bool, version *int64, detail string)
+	refreshProcess func() int
+	bankAccounts   int
+	invokeBank     func(context.Context, history.OpRecord) history.OpRecord
 }
 
 func (w *opRunner) loop(ctx context.Context, tokens <-chan struct{}) {
@@ -513,6 +648,9 @@ func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
 		rec.ExpectedVersion = &expectedVersion
 	}
 	w.log.Append(rec)
+	if w.refreshProcess != nil {
+		w.process = w.refreshProcess()
+	}
 }
 
 func (w *opRunner) bankOnce(ctx context.Context) {

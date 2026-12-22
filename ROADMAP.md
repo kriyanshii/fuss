@@ -20,7 +20,6 @@ To keep `fuss` fast, zero-flake, and dependable in CI, we intentionally do **not
 * **A clock-skew or time-warping harness (`#44`).** Go reads clocks via vDSO, so faking time on unmodified binaries requires VMs, `ptrace`, or root privileges, which violates our zero-flake CI constraint.
 * **A generic fault injector without oracles.** Every fault profile in `fuss` exists to test a verifiable correctness or liveness invariant.
 * **An invasive testing framework.** Teams should never have to rewrite their transport, clock, or storage layers to run `fuss`.
-* **`MAP_SHARED` `mmap` on `crashfs`.** The mount uses direct I/O and disables shared file mappings. Engines that require `MAP_SHARED` `mmap` (`bbolt`, etcd's BoltDB, the rqlite Raft store) fail at startup with `ENODEV` if that file is on the mount. POSIX `write`/`fsync` WAL and block-file engines are supported. A target with a separate WAL flag keeps the `mmap` files off the mount and the WAL on it.
 
 ---
 
@@ -38,9 +37,12 @@ To keep `fuss` fast, zero-flake, and dependable in CI, we intentionally do **not
 *Goal: Prove `fuss` reliably catches real consensus and durability bugs, and close the 2-minute debug loop.*
 
 * **Planted-Bug CI Suite:** Intentionally broken targets in `fuss`'s own CI, starting with (1) stale read from an isolated old leader and (2) acknowledged write before `fsync` lost under `power_cut`, to continuously prove zero false negatives and zero false positives.
-* **Structured Failure Triage (`#42`):** Emit `triage.json` in every failure bundle (verdict, replay seed/command, offending operations, correlated fault timeline, and node log slices) alongside Porcupine HTML visualizations.
 * **Per-Node Log Attribution:** Prefix or split node stdout/stderr logs so failure bundles identify which node emitted each line instead of relying on a single unlabeled `target.log`.
-* **LazyFS-Style `power_cut` Semantics & Torn Writes (`#43`):** Buffer writes in userspace, flush to backing storage only on `fsync`/`fsyncdir`, drop all unsynced dirty pages on `power_cut`, and simulate torn writes and partial dirty-page flushes in `crashfs`. This covers POSIX `write`/`fsync` WAL and block-file engines. It does not cover `MAP_SHARED` `mmap` stores (`bbolt`, etcd's BoltDB, the rqlite Raft store), which cannot open on the mount.
+
+Completed:
+
+* **Structured Failure Triage (`#42`):** `-save-failed-bundle` writes `triage.json` in every non-PASS bundle (verdict, replay seed/command, offending operations, correlated fault timeline, and node log slices) alongside Porcupine HTML visualizations.
+* **LazyFS-Style `power_cut` Semantics & Torn Writes (`#43`):** `crashfs` buffers writes in userspace, flushes to backing storage only on `fsync`/`fsyncdir`, drops unsynced dirty pages on `power_cut`, and supports opt-in `torn_writes`. Default `write_through` I/O supports `MAP_SHARED` `mmap` stores (`bbolt`, etcd's BoltDB, the rqlite Raft store) on the same mount.
 
 ### `v0.9`: Membership Changes & Cold Triage
 *Goal: Attribute proxy traffic to nodes, report crashfs removals, and drive a target's own membership API from the nemesis.*
@@ -62,14 +64,18 @@ Completed in `v1.1.0`:
 
 * **`junit.xml`:** `-junit-xml` shipped in `v1.1.0`.
 
+Completed after `v1.2.0`:
+
+* **GitHub Job Summaries:** `-step-summary` writes a Markdown run summary. `-regressions` runs SHA-256 pinned seeds from a manifest.
+
 Still open, and not part of this `v0.9.0` cut:
 
 * **Versioned `fuss.yaml` (`version: 1`) + Promise-to-YAML Skill.**
-* **CI-native packaging:** `pr-fast` and `nightly-soak` presets, GitHub Job Summaries, and a reusable GitHub Action.
+* **CI-native packaging:** `pr-fast` and `nightly-soak` presets, and a reusable GitHub Action.
 
 ### `v1.0+`: Stable Contract & Deep Exploration
 *Goal: Freeze the v1 contract, grow real-world CI adoption, and expand `fuss` into a universal correctness suite.*
 
 * **SemVer Freeze & Real-World Proof:** Lock `fuss.yaml` v1, CLI flags, and exit codes; validate against 10+ real open-source distributed systems and publish concrete bug case studies.
 * **Statistical Fault-Schedule Shrinking (`#41`):** Automatically bisect long failing schedules down to minimal reproducers using N-retry confirmation.
-* **Expanded Oracle Building Blocks (Pull-Only):** First-class checkers for **Queue/Log** (no lost acked messages, ordering), **Lock/Lease** (mutual exclusion, monotonic fencing tokens), and transactional isolation checks over `history.edn`. Added only when a real target binary requires them (pull-only, not speculative).
+* **Expanded Oracle Building Blocks (Pull-Only):** First-class checkers for **Queue/Log** (no lost acked messages, ordering) and **Lock/Lease** (mutual exclusion, monotonic fencing tokens). Added only when a real target binary requires them (pull-only, not speculative). Transactional list-append isolation shipped as `pkg/elle` and `check.list_append`.

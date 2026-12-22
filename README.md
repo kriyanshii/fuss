@@ -88,10 +88,10 @@ fuss -target-config scenario.yaml -target ./my-server -seed 1 -n 20 -strict-exit
 Docker, without a local Go toolchain:
 
 ```bash
-docker run --rm --device /dev/fuse --cap-add SYS_ADMIN ghcr.io/kriyanshii/fuss:v1.2.0 -self-check
-docker run --rm ghcr.io/kriyanshii/fuss:v1.2.0 init --binary ./my-server > scenario.yaml
-docker run --rm ghcr.io/kriyanshii/fuss:v1.2.0 init --template raft --binary ./my-cluster > scenario.yaml
-docker run --rm --device /dev/fuse --cap-add SYS_ADMIN -v "$PWD:/work" ghcr.io/kriyanshii/fuss:v1.2.0 -target-config /work/scenario.yaml -n 5 -junit-xml /work/report.xml
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN ghcr.io/kriyanshii/fuss:v1.4.0 -self-check
+docker run --rm ghcr.io/kriyanshii/fuss:v1.4.0 init --binary ./my-server > scenario.yaml
+docker run --rm ghcr.io/kriyanshii/fuss:v1.4.0 init --template raft --binary ./my-cluster > scenario.yaml
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN -v "$PWD:/work" ghcr.io/kriyanshii/fuss:v1.4.0 -target-config /work/scenario.yaml -n 5 -junit-xml /work/report.xml
 ```
 
 The image is multi-arch (`linux/amd64`, `linux/arm64`) and bundles `fuss` with `fuse3`/`fusermount3` and `bash`, `curl`, `jq`, and `procps`. `--device /dev/fuse --cap-add SYS_ADMIN` is required only for `crashfs` `power_cut` scenarios, and lets macOS users run Linux `crashfs` power-cut tests inside Docker without native Linux FUSE.
@@ -225,7 +225,7 @@ GitHub Actions can keep stdout machine-readable and append a run summary:
     - run: fuss -target-config path/to/your.yaml -target ./your-binary -seed 1 -n 10 -json -save-failed-bundle bundles -step-summary="$GITHUB_STEP_SUMMARY"
 ```
 
-Pin known seeds with `-regressions`. Other repos can call `kriyanshii/fuss@v1.2.0`. The full CI notes are in [`docs/cli-and-faults.md`](docs/cli-and-faults.md#ci).
+Pin known seeds with `-regressions`. Other repos can call `kriyanshii/fuss@v1.4.0`. The full CI notes are in [`docs/cli-and-faults.md`](docs/cli-and-faults.md#ci).
 
 Optional scenarios live under [`examples/`](examples/). The skill's examples-by-shape table names the folder to copy. Or type `/fuss` in Claude Code and let it draft the config. See [`skills/fuss/SKILL.md`](skills/fuss/SKILL.md) and [`skills/fuss/INSTALL.md`](skills/fuss/INSTALL.md).
 

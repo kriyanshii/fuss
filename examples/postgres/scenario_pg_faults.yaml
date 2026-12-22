@@ -1,0 +1,72 @@
+# Cross-platform (macOS & Linux) PostgreSQL 17 process-fault scenario:
+# combines pause_node (SIGSTOP/SIGCONT stalls) and kill_node (SIGKILL + WAL
+# crash recovery restart) under SERIALIZABLE check.list_append.
+name: postgres-faults
+binary:
+  default: postgres
+topology:
+  nodes: 1
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/sh
+    - examples/postgres/scripts/start-postgres.sh
+    - "${data_dir}"
+    - "${client_port}"
+    - "${dir}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/postgres/scripts/ready-postgres.sh
+      - "${client_port}"
+      - examples/postgres/bin/pgworker
+    contains: "OK"
+    timeout: 45s
+  stop_grace: 5s
+nemesis:
+  warmup: 2s
+  duration: 20s
+  interval: 5s
+  quiet_period: 6s
+  actions:
+    - type: pause_node
+      scope: single
+      target: "0"
+      pause_duration: 1500ms
+      weight: 1
+    - type: kill_node
+      target: "0"
+      restart_delay: 1500ms
+      weight: 1
+workload:
+  driver: pipe_op
+  cmd:
+    - examples/postgres/bin/pgworker
+    - -dialect
+    - postgres
+    - -isolation
+    - "SERIALIZABLE"
+  workers: 8
+  timeout: 3s
+  start_timeout: 10s
+  targets: "${client_addrs}"
+check:
+  list_append:
+    models: [serializable]
+    ops_per_txn: 4
+    key_count: 6
+    max_writes_per_key: 32
+    txns: 2000
+    txn_timeout: 3s
+    min_ok_txns: 20
+properties:
+  eventually:
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired:
+        action: pause_node
+    - fault_action_fired:
+        action: kill_node

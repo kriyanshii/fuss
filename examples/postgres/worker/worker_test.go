@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -186,5 +189,60 @@ func TestWorkerRunPreCancelledCtx(t *testing.T) {
 	}
 	if out.Len() != 0 {
 		t.Fatalf("expected no output on pre-cancelled ctx, got %q", out.String())
+	}
+}
+
+func TestRangeProbeSQLFormat(t *testing.T) {
+	cases := []struct {
+		k    int64
+		want string
+	}{
+		{0, "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN -1 AND 1"},
+		{3, "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN 2 AND 4"},
+		{-5, "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN -6 AND -4"},
+		{math.MinInt32, "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN -2147483649 AND -2147483647"},
+		{math.MaxInt32, "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN 2147483646 AND 2147483648"},
+	}
+	for _, tc := range cases {
+		if got := formatRangeProbeSQL(tc.k); got != tc.want {
+			t.Errorf("formatRangeProbeSQL(%d) = %q, want %q", tc.k, got, tc.want)
+		}
+	}
+}
+
+func TestParseFlagsRangeProbe(t *testing.T) {
+	cfgDefault, _, err := parseFlags([]string{"-dialect", "immudb", "-port", "5432"})
+	if err != nil {
+		t.Fatalf("parseFlags default: %v", err)
+	}
+	if cfgDefault.RangeProbe {
+		t.Fatal("expected -range-probe default to be false")
+	}
+
+	cfgEnabled, _, err := parseFlags([]string{"-dialect", "immudb", "-port", "5432", "-range-probe"})
+	if err != nil {
+		t.Fatalf("parseFlags enabled: %v", err)
+	}
+	if !cfgEnabled.RangeProbe {
+		t.Fatal("expected -range-probe to be true when passed")
+	}
+}
+
+func TestAppendAckLog(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "acks.txt")
+	mops, err := parseMops(json.RawMessage(`[["r","k0",null],["append","k0",7],["append","k2",9]]`))
+	if err != nil {
+		t.Fatalf("parseMops: %v", err)
+	}
+	if err := appendAckLog(path, mops); err != nil {
+		t.Fatalf("appendAckLog: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read ack log: %v", err)
+	}
+	want := "0 7\n2 9\n"
+	if string(got) != want {
+		t.Fatalf("ack log = %q, want %q", string(got), want)
 	}
 }

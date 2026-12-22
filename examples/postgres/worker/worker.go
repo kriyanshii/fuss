@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"math"
 	"net"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +36,8 @@ type Config struct {
 	Dialect     string
 	Isolation   string
 	DialTimeout time.Duration
+	RangeProbe  bool
+	AckLog      string
 }
 
 func (c *Config) normalize() error {
@@ -220,6 +224,36 @@ func (w *Worker) ensureConn(addr string, timeout time.Duration) error {
 	return nil
 }
 
+func (w *Worker) ensureConnWithBackoff(addr string, deadline time.Time) error {
+	if w.conn != nil && w.connAddr == addr {
+		return nil
+	}
+	capDeadline := time.Now().Add(250 * time.Millisecond)
+	if deadline.Before(capDeadline) {
+		capDeadline = deadline
+	}
+	var lastErr error
+	for {
+		rem := time.Until(capDeadline)
+		if rem <= 0 {
+			if lastErr != nil {
+				return lastErr
+			}
+			return errors.New("pg dial: deadline exceeded")
+		}
+		err := w.ensureConn(addr, rem)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		sleep := 50 * time.Millisecond
+		if rem = time.Until(capDeadline); rem <= sleep {
+			return lastErr
+		}
+		time.Sleep(sleep)
+	}
+}
+
 func (w *Worker) ensureSchema(deadline time.Time) error {
 	stmts := w.cfg.schemaStatements()
 	for _, stmt := range stmts {
@@ -371,7 +405,18 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 		timeoutMS = defaultOpTimeoutMS
 	}
 	timeout := time.Duration(timeoutMS) * time.Millisecond
-	deadline := time.Now().Add(timeout)
+	// Leave headroom before the host-side pipe_op op_timeout fires so stalled
+	// sockets (e.g. pause_node SIGSTOP) return clean "info" instead of
+	// triggering a host worker kill.
+	margin := timeout / 5
+	if margin > 250*time.Millisecond {
+		margin = 250 * time.Millisecond
+	}
+	internalTimeout := timeout - margin
+	if internalTimeout < 20*time.Millisecond {
+		internalTimeout = timeout
+	}
+	deadline := time.Now().Add(internalTimeout)
 	addr := w.resolveAddr(req.Target)
 
 	infoResp := func(cause error) PipeResponse {
@@ -385,7 +430,10 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 		}
 	}
 
-	if err := w.ensureConn(addr, time.Until(deadline)); err != nil {
+	// Pre-BEGIN connect: if the server is restarting after kill_node/power_cut,
+	// briefly back off before returning "info" so workers do not exhaust the
+	// scenario txn budget on rapid connection-refused errors.
+	if err := w.ensureConnWithBackoff(addr, deadline); err != nil {
 		return infoResp(err)
 	}
 
@@ -402,6 +450,16 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 	for i, mop := range mops {
 		switch mop.kind {
 		case "r":
+			if w.cfg.RangeProbe {
+				rangeSQL := formatRangeProbeSQL(mop.sqlKey)
+				if _, err := w.conn.SimpleQuery(rangeSQL, deadline); err != nil {
+					if _, isPG := asPGError(err); isPG {
+						w.rollbackBestEffort(deadline)
+						return PipeResponse{ID: req.ID, Status: "fail", Error: err.Error()}
+					}
+					return infoResp(err)
+				}
+			}
 			sql := fmt.Sprintf("SELECT v FROM list_ops WHERE k = %d ORDER BY seq ASC", mop.sqlKey)
 			qres, err := w.conn.SimpleQuery(sql, deadline)
 			if err != nil {
@@ -456,11 +514,148 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 	if err != nil {
 		return PipeResponse{ID: req.ID, Status: "info", Error: err.Error()}
 	}
+	if w.cfg.AckLog != "" {
+		if logErr := appendAckLog(w.cfg.AckLog, mops); logErr != nil {
+			fmt.Fprintf(os.Stderr, "pgworker ack-log (%s): %v\n", w.cfg.AckLog, logErr)
+		}
+	}
 	return PipeResponse{
 		ID:     req.ID,
 		Status: "ok",
 		Mops:   outMops,
 	}
+}
+
+func formatRangeProbeSQL(k int64) string {
+	return fmt.Sprintf("SELECT COUNT(*) FROM list_ops WHERE k BETWEEN %d AND %d", k-1, k+1)
+}
+
+func appendAckLog(path string, mops []parsedMop) error {
+	var buf bytes.Buffer
+	for _, mop := range mops {
+		if mop.kind != "append" {
+			continue
+		}
+		fmt.Fprintf(&buf, "%d %d\n", mop.sqlKey, mop.appendVal)
+	}
+	if buf.Len() == 0 {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	_, werr := f.Write(buf.Bytes())
+	cerr := f.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
+}
+
+// VerifyAcks checks that every acknowledged (k, v) append recorded in ackPath
+// is present in list_ops and returns a deterministic digest for check.convergence.
+func (w *Worker) VerifyAcks(ackPath string, allowEmpty bool) (string, error) {
+	raw, err := os.ReadFile(ackPath)
+	if err != nil {
+		if os.IsNotExist(err) && allowEmpty {
+			if err := w.Ping(); err != nil {
+				return "", err
+			}
+			return "OK acks=0 keys=0", nil
+		}
+		return "", fmt.Errorf("read ack log %s: %w", ackPath, err)
+	}
+
+	wantByKey := make(map[int64][]int64)
+	seenPair := make(map[[2]int64]struct{})
+	totalAcks := 0
+	sc := bufio.NewScanner(bytes.NewReader(raw))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return "", fmt.Errorf("malformed ack line %q", line)
+		}
+		k, err1 := parseCanonicalInt32(fields[0])
+		v, err2 := parseCanonicalInt32(fields[1])
+		if err1 != nil || err2 != nil {
+			return "", fmt.Errorf("invalid integer in ack line %q", line)
+		}
+		pair := [2]int64{k, v}
+		if _, dup := seenPair[pair]; dup {
+			continue
+		}
+		seenPair[pair] = struct{}{}
+		wantByKey[k] = append(wantByKey[k], v)
+		totalAcks++
+	}
+	if err := sc.Err(); err != nil {
+		return "", err
+	}
+	if totalAcks == 0 {
+		if allowEmpty {
+			if err := w.Ping(); err != nil {
+				return "", err
+			}
+			return "OK acks=0 keys=0", nil
+		}
+		return "", errors.New("no acknowledged appends recorded in ack log")
+	}
+
+	keys := make([]int64, 0, len(wantByKey))
+	for k := range wantByKey {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
+
+	addr := w.resolveAddr("")
+	conn, err := DialPG(addr, w.cfg.User, w.cfg.Password, w.cfg.Database, w.cfg.DialTimeout)
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+
+	h := sha256.New()
+	deadline := time.Now().Add(w.cfg.DialTimeout)
+	var missing []string
+	for _, k := range keys {
+		sql := fmt.Sprintf("SELECT v FROM list_ops WHERE k = %d ORDER BY seq ASC", k)
+		qres, err := conn.SimpleQuery(sql, deadline)
+		if err != nil {
+			return "", fmt.Errorf("verify query k=%d: %w", k, err)
+		}
+		present := make(map[int64]struct{}, len(qres.Rows))
+		got := make([]int64, 0, len(qres.Rows))
+		for _, row := range qres.Rows {
+			if len(row) == 0 {
+				continue
+			}
+			v, perr := strconv.ParseInt(strings.TrimSpace(row[0]), 10, 64)
+			if perr != nil {
+				return "", fmt.Errorf("verify parse k=%d val=%q: %w", k, row[0], perr)
+			}
+			present[v] = struct{}{}
+			got = append(got, v)
+		}
+		for _, wantV := range wantByKey[k] {
+			if _, ok := present[wantV]; !ok {
+				missing = append(missing, fmt.Sprintf("(k=%d,v=%d)", k, wantV))
+			}
+		}
+		fmt.Fprintf(h, "%d:%v\n", k, got)
+	}
+	if len(missing) > 0 {
+		preview := missing
+		if len(preview) > 10 {
+			preview = preview[:10]
+		}
+		return "", fmt.Errorf("lost %d acknowledged append(s): %s", len(missing), strings.Join(preview, ", "))
+	}
+	return fmt.Sprintf("OK acks=%d keys=%d sha256=%x", totalAcks, len(keys), h.Sum(nil)), nil
 }
 
 func (w *Worker) rollbackBestEffort(deadline time.Time) {
@@ -481,12 +676,12 @@ func (w *Worker) rollbackBestEffort(deadline time.Time) {
 func (w *Worker) reconnectAfterError(addr string, deadline time.Time) {
 	w.Close()
 	rem := time.Until(deadline)
-	if rem < 50*time.Millisecond {
+	if rem < 150*time.Millisecond {
 		return
 	}
 	budget := rem / 2
-	if budget > 200*time.Millisecond {
-		budget = 200 * time.Millisecond
+	if budget > 150*time.Millisecond {
+		budget = 150 * time.Millisecond
 	}
 	_ = w.ensureConn(addr, budget)
 }

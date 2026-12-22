@@ -26,6 +26,7 @@ exec "$binary" \
   --dir "$data_dir" \
   --address 127.0.0.1 \
   --port "$grpc_port" \
+  --synced=true \
   --pgsql-server=true \
   --pgsql-server-port "$pgsql_port" \
   --auth=true \

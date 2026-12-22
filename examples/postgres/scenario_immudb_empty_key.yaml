@@ -1,0 +1,70 @@
+# Targeted fault-hunting scenario for immudb 1.12.3 (--pgsql-server=true):
+# Uninitialized-key read skew probe.
+# Uses a tight 3-key space (k0..k2 initially) with ops_per_txn: 3 (2 reads +
+# 1 append per transaction: ~67% reads / ~33% appends, shape [["r",kA,null],
+# ["r",kB,null],["append",kA_or_kB,v]]), max_writes_per_key: 4 for frequent
+# rotation into fresh empty keys, 12 concurrent workers, and light pause_node
+# jitter to maximize snapshot overlap on uninitialized keys.
+name: immudb-pgsql-empty-key
+binary:
+  default: immudb
+topology:
+  nodes: 1
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  start:
+    - /bin/sh
+    - examples/postgres/scripts/start-immudb.sh
+    - "${data_dir}"
+    - "${port}"
+    - "${dir}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/postgres/scripts/ready-immudb.sh
+      - "5432"
+      - examples/postgres/bin/pgworker
+    contains: "OK"
+    timeout: 45s
+  stop_grace: 5s
+nemesis:
+  warmup: 1s
+  duration: 16s
+  interval: 4s
+  quiet_period: 4s
+  actions:
+    - type: pause_node
+      scope: single
+      target: "0"
+      pause_duration: 400ms
+      weight: 2
+    - type: heal_all
+      weight: 1
+workload:
+  driver: pipe_op
+  cmd:
+    - examples/postgres/bin/pgworker
+    - -dialect
+    - immudb
+    - -port
+    - "5432"
+    - -isolation
+    - "SERIALIZABLE"
+  workers: 12
+  timeout: 5s
+  start_timeout: 10s
+  targets: "127.0.0.1:5432"
+check:
+  list_append:
+    models: [serializable]
+    ops_per_txn: 3
+    key_count: 3
+    max_writes_per_key: 4
+    txns: 1200
+    txn_timeout: 5s
+    min_ok_txns: 20
+properties:
+  eventually:
+    - all_nodes_ready: true

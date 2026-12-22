@@ -1,0 +1,70 @@
+# Targeted fault-hunting scenario for immudb 1.12.3 (--pgsql-server=true):
+# Range-read predicate conflict hunt.
+# Enables -range-probe on pgworker so every ["r", k, null] micro-op first runs
+# SELECT COUNT(*) FROM list_ops WHERE k BETWEEN <k-1> AND <k+1> inside the
+# same BEGIN TRANSACTION block over a contiguous 5-key space (k0..k4) with
+# light pause_node jitter so adjacent-key appends race against range scans.
+name: immudb-pgsql-range-read
+binary:
+  default: immudb
+topology:
+  nodes: 1
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  start:
+    - /bin/sh
+    - examples/postgres/scripts/start-immudb.sh
+    - "${data_dir}"
+    - "${port}"
+    - "${dir}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/postgres/scripts/ready-immudb.sh
+      - "5432"
+      - examples/postgres/bin/pgworker
+    contains: "OK"
+    timeout: 45s
+  stop_grace: 5s
+nemesis:
+  warmup: 1s
+  duration: 16s
+  interval: 4s
+  quiet_period: 4s
+  actions:
+    - type: pause_node
+      scope: single
+      target: "0"
+      pause_duration: 400ms
+      weight: 2
+    - type: heal_all
+      weight: 1
+workload:
+  driver: pipe_op
+  cmd:
+    - examples/postgres/bin/pgworker
+    - -dialect
+    - immudb
+    - -port
+    - "5432"
+    - -isolation
+    - "SERIALIZABLE"
+    - -range-probe
+  workers: 8
+  timeout: 5s
+  start_timeout: 10s
+  targets: "127.0.0.1:5432"
+check:
+  list_append:
+    models: [serializable]
+    ops_per_txn: 4
+    key_count: 5
+    max_writes_per_key: 16
+    txns: 800
+    txn_timeout: 5s
+    min_ok_txns: 20
+properties:
+  eventually:
+    - all_nodes_ready: true

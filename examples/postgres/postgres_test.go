@@ -53,14 +53,15 @@ type mockPGServer struct {
 	wantPass string
 	wantDB   string
 
-	mu       sync.Mutex
-	nextConn int
-	conns    int
-	logs     []mockQueryLog
-	store    map[int64][]int64
-	faults   []queryFault
-	closed   bool
-	wg       sync.WaitGroup
+	mu          sync.Mutex
+	nextConn    int
+	conns       int
+	activeConns map[net.Conn]struct{}
+	logs        []mockQueryLog
+	store       map[int64][]int64
+	faults      []queryFault
+	closed      bool
+	wg          sync.WaitGroup
 }
 
 func newMockPGServer(t *testing.T, mode mockAuthMode, user, pass, db string) *mockPGServer {
@@ -92,6 +93,9 @@ func (s *mockPGServer) Close() {
 	if !s.closed {
 		s.closed = true
 		_ = s.ln.Close()
+	}
+	for c := range s.activeConns {
+		_ = c.Close()
 	}
 	s.mu.Unlock()
 	s.wg.Wait()
@@ -131,6 +135,15 @@ func (s *mockPGServer) acceptLoop() {
 			return
 		}
 		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		if s.activeConns == nil {
+			s.activeConns = make(map[net.Conn]struct{})
+		}
+		s.activeConns[conn] = struct{}{}
 		s.nextConn++
 		id := s.nextConn
 		s.conns++
@@ -138,7 +151,12 @@ func (s *mockPGServer) acceptLoop() {
 		s.wg.Add(1)
 		go func(c net.Conn, connID int) {
 			defer s.wg.Done()
-			defer c.Close()
+			defer func() {
+				s.mu.Lock()
+				delete(s.activeConns, c)
+				s.mu.Unlock()
+				_ = c.Close()
+			}()
 			s.serveConn(c, connID)
 		}(conn, id)
 	}
@@ -240,6 +258,29 @@ func (s *mockPGServer) serveConn(conn net.Conn, connID int) {
 			case upper == "SELECT 1":
 				_ = writeRowDescription(w, "col")
 				_ = writeDataRow(w, "1")
+				_ = writeCommandComplete(w, "SELECT 1")
+			case strings.HasPrefix(upper, "SELECT COUNT(*) FROM LIST_OPS WHERE K BETWEEN "):
+				lo, hi, ok := parseBetweenBounds(sql)
+				if !ok {
+					_ = writePGError(w, "ERROR", "42601", "bad range select: "+sql)
+					txStatus = 'E'
+					break
+				}
+				var count int
+				s.mu.Lock()
+				for k, vals := range s.store {
+					if k >= lo && k <= hi {
+						count += len(vals)
+					}
+				}
+				s.mu.Unlock()
+				for _, pw := range pendingWrites {
+					if pw.k >= lo && pw.k <= hi {
+						count++
+					}
+				}
+				_ = writeRowDescription(w, "count")
+				_ = writeDataRow(w, strconv.Itoa(count))
 				_ = writeCommandComplete(w, "SELECT 1")
 			case strings.HasPrefix(upper, "SELECT V FROM LIST_OPS WHERE K = "):
 				k, ok := parseSelectKey(sql)
@@ -561,6 +602,20 @@ func parseSelectKey(sql string) (int64, bool) {
 	kStr := strings.TrimSpace(sql[len(prefix) : len(sql)-len(suffix)])
 	k, err := strconv.ParseInt(kStr, 10, 64)
 	return k, err == nil
+}
+
+func parseBetweenBounds(sql string) (int64, int64, bool) {
+	const prefix = "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN "
+	if !strings.HasPrefix(sql, prefix) {
+		return 0, 0, false
+	}
+	parts := strings.Split(sql[len(prefix):], " AND ")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	lo, err1 := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+	hi, err2 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	return lo, hi, err1 == nil && err2 == nil
 }
 
 func parseInsertKV(sql string) (int64, int64, bool) {
@@ -1005,4 +1060,276 @@ func TestCleanExitOnShutdownEOFAndSIGTERM(t *testing.T) {
 			t.Fatalf("worker exited non-zero on SIGTERM: %v", err)
 		}
 	})
+}
+
+func TestScenariosLoadViaFussYAMLValidator(t *testing.T) {
+	binDir := t.TempDir()
+	fussBin := filepath.Join(binDir, "fuss")
+	build := exec.Command("go", "build", "-o", fussBin, "../..")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build fuss: %v\n%s", err, out)
+	}
+
+	const missingTarget = "/nonexistent-fuss-probe-binary"
+	scenarios := []string{
+		"scenario_rr_control.yaml",
+		"scenario_serializable_pass.yaml",
+		"scenario_immudb.yaml",
+		"scenario_immudb_empty_key.yaml",
+		"scenario_immudb_range_read.yaml",
+		"scenario_pg_faults.yaml",
+		"scenario_immudb_faults.yaml",
+		"scenario_pg_crashfs.yaml",
+		"scenario_immudb_crashfs.yaml",
+	}
+	for _, sc := range scenarios {
+		t.Run(sc, func(t *testing.T) {
+			cmd := exec.Command(fussBin, "-target-config", sc, "-target", missingTarget, "-n", "1")
+			out, err := cmd.CombinedOutput()
+			text := string(out)
+			if err == nil {
+				t.Fatalf("expected missing-binary error, got success: %s", text)
+			}
+			if strings.Contains(text, "target-config") {
+				t.Fatalf("LoadYAMLTarget rejected %s:\n%s", sc, text)
+			}
+			if !strings.Contains(text, missingTarget) {
+				t.Fatalf("expected %s to pass LoadYAMLTarget and fail at binary lookup, got:\n%s", sc, text)
+			}
+		})
+	}
+
+	// Negative control: ensure unknown YAML keys are actually rejected by LoadYAMLTarget.
+	t.Run("invalid_yaml_rejected", func(t *testing.T) {
+		badPath := filepath.Join(binDir, "bad.yaml")
+		badYAML := "name: bad\ntopology:\n  nodes: 1\n  crash_fs: true\n  start: [/bin/true]\nnemesis:\n  duration: 5s\n  interval: 2s\n  actions:\n    - type: power_cut\n      target: \"0\"\n      drop_unsynced: true\n"
+		if err := os.WriteFile(badPath, []byte(badYAML), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(fussBin, "-target-config", badPath, "-target", missingTarget, "-n", "1")
+		out, _ := cmd.CombinedOutput()
+		if !strings.Contains(string(out), "target-config") {
+			t.Fatalf("expected LoadYAMLTarget error for invalid YAML, got:\n%s", string(out))
+		}
+	})
+}
+
+func TestWorkerResilienceUnderKillAndPauseSimulation(t *testing.T) {
+	t.Run("kill_node_abrupt_drop_and_restart_reconnect", func(t *testing.T) {
+		srv := newMockPGServer(t, authOk, "postgres", "", "postgres")
+		addr := srv.Addr()
+		w := startWorkerProc(t, "-dialect", "postgres", "-isolation", "SERIALIZABLE")
+
+		initResp := w.call(t, fmt.Sprintf(`{"id":0,"op":"init","worker_id":0,"addrs":[%q]}`, addr))
+		if initResp.Status != "ok" || initResp.Protocol != 1 {
+			t.Fatalf("init failed: %+v", initResp)
+		}
+
+		// Abruptly terminate socket mid-INSERT (simulating SIGKILL of postgres/immudb)
+		// and stop the listener so immediate reconnect hits connection refused.
+		srv.AddFault(queryFault{matchSubstr: "INSERT INTO list_ops", dropConn: true})
+		r1 := w.call(t, fmt.Sprintf(`{"id":1,"op":"txn","target":%q,"mops":[["r","k0",null],["append","k0",1]],"timeout_ms":1000}`, addr))
+		if r1.Status != "info" {
+			t.Fatalf("mid-txn SIGKILL drop: got %q, want info (%+v)", r1.Status, r1)
+		}
+		if string(r1.Mops) != `[["r","k0",null],["append","k0",1]]` {
+			t.Fatalf("mid-txn SIGKILL drop must return null reads, got %s", r1.Mops)
+		}
+
+		// Close server completely to simulate outage window before restart.
+		srv.Close()
+		rDown := w.call(t, fmt.Sprintf(`{"id":2,"op":"txn","target":%q,"mops":[["r","k0",null],["append","k0",2]],"timeout_ms":400}`, addr))
+		if rDown.Status != "info" {
+			t.Fatalf("during outage: got %q, want info (%+v)", rDown.Status, rDown)
+		}
+		if string(rDown.Mops) != `[["r","k0",null],["append","k0",2]]` {
+			t.Fatalf("during outage must return null reads, got %s", rDown.Mops)
+		}
+
+		// Restart a fresh mock PG server on the exact same address.
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Fatalf("re-listen on %s: %v", addr, err)
+		}
+		restarted := &mockPGServer{
+			ln:       ln,
+			authMode: authOk,
+			wantUser: "postgres",
+			wantDB:   "postgres",
+			store:    make(map[int64][]int64),
+		}
+		restarted.wg.Add(1)
+		go restarted.acceptLoop()
+		t.Cleanup(func() { restarted.Close() })
+
+		// Next txn must automatically reconnect and succeed on the restarted server.
+		r3 := w.call(t, fmt.Sprintf(`{"id":3,"op":"txn","target":%q,"mops":[["r","k0",null],["append","k0",3]],"timeout_ms":2000}`, addr))
+		if r3.Status != "ok" {
+			t.Fatalf("post-restart txn failed: %+v", r3)
+		}
+		if string(r3.Mops) != `[["r","k0",[]],["append","k0",3]]` {
+			t.Fatalf("post-restart mops = %s", r3.Mops)
+		}
+	})
+
+	t.Run("pause_node_stall_timeout_headroom_and_recovery", func(t *testing.T) {
+		srv := newMockPGServer(t, authOk, "postgres", "", "postgres")
+		w := startWorkerProc(t, "-dialect", "postgres", "-isolation", "SERIALIZABLE")
+
+		initResp := w.call(t, fmt.Sprintf(`{"id":0,"op":"init","worker_id":0,"addrs":[%q]}`, srv.Addr()))
+		if initResp.Status != "ok" {
+			t.Fatalf("init failed: %+v", initResp)
+		}
+
+		// Simulate SIGSTOP stall longer than timeout_ms; worker must return "info"
+		// with null reads before timeout_ms elapses, then recover on next txn.
+		srv.AddFault(queryFault{matchSubstr: "SELECT v", delay: 500 * time.Millisecond})
+		start := time.Now()
+		r1 := w.call(t, fmt.Sprintf(`{"id":1,"op":"txn","target":%q,"mops":[["r","k1",null],["append","k1",10]],"timeout_ms":200}`, srv.Addr()))
+		elapsed := time.Since(start)
+		if r1.Status != "info" {
+			t.Fatalf("stalled txn: got %q, want info (%+v)", r1.Status, r1)
+		}
+		if string(r1.Mops) != `[["r","k1",null],["append","k1",10]]` {
+			t.Fatalf("stalled txn must return null reads, got %s", r1.Mops)
+		}
+		if elapsed > 350*time.Millisecond {
+			t.Fatalf("stalled txn took %v; expected timely timeout before host deadline", elapsed)
+		}
+
+		// Once stall clears (SIGCONT), next txn reconnects cleanly and commits.
+		r2 := w.call(t, fmt.Sprintf(`{"id":2,"op":"txn","target":%q,"mops":[["r","k1",null],["append","k1",11]],"timeout_ms":2000}`, srv.Addr()))
+		if r2.Status != "ok" {
+			t.Fatalf("post-pause recovery txn failed: %+v", r2)
+		}
+		if string(r2.Mops) != `[["r","k1",[]],["append","k1",11]]` {
+			t.Fatalf("post-pause mops = %s", r2.Mops)
+		}
+	})
+}
+
+func TestRangeProbeEmitsBetweenInsideTxn(t *testing.T) {
+	srv := newMockPGServer(t, authCleartext, "immudb", "immudb", "defaultdb")
+	w := startWorkerProc(t,
+		"-dialect", "immudb",
+		"-port", strconv.Itoa(srv.Port()),
+		"-isolation", "SERIALIZABLE",
+		"-range-probe",
+	)
+
+	initResp := w.call(t, `{"id":0,"op":"init","worker_id":0,"addrs":["127.0.0.1:5432"]}`)
+	if initResp.Status != "ok" || initResp.Protocol != 1 {
+		t.Fatalf("init failed: %+v", initResp)
+	}
+
+	r1 := w.call(t, `{"id":1,"op":"txn","mops":[["r","k0",null],["append","k0",7],["r","k2",null]],"timeout_ms":2000}`)
+	if r1.Status != "ok" {
+		t.Fatalf("range-probe txn failed: %+v", r1)
+	}
+	if string(r1.Mops) != `[["r","k0",[]],["append","k0",7],["r","k2",[]]]` {
+		t.Fatalf("range-probe mops = %s", r1.Mops)
+	}
+
+	// Range probe conflict aborts cleanly without retry.
+	srv.AddFault(queryFault{matchSubstr: "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN", sqlState: "40001", message: "tx read conflict"})
+	r2 := w.call(t, `{"id":2,"op":"txn","mops":[["r","k1",null],["append","k1",9]],"timeout_ms":2000}`)
+	if r2.Status != "fail" {
+		t.Fatalf("range-probe conflict: got %q, want fail (%+v)", r2.Status, r2)
+	}
+
+	conns, logs := srv.SnapshotLogs()
+	if conns != 1 {
+		t.Fatalf("expected 1 persistent connection, got %d", conns)
+	}
+	var sqls []string
+	for _, l := range logs {
+		sqls = append(sqls, l.sql)
+	}
+	wantSeq := []string{
+		"BEGIN TRANSACTION",
+		"SELECT COUNT(*) FROM list_ops WHERE k BETWEEN -1 AND 1",
+		"SELECT v FROM list_ops WHERE k = 0 ORDER BY seq ASC",
+		"INSERT INTO list_ops (k, v) VALUES (0, 7)",
+		"SELECT COUNT(*) FROM list_ops WHERE k BETWEEN 1 AND 3",
+		"SELECT v FROM list_ops WHERE k = 2 ORDER BY seq ASC",
+		"COMMIT",
+		"BEGIN TRANSACTION",
+		"SELECT COUNT(*) FROM list_ops WHERE k BETWEEN 0 AND 2",
+		"ROLLBACK",
+	}
+	// Skip the leading CREATE TABLE DDL entry.
+	gotTxnSQL := sqls[1:]
+	if len(gotTxnSQL) != len(wantSeq) {
+		t.Fatalf("txn SQL count = %d, want %d:\n got: %v\nwant: %v", len(gotTxnSQL), len(wantSeq), gotTxnSQL, wantSeq)
+	}
+	for i := range wantSeq {
+		if gotTxnSQL[i] != wantSeq[i] {
+			t.Fatalf("txn SQL[%d] = %q, want %q", i, gotTxnSQL[i], wantSeq[i])
+		}
+	}
+
+	// Range probe timeout returns "info" with null reads, reconnects, and recovers on next txn.
+	srv.AddFault(queryFault{matchSubstr: "SELECT COUNT(*) FROM list_ops WHERE k BETWEEN", delay: 400 * time.Millisecond})
+	r3 := w.call(t, `{"id":3,"op":"txn","mops":[["r","k2",null],["append","k2",12]],"timeout_ms":150}`)
+	if r3.Status != "info" {
+		t.Fatalf("range-probe timeout: got %q, want info (%+v)", r3.Status, r3)
+	}
+	if string(r3.Mops) != `[["r","k2",null],["append","k2",12]]` {
+		t.Fatalf("range-probe timeout must keep null reads, got %s", r3.Mops)
+	}
+
+	r4 := w.call(t, `{"id":4,"op":"txn","mops":[["r","k0",null],["append","k0",13]],"timeout_ms":2000}`)
+	if r4.Status != "ok" {
+		t.Fatalf("post-timeout range-probe recovery txn failed: %+v", r4)
+	}
+	if string(r4.Mops) != `[["r","k0",[7]],["append","k0",13]]` {
+		t.Fatalf("post-timeout range-probe recovery mops = %s", r4.Mops)
+	}
+}
+
+func TestAckLogAndVerifyAcksDurability(t *testing.T) {
+	srv := newMockPGServer(t, authCleartext, "immudb", "immudb", "defaultdb")
+	ackPath := filepath.Join(t.TempDir(), "acked_appends.txt")
+	bin := getWorkerBin(t)
+
+	// Missing ack log without -allow-empty-acks must fail (no vacuous pass).
+	failEmpty := exec.Command(bin, "-dialect", "immudb", "-port", strconv.Itoa(srv.Port()), "-verify-acks", ackPath)
+	if out, err := failEmpty.CombinedOutput(); err == nil {
+		t.Fatalf("expected missing ack log failure, got success: %s", out)
+	}
+
+	w := startWorkerProc(t,
+		"-dialect", "immudb",
+		"-port", strconv.Itoa(srv.Port()),
+		"-ack-log", ackPath,
+	)
+	if resp := w.call(t, `{"id":0,"op":"init","worker_id":0}`); resp.Status != "ok" {
+		t.Fatalf("init failed: %+v", resp)
+	}
+	if resp := w.call(t, `{"id":1,"op":"txn","mops":[["r","k0",null],["append","k0",11],["append","k1",22]],"timeout_ms":2000}`); resp.Status != "ok" {
+		t.Fatalf("txn failed: %+v", resp)
+	}
+
+	// Verify all acknowledged appends are present.
+	okCmd := exec.Command(bin, "-dialect", "immudb", "-port", strconv.Itoa(srv.Port()), "-verify-acks", ackPath)
+	out, err := okCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("verify-acks failed when all writes present: %v\n%s", err, out)
+	}
+	if !strings.HasPrefix(strings.TrimSpace(string(out)), "OK acks=2 keys=2 sha256=") {
+		t.Fatalf("unexpected verify-acks digest: %q", string(out))
+	}
+
+	// Simulate a lost write (e.g. unsynced drop on power_cut) and verify non-zero exit.
+	srv.mu.Lock()
+	delete(srv.store, 1)
+	srv.mu.Unlock()
+	lostCmd := exec.Command(bin, "-dialect", "immudb", "-port", strconv.Itoa(srv.Port()), "-verify-acks", ackPath)
+	lostOut, err := lostCmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("verify-acks passed despite lost append: %s", lostOut)
+	}
+	if !strings.Contains(string(lostOut), "lost 1 acknowledged append") || !strings.Contains(string(lostOut), "(k=1,v=22)") {
+		t.Fatalf("unexpected lost-write stderr: %s", lostOut)
+	}
 }

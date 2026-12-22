@@ -61,15 +61,17 @@ type pipeRead struct {
 type pipeWorker struct {
 	cfg       PipeConfig
 	cmd       *exec.Cmd
-	stdin     io.WriteCloser
+	stdin     *os.File
 	stderr    *stderrRing
 	respCh    chan pipeRead
 	doneCh    chan struct{}
 	killCh    chan struct{}
 	workerID  int
 	addrs     []string
+	pgid      int
 	nextID    atomic.Int64
 	closed    atomic.Bool
+	expecting atomic.Bool
 	killOnce  sync.Once
 	closeOnce sync.Once
 	waitErr   error
@@ -87,34 +89,41 @@ func startPipeWorker(cfg PipeConfig, workerID int, addrs []string) (*pipeWorker,
 	cmd.WaitDelay = cfg.StopGrace
 	cmd.Env = pipeWorkerEnv(cfg.Env, workerID, addrs)
 
-	stdin, err := cmd.StdinPipe()
+	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
 		return nil, err
 	}
+	cmd.Stdin = stdinR
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		_ = stdin.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
 		return nil, err
 	}
 	stderr := newStderrRing(pipeStderrRingBytes)
 	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
+		_ = stdinR.Close()
+		_ = stdinW.Close()
 		_ = stdout.Close()
 		return nil, fmt.Errorf("pipe: start worker: %w", err)
 	}
+	_ = stdinR.Close()
 
 	w := &pipeWorker{
 		cfg:      cfg,
 		cmd:      cmd,
-		stdin:    stdin,
+		stdin:    stdinW,
 		stderr:   stderr,
 		respCh:   make(chan pipeRead, 1),
 		doneCh:   make(chan struct{}),
 		killCh:   make(chan struct{}),
 		workerID: workerID,
 		addrs:    append([]string(nil), addrs...),
+	}
+	if cmd.Process != nil {
+		w.pgid = cmd.Process.Pid
 	}
 	go w.readLoop(bufio.NewReader(stdout))
 
@@ -158,6 +167,10 @@ func (w *pipeWorker) readLoop(r *bufio.Reader) {
 		}
 		if !validPipeStatus(resp.Status) {
 			w.deliver(pipeRead{err: fmt.Errorf("pipe: unexpected status %q", resp.Status)})
+			return
+		}
+		if !w.expecting.Load() {
+			w.deliver(pipeRead{err: fmt.Errorf("pipe: unexpected stdout line")})
 			return
 		}
 		if !w.deliver(pipeRead{resp: resp}) {
@@ -235,19 +248,18 @@ func (w *pipeWorker) roundTrip(ctx context.Context, req PipeRequest) (PipeRespon
 	if err != nil {
 		return PipeResponse{}, err
 	}
-	w.mu.Lock()
-	if w.stdin == nil {
-		w.mu.Unlock()
-		return PipeResponse{}, fmt.Errorf("pipe: stdin closed")
+	if leftover, ok := w.takeLeftover(); ok {
+		if leftover.err != nil {
+			return PipeResponse{}, leftover.err
+		}
+		return PipeResponse{}, fmt.Errorf("pipe: unexpected stdout line")
 	}
-	_, err = w.stdin.Write(line)
-	w.mu.Unlock()
-	if err != nil {
+	w.expecting.Store(true)
+	defer w.expecting.Store(false)
+	if err := w.writeLine(ctx, line); err != nil {
 		return PipeResponse{}, err
 	}
 	select {
-	case <-ctx.Done():
-		return PipeResponse{}, ctx.Err()
 	case got := <-w.respCh:
 		if got.err != nil {
 			return PipeResponse{}, got.err
@@ -263,6 +275,75 @@ func (w *pipeWorker) roundTrip(ctx context.Context, req PipeRequest) (PipeRespon
 		default:
 			return PipeResponse{}, io.EOF
 		}
+	case <-ctx.Done():
+		select {
+		case got := <-w.respCh:
+			if got.err != nil {
+				return PipeResponse{}, got.err
+			}
+			return got.resp, nil
+		default:
+			return PipeResponse{}, ctx.Err()
+		}
+	}
+}
+
+func (w *pipeWorker) needsReset() bool {
+	if w == nil || w.closed.Load() {
+		return true
+	}
+	select {
+	case <-w.respCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *pipeWorker) takeLeftover() (pipeRead, bool) {
+	select {
+	case got := <-w.respCh:
+		return got, true
+	default:
+		return pipeRead{}, false
+	}
+}
+
+func (w *pipeWorker) writeLine(ctx context.Context, line []byte) error {
+	w.mu.Lock()
+	stdin := w.stdin
+	w.mu.Unlock()
+	if stdin == nil {
+		return fmt.Errorf("pipe: stdin closed")
+	}
+	deadline := time.Time{}
+	if d, ok := ctx.Deadline(); ok {
+		deadline = d
+	}
+	_ = stdin.SetWriteDeadline(deadline)
+	stop := context.AfterFunc(ctx, func() {
+		w.unblockIO()
+	})
+	defer stop()
+	_, err := stdin.Write(line)
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	return nil
+}
+
+func (w *pipeWorker) unblockIO() {
+	w.mu.Lock()
+	if w.stdin != nil {
+		_ = w.stdin.Close()
+		w.stdin = nil
+	}
+	w.mu.Unlock()
+	if w.pgid > 0 {
+		_ = syscall.Kill(-w.pgid, syscall.SIGKILL)
 	}
 }
 
@@ -273,6 +354,13 @@ func (w *pipeWorker) pid() int {
 	return w.cmd.Process.Pid
 }
 
+func (w *pipeWorker) StderrTail() string {
+	if w == nil {
+		return ""
+	}
+	return w.stderr.Tail()
+}
+
 func (w *pipeWorker) kill() {
 	if w == nil {
 		return
@@ -280,15 +368,7 @@ func (w *pipeWorker) kill() {
 	w.killOnce.Do(func() {
 		w.closed.Store(true)
 		close(w.killCh)
-		w.mu.Lock()
-		if w.stdin != nil {
-			_ = w.stdin.Close()
-			w.stdin = nil
-		}
-		w.mu.Unlock()
-		if w.cmd != nil && w.cmd.Process != nil {
-			_ = syscall.Kill(-w.cmd.Process.Pid, syscall.SIGKILL)
-		}
+		w.unblockIO()
 		if w.cmd != nil {
 			w.waitErr = w.cmd.Wait()
 		}
@@ -307,29 +387,40 @@ func (w *pipeWorker) Close() error {
 			return
 		}
 		w.closed.Store(true)
+		timer := time.NewTimer(w.cfg.StopGrace)
+		defer timer.Stop()
+
 		line, err := marshalPipeLine(PipeRequest{ID: -1, Op: "shutdown"})
 		w.mu.Lock()
-		if err == nil && w.stdin != nil {
-			_, _ = w.stdin.Write(line)
+		stdin := w.stdin
+		w.mu.Unlock()
+		if err == nil && stdin != nil {
+			_ = stdin.SetWriteDeadline(time.Now().Add(w.cfg.StopGrace))
+			_, _ = stdin.Write(line)
 		}
+		w.mu.Lock()
 		if w.stdin != nil {
 			_ = w.stdin.Close()
 			w.stdin = nil
 		}
 		w.mu.Unlock()
 
-		timer := time.NewTimer(w.cfg.StopGrace)
-		defer timer.Stop()
 		select {
 		case <-w.doneCh:
-			w.killOnce.Do(func() {
-				close(w.killCh)
-				if w.cmd != nil {
-					w.waitErr = w.cmd.Wait()
-				}
-			})
 		case <-timer.C:
-			w.kill()
+		}
+		if w.pgid > 0 {
+			_ = syscall.Kill(-w.pgid, syscall.SIGKILL)
+		}
+		w.killOnce.Do(func() {
+			close(w.killCh)
+			if w.cmd != nil {
+				w.waitErr = w.cmd.Wait()
+			}
+		})
+		select {
+		case <-w.doneCh:
+		case <-time.After(w.cfg.StopGrace):
 		}
 	})
 	return w.waitErr

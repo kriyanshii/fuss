@@ -143,6 +143,9 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 	if err := t.Context().Err(); err != nil {
 		return err
 	}
+	if err := pipePoolFatal(t); err != nil {
+		return err
+	}
 	if rt.Nemesis != nil && rt.Nemesis.AbortReason != "" {
 		y.markNemesisAborted(rt)
 		return nil
@@ -315,6 +318,9 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 		y.nemesisReady(t, rt)
 	})
 	if err := t.Context().Err(); err != nil {
+		return err
+	}
+	if err := pipePoolFatal(t); err != nil {
 		return err
 	}
 	if rt.Nemesis != nil && rt.Nemesis.AbortReason != "" {

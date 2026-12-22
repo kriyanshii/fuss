@@ -31,10 +31,20 @@ func TestPipeHelperProcess(t *testing.T) {
 		fmt.Fprintln(os.Stderr, "pipe-helper-crashinit")
 		os.Exit(1)
 	}
+	if mode == "crashloopmid" {
+		flag := os.Getenv("GO_PIPE_CRASH_FLAG")
+		if flag != "" {
+			if _, err := os.Stat(flag); err == nil {
+				fmt.Fprintln(os.Stderr, "pipe-helper-crashloopmid")
+				os.Exit(1)
+			}
+		}
+	}
 	defer os.Exit(0)
 
 	in := bufio.NewReader(os.Stdin)
 	store := map[string]string{}
+	strayOnce := false
 	for {
 		line, err := readBoundedLine(in, 8<<20)
 		if err != nil {
@@ -47,6 +57,13 @@ func TestPipeHelperProcess(t *testing.T) {
 		switch req.Op {
 		case "init":
 			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK, Protocol: 1})
+			if mode == "blockstdin" {
+				select {}
+			}
+			if mode == "hangclose" {
+				startHangChild()
+				select {}
+			}
 		case "shutdown":
 			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK})
 			os.Exit(0)
@@ -63,18 +80,43 @@ func TestPipeHelperProcess(t *testing.T) {
 				continue
 			}
 			if mode == "idmismatch" && req.Key == "mismatch" {
-				writeHelperResp(PipeResponse{ID: req.ID + 99, Status: PipeStatusOK, Found: true, Value: "x"})
+				writeHelperResp(PipeResponse{ID: req.ID + 99, Status: PipeStatusOK, Found: boolPtr(true), Value: "x"})
 				continue
 			}
-			if (mode == "crashop" || mode == "race") && req.Key == "crash" {
+			if (mode == "crashop" || mode == "race" || mode == "crashloopmid") && req.Key == "crash" {
+				if mode == "crashloopmid" {
+					if flag := os.Getenv("GO_PIPE_CRASH_FLAG"); flag != "" {
+						_ = os.WriteFile(flag, []byte("1"), 0o644)
+					}
+				}
 				fmt.Fprintln(os.Stderr, "pipe-helper-crashop")
 				os.Exit(1)
 			}
 			if (mode == "slow" || mode == "race") && req.Key == "slow" {
 				time.Sleep(time.Second)
 			}
+			if mode == "omitfound" {
+				fmt.Fprintf(os.Stdout, "{\"id\":%d,\"status\":\"ok\",\"value\":\"x\"}\n", req.ID)
+				continue
+			}
+			if mode == "statusinfo" && req.Key == "info" {
+				writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusInfo, Error: "worker info"})
+				continue
+			}
+			if mode == "trailgarbage" {
+				fmt.Fprintf(os.Stdout, "{\"id\":%d,\"status\":\"ok\"} trailing\n", req.ID)
+				continue
+			}
+			if mode == "nullresp" {
+				fmt.Fprintln(os.Stdout, "null")
+				continue
+			}
 			v, ok := store[req.Key]
-			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK, Found: ok, Value: v})
+			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK, Found: boolPtr(ok), Value: v})
+			if mode == "strayline" && !strayOnce {
+				strayOnce = true
+				writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK, Found: boolPtr(ok), Value: v})
+			}
 		case "cas":
 			cur, ok := store[req.Key]
 			if !ok || cur != req.Old {
@@ -97,6 +139,8 @@ func TestPipeHelperProcess(t *testing.T) {
 		}
 	}
 }
+
+func boolPtr(v bool) *bool { return &v }
 
 func writeHelperResp(resp PipeResponse) {
 	body, _ := json.Marshal(resp)
@@ -213,7 +257,7 @@ func TestPipeWorkerKVThroughputAndCorrectness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if missing.Found || missing.Value != "" {
+	if missing.Found == nil || *missing.Found || missing.Value != "" {
 		t.Fatalf("missing get = %+v, want found=false", missing)
 	}
 	if _, _, err := pool.Call(ctx, 0, PipeRequest{Op: "put", Key: "empty", Value: ""}); err != nil {
@@ -223,7 +267,7 @@ func TestPipeWorkerKVThroughputAndCorrectness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !empty.Found || empty.Value != "" {
+	if empty.Found == nil || !*empty.Found || empty.Value != "" {
 		t.Fatalf("empty get = %+v, want found=true value=\"\"", empty)
 	}
 
@@ -509,8 +553,13 @@ check:
 		{head + "workload: {driver: pipe_op, cmd: [\"/bin/true\"], start_timeout: 0s}\n", "start_timeout"},
 		{head + "workload: {driver: pipe_kv, cmd: [\"/bin/true\"], stop_grace: -1s}\n", "stop_grace"},
 		{head + "workload: {driver: pipe_kv, cmd: [\"/bin/true\"], max_line_bytes: -1}\n", "max_line_bytes"},
+		{head + "workload: {driver: pipe_kv, cmd: [\"/bin/true\"], max_line_bytes: 1}\n", "max_line_bytes"},
 		{head + "workload: {driver: exec_op, exec: {command: [/bin/true]}, start_timeout: 1s}\n", "start_timeout requires pipe_kv or pipe_op"},
 		{head + "workload: {driver: http_kv, targets: loopback, get: {url: /k}, stop_grace: 1s}\n", "stop_grace requires pipe_kv or pipe_op"},
+		{head + "workload: {driver: http_kv, targets: loopback, get: {url: /k}, cmd: [\"/bin/true\"]}\n", "workload.cmd requires pipe_kv or pipe_op"},
+		{head + "workload: {driver: http_kv, targets: loopback, get: {url: /k}, env: {A: b}}\n", "workload.env requires pipe_kv or pipe_op"},
+		{head + "workload: {driver: exec_op, exec: {command: [/bin/true]}, cmd: [\"/bin/true\"]}\n", "workload.cmd requires pipe_kv or pipe_op"},
+		{head + "workload: {driver: exec_op, exec: {command: [/bin/true]}, env: {A: b}}\n", "workload.env requires pipe_kv or pipe_op"},
 	}
 	for _, tc := range rejects {
 		if _, err := LoadYAMLTarget(writeYAML(t, tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
@@ -529,5 +578,242 @@ func TestPipeReadBoundedLine(t *testing.T) {
 	r = bufio.NewReaderSize(strings.NewReader(long), 16)
 	if _, err := readBoundedLine(r, 32); err != ErrLineTooLong {
 		t.Fatalf("err=%v, want ErrLineTooLong", err)
+	}
+}
+
+func TestPipeWorkerBlockedStdinWriteRespectsTimeout(t *testing.T) {
+	cfg := pipeHelperConfig(t, "blockstdin", nil)
+	cfg.OpTimeout = 300 * time.Millisecond
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.OpTimeout)
+	resp, _, err := pool.Call(ctx, 0, PipeRequest{Op: "put", Key: "k", Value: strings.Repeat("x", 256<<10), TimeoutMS: cfg.OpTimeout.Milliseconds()})
+	cancel()
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("blocked stdin write hung for %s", time.Since(start))
+	}
+	if err == nil || !strings.Contains(err.Error(), ErrWorkerReset.Error()) {
+		t.Fatalf("blocked write err=%v resp=%+v", err, resp)
+	}
+}
+
+func TestPipeWorkerCloseUnblocksHungStdinAndKillsGrandchild(t *testing.T) {
+	pidFile := t.TempDir() + "/child.pid"
+	cfg := pipeHelperConfig(t, "hangclose", map[string]string{"GO_PIPE_CHILD_PID_FILE": pidFile})
+	cfg.StopGrace = 200 * time.Millisecond
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var childPID int
+	for time.Now().Before(deadline) {
+		b, rerr := os.ReadFile(pidFile)
+		if rerr == nil {
+			childPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+			if childPID > 0 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if childPID == 0 {
+		t.Fatal("grandchild pid not reported")
+	}
+
+	start := time.Now()
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("Close hung for %s", time.Since(start))
+	}
+	dead := false
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(childPID, 0); err == syscall.ESRCH {
+			dead = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !dead {
+		t.Fatalf("grandchild %d still alive after Close", childPID)
+	}
+}
+
+func TestPipePoolCloseUnblocksHungCall(t *testing.T) {
+	cfg := pipeHelperConfig(t, "hang", nil)
+	cfg.OpTimeout = 5 * time.Second
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.Background(), cfg.OpTimeout)
+		defer cancel()
+		_, _, _ = pool.Call(ctx, 0, PipeRequest{Op: "get", Key: "hang", TimeoutMS: cfg.OpTimeout.Milliseconds()})
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	start := time.Now()
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("pool.Close hung for %s", time.Since(start))
+	}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("hung Call did not return after pool.Close")
+	}
+}
+
+func TestPipeKVGetOmittedFoundTriggersReset(t *testing.T) {
+	cfg := pipeHelperConfig(t, "omitfound", nil)
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	oldPID := pool.PID(0)
+	status, _, absent, detail := pool.kv(context.Background(), 0, history.OpGet, "k", "", "", "")
+	if status != history.StatusInfo {
+		t.Fatalf("omitted found status %s absent=%v detail=%s, want info", status, absent, detail)
+	}
+	if pool.PID(0) == oldPID {
+		t.Fatalf("omitted found did not retire pid %d", oldPID)
+	}
+}
+
+func TestPipeWorkerStatusInfoRetiresPIDWithoutCrashLoop(t *testing.T) {
+	cfg := pipeHelperConfig(t, "statusinfo", nil)
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	osPID := pool.OSPid(0)
+	if osPID == 0 {
+		t.Fatal("missing worker pid")
+	}
+	for i := 0; i < 8; i++ {
+		old := pool.PID(0)
+		resp, used, err := pool.Call(context.Background(), 0, PipeRequest{Op: "get", Key: "info"})
+		if err != nil {
+			t.Fatalf("info call %d: %v", i, err)
+		}
+		if resp.Status != PipeStatusInfo {
+			t.Fatalf("info call %d status %s", i, resp.Status)
+		}
+		if used != old || pool.PID(0) == old {
+			t.Fatalf("info call %d pid used=%d old=%d now=%d", i, used, old, pool.PID(0))
+		}
+		if got := pool.OSPid(0); got != osPID {
+			t.Fatalf("info call %d killed healthy worker: %d -> %d", i, osPID, got)
+		}
+	}
+	ok, _, err := pool.Call(context.Background(), 0, PipeRequest{Op: "put", Key: "after", Value: "1"})
+	if err != nil || ok.Status != PipeStatusOK {
+		t.Fatalf("put after info: resp=%+v err=%v", ok, err)
+	}
+	if pool.Fatal() != nil {
+		t.Fatalf("info responses tripped crash loop: %v", pool.Fatal())
+	}
+}
+
+func TestPipeWorkerTrailingGarbageAndNullRejected(t *testing.T) {
+	for _, mode := range []string{"trailgarbage", "nullresp"} {
+		cfg := pipeHelperConfig(t, mode, nil)
+		pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, _, err := pool.Call(context.Background(), 0, PipeRequest{Op: "get", Key: "k"})
+		_ = pool.Close()
+		if err == nil || !strings.Contains(err.Error(), ErrWorkerReset.Error()) {
+			t.Fatalf("%s err=%v resp=%+v", mode, err, resp)
+		}
+		if resp.Status != PipeStatusInfo {
+			t.Fatalf("%s status %s", mode, resp.Status)
+		}
+	}
+}
+
+func TestPipeWorkerStraySecondLineDoesNotPoisonNextOp(t *testing.T) {
+	cfg := pipeHelperConfig(t, "strayline", nil)
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	first, _, err := pool.Call(context.Background(), 0, PipeRequest{Op: "get", Key: "missing"})
+	if err != nil || first.Status != PipeStatusOK {
+		t.Fatalf("first get: resp=%+v err=%v", first, err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	second, _, err := pool.Call(context.Background(), 0, PipeRequest{Op: "put", Key: "after", Value: "1"})
+	if err != nil || second.Status != PipeStatusOK {
+		t.Fatalf("second op after stray line: resp=%+v err=%v", second, err)
+	}
+}
+
+func TestPipePoolMidTrialCrashLoopCancelsWorkloadAndPreservesStderr(t *testing.T) {
+	flag := t.TempDir() + "/crashed"
+	cfg := pipeHelperConfig(t, "crashloopmid", map[string]string{"GO_PIPE_CRASH_FLAG": flag})
+	cfg.StartTimeout = time.Second
+	pool, err := startPipePool(cfg, 2, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool.setCancel(cancel)
+	sibling := pool.OSPid(1)
+	if sibling == 0 {
+		t.Fatal("missing sibling pid")
+	}
+
+	resp, _, err := pool.Call(ctx, 0, PipeRequest{Op: "get", Key: "crash"})
+	if err == nil || !strings.Contains(err.Error(), "worker_crash_loop") {
+		t.Fatalf("crash loop err=%v resp=%+v", err, resp)
+	}
+	fatal := pool.Fatal()
+	if fatal == nil || !strings.Contains(fatal.Error(), "worker_crash_loop") {
+		t.Fatalf("fatal=%v", fatal)
+	}
+	if !strings.Contains(fatal.Error(), "pipe-helper-crashloopmid") && !strings.Contains(fatal.Error(), "pipe-helper-crashop") && !strings.Contains(err.Error(), "pipe-helper-crashloopmid") && !strings.Contains(err.Error(), "pipe-helper-crashop") {
+		t.Fatalf("missing stderr diagnostics: fatal=%v err=%v", fatal, err)
+	}
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("crash loop did not cancel workload context")
+	}
+	dead := false
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(sibling, 0); err == syscall.ESRCH {
+			dead = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !dead {
+		t.Fatalf("sibling pid %d still alive after crash loop", sibling)
 	}
 }

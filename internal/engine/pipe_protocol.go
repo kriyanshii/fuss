@@ -23,6 +23,7 @@ const (
 	pipeDefaultOpTimeout    = 2 * time.Second
 	pipeDefaultStopGrace    = 500 * time.Millisecond
 	pipeDefaultMaxLineBytes = 4 << 20
+	pipeMinLineBytes        = 64
 	pipeStderrRingBytes     = 4 << 10
 
 	pipeCrashInitLimit   = 3
@@ -60,7 +61,7 @@ type PipeResponse struct {
 	ID       int64           `json:"id"`
 	Status   PipeStatus      `json:"status"`
 	Protocol int             `json:"protocol,omitempty"`
-	Found    bool            `json:"found,omitempty"`
+	Found    *bool           `json:"found,omitempty"`
 	Value    string          `json:"value,omitempty"`
 	Mops     json.RawMessage `json:"mops,omitempty"`
 	Error    string          `json:"error,omitempty"`
@@ -97,8 +98,8 @@ func (c PipeConfig) validate() error {
 	if len(c.Cmd) == 0 || strings.TrimSpace(c.Cmd[0]) == "" {
 		return fmt.Errorf("pipe: cmd is required")
 	}
-	if c.MaxLineBytes <= 0 {
-		return fmt.Errorf("pipe: max_line_bytes must be > 0")
+	if c.MaxLineBytes < pipeMinLineBytes {
+		return fmt.Errorf("pipe: max_line_bytes must be >= %d", pipeMinLineBytes)
 	}
 	if c.StartTimeout <= 0 {
 		return fmt.Errorf("pipe: start_timeout must be > 0")

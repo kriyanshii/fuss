@@ -305,6 +305,9 @@ func (y *YAMLAdapter) startListAppend(t *BaseTrial, rng *rand.Rand) (func(), err
 		return nil, fmt.Errorf("list_append: pipe_op pool is missing")
 	}
 	ctx, cancel := context.WithCancel(t.Context())
+	if usePipe && pool != nil {
+		pool.setCancel(cancel)
+	}
 	state := newListAppendState(cfg.KeyCount, cfg.MaxWritesPerKey)
 	var (
 		index   atomic.Int64

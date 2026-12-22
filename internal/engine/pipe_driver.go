@@ -15,6 +15,7 @@ import (
 
 type pipeSlot struct {
 	mu         sync.Mutex
+	callMu     sync.Mutex
 	worker     *pipeWorker
 	pid        int
 	initFails  int
@@ -29,6 +30,9 @@ type pipePool struct {
 	slots   []pipeSlot
 	nextPID atomic.Int64
 	closed  atomic.Bool
+	fatalMu sync.Mutex
+	fatal   error
+	cancel  context.CancelFunc
 }
 
 func startPipePool(cfg PipeConfig, workers int, addrs []string) (*pipePool, error) {
@@ -52,6 +56,54 @@ func startPipePool(cfg PipeConfig, workers int, addrs []string) (*pipePool, erro
 		}
 	}
 	return p, nil
+}
+
+func (p *pipePool) setCancel(cancel context.CancelFunc) {
+	if p == nil {
+		return
+	}
+	p.fatalMu.Lock()
+	p.cancel = cancel
+	p.fatalMu.Unlock()
+}
+
+func (p *pipePool) Fatal() error {
+	if p == nil {
+		return nil
+	}
+	p.fatalMu.Lock()
+	defer p.fatalMu.Unlock()
+	return p.fatal
+}
+
+func (p *pipePool) tripFatal(err error) {
+	if p == nil || err == nil {
+		return
+	}
+	p.fatalMu.Lock()
+	if p.fatal == nil {
+		p.fatal = err
+	}
+	cancel := p.cancel
+	p.fatalMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	_ = p.Close()
+}
+
+func pipePoolFatal(t *BaseTrial) error {
+	if t == nil {
+		return nil
+	}
+	if err, ok := t.Data()["pipe_fatal"].(error); ok && err != nil {
+		return err
+	}
+	pool, _ := t.Data()["pipe_pool"].(*pipePool)
+	if pool == nil {
+		return nil
+	}
+	return pool.Fatal()
 }
 
 func (p *pipePool) PID(slot int) int {
@@ -85,35 +137,94 @@ func (p *pipePool) Call(ctx context.Context, slot int, req PipeRequest) (PipeRes
 		return PipeResponse{Status: PipeStatusInfo, Error: "host bad slot"}, 0, fmt.Errorf("pipe: slot %d out of range", slot)
 	}
 	s := &p.slots[slot]
+	s.callMu.Lock()
+	defer s.callMu.Unlock()
+
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	pid := s.pid
 	if s.tripped != nil {
-		return PipeResponse{Status: PipeStatusInfo, Error: s.tripped.Error()}, pid, s.tripped
+		err := s.tripped
+		s.mu.Unlock()
+		p.tripFatal(err)
+		return PipeResponse{Status: PipeStatusInfo, Error: err.Error()}, pid, err
+	}
+	if p.closed.Load() {
+		s.mu.Unlock()
+		return PipeResponse{Status: PipeStatusInfo, Error: "host pool closed"}, pid, ErrWorkerReset
+	}
+	if s.worker != nil && s.worker.needsReset() {
+		tail := s.worker.StderrTail()
+		wdead := s.worker
+		s.worker = nil
+		s.mu.Unlock()
+		wdead.kill()
+		s.mu.Lock()
+		p.noteCrashLocked(s, tail)
+		s.pid = int(p.nextPID.Add(1))
+		pid = s.pid
+		if s.tripped != nil {
+			trip := s.tripped
+			s.mu.Unlock()
+			p.tripFatal(trip)
+			return PipeResponse{Status: PipeStatusInfo, Error: trip.Error()}, pid, trip
+		}
 	}
 	if s.worker == nil {
 		if err := p.spawnLocked(s, slot); err != nil {
+			s.mu.Unlock()
+			p.tripFatal(err)
 			return PipeResponse{Status: PipeStatusInfo, Error: err.Error()}, pid, err
 		}
 	}
+	w := s.worker
+	s.mu.Unlock()
+
 	if req.TimeoutMS == 0 {
 		req.TimeoutMS = p.cfg.OpTimeout.Milliseconds()
 	}
-	resp, err := s.worker.Call(ctx, req)
+	resp, err := w.Call(ctx, req)
+
+	s.mu.Lock()
 	if err == nil {
 		s.initFails = 0
+		if resp.Status == PipeStatusInfo {
+			oldPID := s.pid
+			s.pid = int(p.nextPID.Add(1))
+			s.mu.Unlock()
+			return resp, oldPID, nil
+		}
+		s.mu.Unlock()
 		return resp, pid, nil
 	}
-	s.worker = nil
-	p.noteCrashLocked(s)
+	tail := ""
+	if w != nil {
+		tail = w.StderrTail()
+	}
+	if s.worker == w {
+		s.worker = nil
+	}
+	p.noteCrashLocked(s, tail)
 	oldPID := s.pid
 	s.pid = int(p.nextPID.Add(1))
 	if s.tripped != nil {
-		return PipeResponse{ID: req.ID, Status: PipeStatusInfo, Error: s.tripped.Error()}, oldPID, s.tripped
+		trip := s.tripped
+		s.mu.Unlock()
+		p.tripFatal(trip)
+		return PipeResponse{ID: req.ID, Status: PipeStatusInfo, Error: trip.Error()}, oldPID, trip
+	}
+	if p.closed.Load() {
+		s.mu.Unlock()
+		if resp.Error == "" {
+			resp.Error = err.Error()
+		}
+		return resp, oldPID, err
 	}
 	if spawnErr := p.spawnLocked(s, slot); spawnErr != nil {
+		s.mu.Unlock()
+		p.tripFatal(spawnErr)
 		return PipeResponse{ID: req.ID, Status: PipeStatusInfo, Error: spawnErr.Error()}, oldPID, spawnErr
 	}
+	s.mu.Unlock()
 	if err == ErrWorkerReset || strings.Contains(err.Error(), ErrWorkerReset.Error()) {
 		if resp.Error == "" {
 			resp.Error = err.Error()
@@ -123,6 +234,42 @@ func (p *pipePool) Call(ctx context.Context, slot int, req PipeRequest) (PipeRes
 		return resp, oldPID, fmt.Errorf("%w: %s", ErrWorkerReset, resp.Error)
 	}
 	return resp, oldPID, err
+}
+
+func (p *pipePool) resetSlot(slot int) {
+	if p == nil || slot < 0 || slot >= len(p.slots) {
+		return
+	}
+	s := &p.slots[slot]
+	s.callMu.Lock()
+	defer s.callMu.Unlock()
+	s.mu.Lock()
+	if p.closed.Load() || s.tripped != nil {
+		s.mu.Unlock()
+		return
+	}
+	tail := ""
+	if s.worker != nil {
+		tail = s.worker.StderrTail()
+		w := s.worker
+		s.worker = nil
+		s.mu.Unlock()
+		w.kill()
+		s.mu.Lock()
+	}
+	p.noteCrashLocked(s, tail)
+	s.pid = int(p.nextPID.Add(1))
+	if s.tripped != nil {
+		trip := s.tripped
+		s.mu.Unlock()
+		p.tripFatal(trip)
+		return
+	}
+	err := p.spawnLocked(s, slot)
+	s.mu.Unlock()
+	if err != nil {
+		p.tripFatal(err)
+	}
 }
 
 func (p *pipePool) spawnLocked(s *pipeSlot, slot int) error {
@@ -137,7 +284,7 @@ func (p *pipePool) spawnLocked(s *pipeSlot, slot int) error {
 			return nil
 		}
 		s.initFails++
-		p.noteCrashLocked(s)
+		p.noteCrashLocked(s, "")
 		if s.initFails >= pipeCrashInitLimit || s.tripped != nil {
 			s.tripped = fmt.Errorf("%w: %v", ErrWorkerCrashLoop, err)
 			return s.tripped
@@ -145,7 +292,7 @@ func (p *pipePool) spawnLocked(s *pipeSlot, slot int) error {
 	}
 }
 
-func (p *pipePool) noteCrashLocked(s *pipeSlot) {
+func (p *pipePool) noteCrashLocked(s *pipeSlot, tail string) {
 	now := time.Now()
 	kept := s.crashTimes[:0]
 	for _, ts := range s.crashTimes {
@@ -155,10 +302,6 @@ func (p *pipePool) noteCrashLocked(s *pipeSlot) {
 	}
 	s.crashTimes = append(kept, now)
 	if len(s.crashTimes) > pipeCrashBurstLimit {
-		tail := ""
-		if s.worker != nil {
-			tail = s.worker.stderr.Tail()
-		}
 		s.tripped = fmt.Errorf("%w: %d crashes within %s stderr=%s", ErrWorkerCrashLoop, len(s.crashTimes), pipeCrashBurstWindow, tail)
 	}
 }
@@ -207,7 +350,11 @@ func (p *pipePool) kv(ctx context.Context, slot int, op, key, value, old, target
 	switch resp.Status {
 	case PipeStatusOK:
 		if op == history.OpGet {
-			if !resp.Found {
+			if resp.Found == nil {
+				p.resetSlot(slot)
+				return history.StatusInfo, "", false, "host omitted found"
+			}
+			if !*resp.Found {
 				return history.StatusOK, "", true, ""
 			}
 			return history.StatusOK, resp.Value, false, ""

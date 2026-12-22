@@ -223,6 +223,12 @@ func validatePipeOnlyFields(path string, w *yamlWorkload) error {
 	if w.MaxLineBytes != 0 {
 		return fmt.Errorf("target-config %s: workload.max_line_bytes requires pipe_kv or pipe_op", path)
 	}
+	if len(w.Cmd) > 0 {
+		return fmt.Errorf("target-config %s: workload.cmd requires pipe_kv or pipe_op", path)
+	}
+	if len(w.Env) > 0 {
+		return fmt.Errorf("target-config %s: workload.env requires pipe_kv or pipe_op", path)
+	}
 	return nil
 }
 
@@ -250,8 +256,8 @@ func validatePipeWorkload(path string, w *yamlWorkload) error {
 	}
 	if w.MaxLineBytes == 0 {
 		w.maxLineBytes = pipeDefaultMaxLineBytes
-	} else if w.MaxLineBytes < 0 {
-		return fmt.Errorf("target-config %s: workload.max_line_bytes must be > 0", path)
+	} else if w.MaxLineBytes < pipeMinLineBytes {
+		return fmt.Errorf("target-config %s: workload.max_line_bytes must be >= %d", path, pipeMinLineBytes)
 	} else {
 		w.maxLineBytes = w.MaxLineBytes
 	}
@@ -421,6 +427,9 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 			stop := func() {
 				once.Do(func() {
 					_ = pool.Close()
+					if err := pool.Fatal(); err != nil {
+						t.Data()["pipe_fatal"] = err
+					}
 				})
 			}
 			return stop, nil
@@ -431,6 +440,9 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 	t.Data()["workload_targets"] = targets
 	client := &http.Client{Timeout: spec.timeout}
 	ctx, cancel := context.WithCancel(t.Context())
+	if pool != nil {
+		pool.setCancel(cancel)
+	}
 	var wg sync.WaitGroup
 	interval := time.Duration(float64(time.Second) / spec.Rate)
 	if interval <= 0 {
@@ -502,6 +514,9 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 			wg.Wait()
 			if pool != nil {
 				_ = pool.Close()
+				if err := pool.Fatal(); err != nil {
+					t.Data()["pipe_fatal"] = err
+				}
 			}
 			time.Sleep(workloadSettle)
 		})

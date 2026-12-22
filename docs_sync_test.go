@@ -11,7 +11,7 @@ import (
 )
 
 func TestSubcommandsDocumented(t *testing.T) {
-	docs := []string{"README.md", "docs/cli.md", "skills/fuss/SKILL.md"}
+	docs := []string{"README.md", "docs/cli.md", "docs/cli-and-faults.md", "skills/fuss/SKILL.md"}
 	bodies := make([]string, len(docs))
 	for i, path := range docs {
 		bodies[i] = readDoc(t, path)

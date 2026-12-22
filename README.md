@@ -49,6 +49,7 @@ fuss init --binary ./my-server > scenario.yaml
 fuss -target ./my-server -target-config scenario.yaml -n 20 -strict-exit -json -save-failed-bundle /tmp/failed
 fuss explain /tmp/failed/seed-1
 fuss -replay-bundle /tmp/failed/seed-1 -target ./my-server
+fuss shrink /tmp/failed/seed-1
 ```
 
 A 3-node starter:
@@ -91,7 +92,7 @@ A non-PASS trial exits `1`. `-strict-exit` exits `4` when every failure is incon
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
 | `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
 
-`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle. Every flag is in [`docs/cli-and-faults.md`](docs/cli-and-faults.md) and [`docs/cli.md`](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [`STABILITY.md`](STABILITY.md).
+`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle. `fuss shrink <bundle-dir>` reduces that bundle's nemesis schedule while keeping the verdict. Every flag is in [`docs/cli-and-faults.md`](docs/cli-and-faults.md) and [`docs/cli.md`](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [`STABILITY.md`](STABILITY.md).
 
 Do not write into the target's data dir. Fuss does not.
 

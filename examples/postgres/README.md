@@ -18,8 +18,8 @@ End-to-end validation of Fuss's persistent NDJSON `pipe_op` driver and `pkg/elle
   - [`scenario_serializable_pass.yaml`](scenario_serializable_pass.yaml): PostgreSQL `-isolation "SERIALIZABLE"` pass scenario. Expected verdict: `PASS`, exit `0`.
   - [`scenario_immudb.yaml`](scenario_immudb.yaml): Reuses `pgworker` with `-dialect immudb -port 5432 -isolation "SERIALIZABLE"` against `immudb 1.12.3 --pgsql-server`.
 - Fault-injection & targeted `immudb` hunting scenarios:
-  - [`scenario_immudb_empty_key.yaml`](scenario_immudb_empty_key.yaml): High-contention uninitialized-key read skew hunt on `immudb 1.12.3 --pgsql-server` (`key_count: 4`, `ops_per_txn: 3` -> ~67% reads / ~33% appends, `max_writes_per_key: 4`, 12 workers).
-  - [`scenario_immudb_range_read.yaml`](scenario_immudb_range_read.yaml): Range-read predicate conflict hunt on `immudb 1.12.3 --pgsql-server` using `-range-probe` (`SELECT COUNT(*) FROM list_ops WHERE k BETWEEN <k-1> AND <k+1>` before each read inside the same transaction).
+  - [`scenario_immudb_empty_key.yaml`](scenario_immudb_empty_key.yaml): High-contention uninitialized-key read skew hunt on `immudb 1.12.3 --pgsql-server` (`key_count: 3` (`k0..k2`), `ops_per_txn: 3` -> ~67% reads / ~33% appends, `max_writes_per_key: 4`, 12 workers, light `pause_node` jitter).
+  - [`scenario_immudb_range_read.yaml`](scenario_immudb_range_read.yaml): Range-read predicate conflict hunt on `immudb 1.12.3 --pgsql-server` using `-range-probe` (`SELECT COUNT(*) FROM list_ops WHERE k BETWEEN <k-1> AND <k+1>` before each read inside the same transaction over `key_count: 5` (`k0..k4`) with light `pause_node` jitter).
   - [`scenario_pg_faults.yaml`](scenario_pg_faults.yaml): Cross-platform (macOS & Linux) PostgreSQL 17 `SERIALIZABLE` scenario combining `pause_node` (`SIGSTOP`/`SIGCONT`) and `kill_node` (`SIGKILL` + WAL crash recovery restart).
   - [`scenario_immudb_faults.yaml`](scenario_immudb_faults.yaml): Cross-platform (macOS & Linux) `immudb --pgsql-server=true` scenario combining `pause_node` and `kill_node` + restart.
   - [`scenario_pg_crashfs.yaml`](scenario_pg_crashfs.yaml): Linux `/dev/fuse` `crashfs` (`write_through`) scenario for PostgreSQL 17 combining unsynced-write rollback (`power_cut`), torn multi-sector writes (`torn_writes: true`, `sector_size: 4096`), and `kill_node` + restart.
@@ -39,8 +39,8 @@ Recorded directly from Fuss `-json` output on macOS (`darwin/arm64`) against unm
 | PostgreSQL 17.12 | [`scenario_serializable_pass.yaml`](scenario_serializable_pass.yaml) | `SERIALIZABLE` | 5 | `5/5 PASS` | `280` (`53 / 53 / 55 / 59 / 60`) | `0` | `models: [serializable]`, `CyclesFound=0`, `valid=true` |
 | PostgreSQL 17.12 | [`scenario_pg_faults.yaml`](scenario_pg_faults.yaml) | `SERIALIZABLE` (`pause_node` + `kill_node`) | 2 | `2/2 PASS` | `625` (`314 / 311`) | `0` | `all_nodes_ready: 2/2`, `pause_node: 2/2`, `kill_node: 1/2`, `CyclesFound=0` |
 | `immudb 1.12.3` | [`scenario_immudb.yaml`](scenario_immudb.yaml) | `--pgsql-server=true`, `-dialect immudb -port 5432` | 3 | `3/3 PASS` | `151` (`51 / 50 / 50`) | `0` | `models: [serializable]`, `CyclesFound=0`, `valid=true` |
-| `immudb 1.12.3` | [`scenario_immudb_empty_key.yaml`](scenario_immudb_empty_key.yaml) | `--pgsql-server=true`, uninitialized-key skew (`ops_per_txn: 3`, 12 workers) | 3 | `3/3 PASS` | `306` (`102 / 100 / 104`) | `0` | `~302` keys rotated/seed, `CyclesFound=0`, `valid=true` |
-| `immudb 1.12.3` | [`scenario_immudb_range_read.yaml`](scenario_immudb_range_read.yaml) | `--pgsql-server=true`, `-range-probe` (`BETWEEN k-1 AND k+1`) | 3 | `3/3 PASS` | `300` (`100 / 100 / 100`) | `0` | `~102` keys/seed, `CyclesFound=0`, `valid=true` |
+| `immudb 1.12.3` | [`scenario_immudb_empty_key.yaml`](scenario_immudb_empty_key.yaml) | `--pgsql-server=true`, uninitialized-key skew (`key_count: 3`, `ops_per_txn: 3`, 12 workers, `pause_node` jitter) | 3 | `3/3 PASS` | `309` (`104 / 103 / 102`) | `0` | `301` keys rotated/seed, `all_nodes_ready: 3/3`, `CyclesFound=0` |
+| `immudb 1.12.3` | [`scenario_immudb_range_read.yaml`](scenario_immudb_range_read.yaml) | `--pgsql-server=true`, `-range-probe` (`key_count: 5`, `BETWEEN k-1 AND k+1`, `pause_node` jitter) | 3 | `3/3 PASS` | `303` (`101 / 101 / 101`) | `0` | `~103` keys/seed, `all_nodes_ready: 3/3`, `CyclesFound=0` |
 | `immudb 1.12.3` | [`scenario_immudb_faults.yaml`](scenario_immudb_faults.yaml) | `--pgsql-server=true` (`pause_node` + `kill_node`) | 2 | `2/2 PASS` | `485` (`234 / 251`) | `0` | `all_nodes_ready: 2/2`, `pause_node: 2/2`, `kill_node: 1/2`, `CyclesFound=0` |
 
 ## Build the Worker
@@ -129,7 +129,7 @@ go run . \
 
 ### 1. Uninitialized-Key Read Skew (`scenario_immudb_empty_key.yaml`)
 
-Probes whether `immudb`'s SSI conflict tracker misses read-set registration on 0-row `SELECT`s before a concurrent first-row `INSERT` (`key_count: 4`, `ops_per_txn: 3`, `max_writes_per_key: 4`, 12 workers):
+Probes whether `immudb`'s SSI conflict tracker misses read-set registration on 0-row `SELECT`s before a concurrent first-row `INSERT` (`key_count: 3`, `ops_per_txn: 3`, `max_writes_per_key: 4`, 12 workers, light `pause_node` jitter):
 
 ```sh
 go run . \

@@ -1,0 +1,87 @@
+# Trophy case
+
+Upstream bugs Fuss found or reproduced on unmodified binaries. The short list is on the [README](../README.md#trophy-case). Seeds, ack counts, and the rest of the matrix, including netsy, Oxia, and t4, are in [benchmarks.md](benchmarks.md). Release notes are in [CHANGELOG.md](../CHANGELOG.md).
+
+The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. [netsy#12](https://github.com/netsy-dev/netsy/issues/12) was filed before bundle replay existed and has no recorded replay count.
+
+| Target | What it showed |
+| --- | --- |
+| [Liftbridge](https://github.com/liftbridge-io/liftbridge) `master` (`f11b4395`), [liftbridge#569](https://github.com/liftbridge-io/liftbridge/issues/569), [PR #571](https://github.com/liftbridge-io/liftbridge/pull/571) | Power cut wipes `$data_dir/liftbridge` to 0 bytes, clobbers `--id` with `""`, panicking Raft (`nats: invalid subject`) on every restart. Scenario: [`liftbridge-powercut.yaml`](../examples/liftbridge/liftbridge-powercut.yaml). |
+| [Liftbridge](https://github.com/liftbridge-io/liftbridge) `master` (`f11b4395`), [liftbridge#570](https://github.com/liftbridge-io/liftbridge/issues/570) | `FetchPartitionMetadata` / `Subscribe` expose a rolled-back high watermark after leader crash/restart (the same [#562](https://github.com/liftbridge-io/liftbridge/issues/562) `waitTermCommitted` gap, left open outside `GetCursor`). Scenario: [`liftbridge-partition.yaml`](../examples/liftbridge/liftbridge-partition.yaml). |
+| [OpenBao v2.7.3](https://github.com/openbao/openbao) (`0439ef58`, unpatched on `main` `ea93649`), [openbao#4690](https://github.com/openbao/openbao/issues/4690) | Missing parent-directory `fsync` in Integrated Storage drops new Raft directories on `power_cut` (`dropped_files=0`, `dropped_dir_ops=5`/node) and triggers 10/10 split-brain under declarative `initialize`. Scenario: [`openbao-powercut-all.yaml`](../examples/openbao/openbao-powercut-all.yaml). |
+| [IceFireDB 1.0.0-rc.1](https://github.com/IceFireDB/IceFireDB) (`55ef6acf`), [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082), fixed in [PR #1083](https://github.com/IceFireDB/IceFireDB/pull/1083) | Missing parent-directory `fsync` on Raft storage init (`NONLINEARIZABLE`, `dropped_dir_ops=9`). Fixed in `fb09fa23` by [@BlockCraftsman](https://github.com/BlockCraftsman): 10/10 `-replay-bundle` `PASS`, 5/5 single-node (`1,384` acks), 5/5 three-node power cuts (`510` acks). Scenarios: [`icefiredb-p1-single.yaml`](../examples/icefiredb/icefiredb-p1-single.yaml), [`icefiredb-powercut-all.yaml`](../examples/icefiredb/icefiredb-powercut-all.yaml). |
+| [Dagu v2.30.1](https://github.com/dagucloud/dagu) (`a072ca33`), [dagu#5168](https://github.com/dagucloud/dagu/issues/5168), fixed in [PR #5172](https://github.com/dagucloud/dagu/pull/5172) | Missing parent-directory `fsync` on new run, attempt, and queue directories drops acknowledged DAG runs on `power_cut` (`LOST_RUN`, 27 of 55 acked runs missing on seed-1 control). Fixed in `93590623` by [@pcbeingused33](https://github.com/pcbeingused33) and merged by [@yohamta0](https://github.com/yohamta0) (`MkdirAllDurable` plus parent-dir sync on initial `status.jsonl`): 10/10 `-replay-bundle` `PASS` on both scenarios (`-json` verdict, `missing=0`, `542` warm / `537` cold acks), and 5/5 fresh power cuts `PASS` each (`273` warm / `271` cold acks, `missing=0`, `failed=2` per run). Post-fix cuts still drop 362–473 directory ops and `dropped_bytes=261`. `fault_during_inflight` was unmet on both unpatched controls, warm replay 8, and fresh warm seed 1, so those four runs exited 1 while the `-json` verdicts stayed `LOST_RUN` (unpatched) and `PASS` (fixed). Scenarios: [`dagu-powercut-warm.yaml`](../examples/dagu/dagu-powercut-warm.yaml), [`dagu-powercut.yaml`](../examples/dagu/dagu-powercut.yaml). |
+| [VaultS3](https://github.com/Kodiqa-Solutions/VaultS3) (`1794fa5c`), [VaultS3#66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66), fixed in [v5.0.18](https://github.com/Kodiqa-Solutions/VaultS3/releases/tag/v5.0.18) | Missing parent-directory `fsync` on a newly created `metadata_dir` (`dropped_dir_ops=2`, drops `vaults3.db`) and on bucket/parent folders under `data_dir` (`dropped_dir_ops=45`, GET returns 404 `NoSuchKey`) drops HTTP 200 writes on `power_cut` (`LOST WRITE`, `dropped_dir_ops=47` combined). Fixed in `043273d3` by [@eniz1806](https://github.com/eniz1806) (syncs new parent, bucket, and metadata directories before returning 200): 10/10 `-replay-bundle` `PASS` on all three scenarios (`-json` verdict), and 5/5 fresh power cuts `PASS` each (`788`, `788`, and `790` acks, `dropped_dir_ops=0`). Scenarios: [`vaults3-powercut.yaml`](../examples/vaults3/vaults3-powercut.yaml), [`vaults3-ab-meta.yaml`](../examples/vaults3/vaults3-ab-meta.yaml), [`vaults3-ab-data.yaml`](../examples/vaults3/vaults3-ab-data.yaml). |
+| [VersityGW](https://github.com/versity/versitygw), [versitygw#2797](https://github.com/versity/versitygw/issues/2797) | With `posix --fsync`, `CreateBucket` skips `fsync` on the new bucket directory and gateway root (`p.rootdir`), and `PutObject`'s sync walks stop at the bucket boundary. 5/5 seeds drop acknowledged HTTP 200 objects in newly created buckets on `power_cut` (`LOST WRITE`, `dropped_files=0`, `dropped_bytes=0`, `dropped_dir_ops` 28 to 58). Scenarios: [`versitygw-probe-a.yaml`](../examples/versitygw/versitygw-probe-a.yaml), control [`versitygw-probe-b.yaml`](../examples/versitygw/versitygw-probe-b.yaml). |
+| [immudb](https://github.com/codenotary/immudb), [immudb#2186](https://github.com/codenotary/immudb/issues/2186) | With `--synced=true`, `CreateDatabaseV2` calls `os.MkdirAll` without `fileutils.SyncDir` on the data root (`opts.GetDBRootPath()`) and ignores the `MkdirAll` error, while store syncs stop at the database directory. Acknowledged writes in newly created databases are lost after `power_cut` (`LOST WRITE`). Scenarios: [`immudb-probe-a.yaml`](../examples/immudb/immudb-probe-a.yaml), control [`immudb-probe-b.yaml`](../examples/immudb/immudb-probe-b.yaml). |
+| [Dkron](https://github.com/dkron-io/dkron), [dkron#2131](https://github.com/dkron-io/dkron/issues/2131), fix [PR #2132](https://github.com/dkron-io/dkron/pull/2132) | When a 3-node Raft leader running a `concurrency: forbid` job is `SIGSTOP`'d (`pause_node`) long enough to lose leadership and then resumed, `ExecutionDone` dials an empty leader address (`server_addr=`) and returns a non-retryable error without re-reading `agent.Leader()`. The execution stays unfinished in storage, wedging the job for 4 hours (`DefaultStaleExecutionThreshold`) while `GET /v1/jobs/<name>` still reports `status=success`. |
+| [netsy](https://github.com/netsy-dev/netsy) revision `91a4e41`, [netsy#12](https://github.com/netsy-dev/netsy/issues/12) | `isolate_node` blackhole and `kill_node` with a 25s restart delay. `WaitForFirstElection` overwrote the Elector's `PeerAdvertiseAddr` with its HTTPS election address, so follower peer gRPC heartbeats failed with HTTP 404. Scenario: [`netsy-partition-kill.yaml`](../examples/netsy/netsy-partition-kill.yaml). |
+| [dagucloud/dagu#3295](https://github.com/dagucloud/dagu/pull/3295) | Admission rollback and leftover run-lock handling. The PR adds a rollback guard on acknowledged admissions, skips the run lock when an admission is already acknowledged, and updates retry messaging for leftover locks. |
+| [nats-server](https://github.com/nats-io/nats-server) [v2.15.3](https://github.com/nats-io/nats-server) | [nats-server#7564](https://github.com/nats-io/nats-server/issues/7564): `power_cut` `scope: all` reproduced the known 2-minute `sync_interval` (3/3 `NONLINEARIZABLE`). [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557): default `AllowDirect` histories went `NONLINEARIZABLE` on seeds 3 and 5. |
+
+See also [Found in the wild](benchmarks.md#found-in-the-wild) and [Other upstream reports](benchmarks.md#other-upstream-reports), including [t4#484](https://github.com/t4db/t4/issues/484).
+
+## Planted-bug control
+
+Seed 1 of [`repkv-bug.yaml`](../examples/repkv/repkv-bug.yaml), run twice. The `-json` trial line is the second run with `dir`, `topology`, and `isolate` omitted.
+
+```text
+$ fuss -target-config=examples/repkv/repkv-bug.yaml -target=/tmp/repkv -seed=1 -n=1
+fuss: repkv-bug = /tmp/repkv (from -target)
+seed=1 LOST WRITE phase=before-start killed=true status=unknown delay=34ms took=544ms
+  dir=/var/folders/kl/dbmf_xpn2qq5lmdt_9wj1l1w0000gn/T/fuss-repkv-bug-1-73007632
+0/1 PASS
+$ fuss -target-config=examples/repkv/repkv-bug.yaml -target=/tmp/repkv -seed=1 -n=1 -json
+{"dir_kept":true,"evidence":{"acks":1,"check":{"out":"LOST WRITE read_from=node_1 leader=self after_cut=yes value_missing=yes key=1-0\n"},"delay_ms":33.345,"exit":-1,"killed":true,"status":"unknown","took_ms":63.052},"label":"before-start","mode":"repkv-bug","seed":1,"type":"trial","verdict":"LOST WRITE"}
+{"acks":1,"fail":1,"mode":"repkv-bug","pass":0,"seeds":1,"type":"summary"}
+```
+
+## Which promise, which scenario
+
+Pick a scenario that exercises the documented promise on the fault you care about. The last column shows what the check reports when it detects the indicated failure.
+
+| Promise | Scenario | Check | Verdict on failure |
+| --- | --- | --- | --- |
+| An acknowledged write survives isolation of the leader. | [repkv planted bug](../examples/repkv/repkv-bug.yaml) | Read the key from the surviving leader after a verified cut. See the [scenario walkthrough](../examples/repkv/README.md#reading-repkv-bugyaml). | `LOST WRITE` |
+| A linearizable read from a partitioned minority cannot return stale data. | [etcd linearizable reads](../examples/etcd/etcd-linearizable.yaml) | Run Porcupine on the read and write history. | `NONLINEARIZABLE` |
+| An old leader cannot serve stale reads after a new leader commits a write. | [Oxia](../examples/oxia/oxia.yaml) | Run Porcupine across operations on the old and new leaders. | `NONLINEARIZABLE` |
+| Operations succeed again after faults heal and nodes recover. | [rqlite stress](../examples/rqlite/rqlite-stress.yaml) | Require the configured streak of successful calls during `quiet_period`. | `UNAVAILABLE` |
+| An acknowledged write survives a process crash and restart. | [toykv process crash](../examples/toykv/toykv.yaml) | Read each acknowledged key after restart. | `LOST WRITE` |
+| A completed human task resumes its workflow exactly once. | [Dagu human task](../examples/dagu/human.yaml) | Count downstream starts and check the run's status and queue entry. | `DOUBLE-RESUME`, `STRANDED`, or `NO-RESUME` |
+| An acknowledged write survives a storage device error or corruption. | n/a | n/a | n/a |
+| An acknowledged write survives sudden power loss (unsynced writes discarded, Linux FUSE). | [etcd WAL control](../examples/etcd/etcd-power-cut.yaml) / [NATS JetStream KV](../examples/nats-kv/nats-kv-power-cut.yaml) | Run Porcupine and `set` after `power_cut` (`scope: single`, `majority`, or `all`). | `NONLINEARIZABLE` or `LOST WRITE` |
+
+## Example runs
+
+repkv, rqlite, and etcd use the same shape: three processes, one acknowledged write, a symmetric partition, then a read from a survivor. rqlite cuts `node_0` after that node has reported itself leader. etcd writes the elected leader's name to `${dir}/leader_node` and Fuss cuts that member.
+
+```bash
+git clone https://github.com/kriyanshii/fuss.git
+cd fuss
+go build -o fuss .
+go build -o examples/repkv/repkv ./examples/repkv
+
+./fuss -target-config=examples/repkv/repkv.yaml -seed=1 -n=10 -json
+./fuss -target-config=examples/repkv/repkv-bug.yaml -seed=1 -n=10 -json
+./examples/repkv/replay.sh
+
+./fuss -target-config=examples/rqlite/rqlite.yaml -seed=1 -n=1 -json
+./fuss -target-config=examples/etcd/etcd.yaml -seed=1 -n=1 -json
+./fuss -target-config=examples/rqlite/rqlite.yaml -seed=1 -n=1 -save-bundle=/tmp/rqlite-bundle
+./examples/rqlite/replay.sh /tmp/rqlite-bundle
+```
+
+repkv correct mode acknowledges a write only after a follower has it and prints `"verdict":"PASS"`. Bug mode acknowledges first and prints `"verdict":"LOST WRITE"`. Seeds 1 to 10 on this machine: correct mode 10 PASS, bug mode 10 LOST WRITE, read-error mode 10 UNKNOWN (`examples/repkv/repkv-read-error.yaml`, `reason=read_error`). Each PASS or LOST WRITE trial had an applied partition and a read from the surviving leader (`node_1` or `node_2`). `-json` carries `evidence.isolate` and `evidence.check.out`:
+
+```
+PASS read_from=node_1 leader=self after_cut=yes
+LOST WRITE read_from=node_1 leader=self after_cut=yes value_missing=yes
+```
+
+`./examples/repkv/replay.sh` rebuilds Fuss and repkv and prints the acknowledgement, the cut, and the read. Exit 0 means those three facts matched, including `verdict: LOST WRITE`. repkv pins `node_0`. An etcd scenario that writes the leader into `node_file` prints `saved=` and `replay=` targets. A different index still passes when that index was the leader before the cut.
+
+The rqlite fault is a symmetric isolate of `node_0` after that node has reported itself leader. `per_node_owned` tags the source process, so node 0's outbound heartbeats are refused and nodes 1 and 2 keep talking. There is no pause. rqlite v10.7.4, seed 1, on this machine: `PASS read_from=node_2 raft_state=Leader after_cut=yes` with `links_cut=4`. Replaying `examples/rqlite/bundles/pass` printed `ack: key=1-0`, a 4-link cut of `node_0`, and `read: key=1-0 read_from=node_1 status=ok found=true`. The checked example is [`examples/rqlite`](../examples/rqlite). The live result and the control both read `${home}/result.txt`. A planted LOST WRITE line must be judged LOST WRITE, and a missing result file is UNKNOWN. Raft listens on `${addr_raft}` through the proxy. HTTP listens on `${addr_http}` and is not proxied. The saved bundle stores the scenario, the Fuss revision, the target version and checksum, the seed, the acknowledgement, the cut, and the read.
+
+The etcd fault is a symmetric isolate of whichever member acknowledged the write. Fuss reads that name from `${dir}/leader_node` when the trigger fires, and writes `${dir}/isolate_applied.json` when the cut is applied. The scenario reads only after that file names the intended member with `trigger_fired` true and `links_cut` greater than 0. A timeout, a failed query, or a malformed body is `UNKNOWN` with a reason. `LOST WRITE` requires a successful read that shows the value is missing. If etcd's leader changes between the acknowledgement and the cut, the verdict is `UNKNOWN` and there is no post-cut read. etcd v3.7.4, seeds 1 to 4 on this machine, all PASS. The cut target was `node_0`, `node_0`, `node_1`, and `node_2`. Each read came from a different member and included that leader's id (`leader_id`) and the cut target (`cut_target`). `links_cut` was 4 and `trigger_fired` was true. A saved seed-1 run is `examples/etcd/bundles/pass`.
+
+Runnable scenarios live under [`examples/`](../examples/).

@@ -1,0 +1,101 @@
+# Three-node Dkron Raft cluster. HTTP API is plaintext on ${client_port}.
+# Raft/gRPC listens on ${port_cluster}; advertise-rpc-port is this node's
+# inbound peer proxy. Nemesis is the local leader-pause schedule: 12s
+# pause_node windows every 15s for 45s. The post-heal check requires one
+# elected leader and no forbid-slow execution with an empty finished_at.
+# Not run in CI.
+name: dkron-leader-pause
+binary:
+  default: dkron
+  extra: ["./examples/dkron/dkron"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [cluster]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: cluster
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/dkron/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_cluster}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "${client_addr_0}"
+    - "${client_addr_1}"
+    - "${client_addr_2}"
+    - "${port_cluster_0}"
+    - "${port_cluster_1}"
+    - "${port_cluster_2}"
+  ready:
+    command:
+      - /bin/sh
+      - -c
+      - |
+        set -eu
+        base="http://127.0.0.1:${client_port}"
+        curl -sf --connect-timeout 2 --max-time 5 "${base}/v1" >/dev/null
+        curl -sf --connect-timeout 2 --max-time 5 "${base}/v1/leader" >/dev/null
+        code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 \
+          "${base}/v1/jobs/forbid-slow" || true)
+        if [ "$code" = "404" ]; then
+          curl -sS --connect-timeout 2 --max-time 5 \
+            -H "Content-Type: application/json" \
+            -X POST "${base}/v1/jobs" \
+            -d '{"name":"forbid-slow","schedule":"@every 2s","concurrency":"forbid","executor":"shell","executor_config":{"shell":"true","command":"sleep 1.5 && echo ok"},"tags":{"probe":"1:1"}}' \
+            >/dev/null || true
+        fi
+        code=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 5 \
+          "${base}/v1/jobs/forbid-slow" || true)
+        if [ "$code" != "200" ]; then
+          echo "ready: forbid-slow GET http ${code}" >&2
+          exit 1
+        fi
+        n=$(curl -sf --connect-timeout 2 --max-time 5 \
+          "${base}/v1/jobs/forbid-slow/executions" \
+          | python3 -c 'import json,sys; print(len(json.load(sys.stdin) or []))')
+        if [ "${n:-0}" -lt 1 ]; then
+          echo "ready: no forbid-slow executions yet" >&2
+          exit 1
+        fi
+        echo forbid-slow
+    contains: forbid-slow
+    timeout: 90s
+  stop_grace: 3s
+nemesis:
+  duration: 45s
+  interval: 15s
+  quiet_period: 2s
+  actions:
+    - type: pause_node
+      target: node_0
+      pause_duration: 12s
+    - type: pause_node
+      target: node_1
+      pause_duration: 12s
+    - type: pause_node
+      target: node_2
+      pause_duration: 12s
+check:
+  rules:
+    - else: PASS
+  convergence:
+    timeout: 20s
+    poll_interval: 500ms
+    settle_reads: 3
+    normalize: sha256
+    allow_empty: false
+    on_timeout: fail
+    cmd:
+      - /bin/sh
+      - examples/dkron/check-convergence.sh
+      - "${addr}"

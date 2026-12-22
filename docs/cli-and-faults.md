@@ -1,0 +1,212 @@
+# CLI, faults, replay, and CI
+
+The landing-page commands are on the [README](../README.md). The existing flag page is [cli.md](cli.md). `fuss -h` prints every flag. Trial exit codes are in [STABILITY.md](../STABILITY.md). YAML fields are in [skills/fuss/CONFIG.md](../skills/fuss/CONFIG.md).
+
+## Flags
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `-target-config` | | Path to a YAML scenario. |
+| `-target` | | Target binary. Overrides `binary.default`. |
+| `-adapter` | | `fake`, or `examples/<name>/<name>.yaml` when that file exists. |
+| `-seed` | `1` | First seed. The same seed replays the same run. |
+| `-n` | `1` | Number of seeds, starting at `-seed`. |
+| `-jobs` | `1` | Concurrent seeds. Ephemeral ports are reserved per trial. |
+| `-json` | off | One JSON line per trial, control, and summary. With `-replay-bundle -repeat N` and N>1, optional control lines plus one summary object containing `repro_hits`, `repro_attempts`, `repro_rate`, and `repro_verdicts` (no per-attempt trial lines). |
+| `-strict-exit` | off | Exit `4` when every non-PASS trial is inconclusive. A correctness failure still exits `1`. Rejected with `-replay-bundle` (unless `-repeat` is greater than 1), `-shrink-bundle`, or `-self-check` (exit `2`). |
+| `-save-bundle` | | Record one seed. `-n` must be 1. |
+| `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
+| `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
+| `-repeat` | `1` | Attempts for `-replay-bundle`. Values below 1 exit `2`. |
+| `-shrink-bundle` | | Delta-debug the nemesis schedule. Default output is `<dir>-shrunk`. |
+| `-shrink-out` | | Directory for `-shrink-bundle` output. |
+| `-auto-shrink` | off | Shrink the first correctness failure in seed order. |
+| `-self-check` | on | With no target, run the zombie and stranded controls. |
+| `-regressions` | | Run a pinned-seed regressions manifest after verifying `lock_files` SHA-256. |
+| `-step-summary` | | Append a Markdown run summary to this path. Empty is a no-op. Stdout and `-json` stay the same. |
+| `-junit-xml` | | JUnit XML for GitHub Actions, GitLab, or Jenkins. Stdout and `-json` stay the same. |
+
+The rest of the flag list, including `-no-known-bugs`, `-export-edn`, and shrink flags, is in [cli.md](cli.md).
+
+`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle (what broke, which fault was active, a short timeline, a few log clues, and the replay command). `--format` is `text` (default), `md`, or `json`. Exit 0 means the bundle was read. A failed verdict still exits 0. Exit 2 means the bundle could not be loaded. Read that before the target's source. The verdict stays the `-json` field.
+
+`fuss init` writes a starter scenario. The default template is `kv` (one node). `--template raft` is a 3-node cluster. `--binary` fills `topology.start` (default `./my-server`). With no `-o` / `--out`, the YAML goes to stdout.
+
+Without `-target`, a YAML scenario uses `binary.default` or `binary.extra` and stops with an error if that binary is not found. It prints the binary it resolved to stderr at startup (`fuss: <target> = … (from …)`).
+
+## Replay and shrink
+
+`-save-failed-bundle <dir>` captures `history.jsonl`, `history.edn`, `nemesis_events.json`, `porcupine.html`, `target.log`, `scenario.yaml`, `bundle.json`, and `triage.json` under `<dir>/seed-<seed>/` for any non-PASS trial, ready for `-replay-bundle` and `fuss explain`. `triage.json` is also written for a failing `-save-bundle` and for shrink output. Its `replay_command` is `fuss -replay-bundle .`, run from that bundle directory. The schema is in `skills/fuss/CONFIG.md`. `-save-bundle` still records one seed, so `-n` must be 1.
+
+The four bundle modes are mutually exclusive. Replay and shrink load the scenario from the bundle and reject `-target-config` and `-adapter`.
+
+```bash
+fuss -target-config scenario.yaml -target ./my-server -n 20 -strict-exit -save-failed-bundle /tmp/failed
+fuss explain /tmp/failed/seed-1
+fuss -replay-bundle /tmp/failed/seed-1 -target ./my-server -repeat 3 -json
+fuss shrink /tmp/failed/seed-1
+```
+
+Exit 0 on `-replay-bundle` means the replay matched the saved verdict. A fix that now returns `PASS` against a saved failure exits 1.
+
+## Exit codes
+
+| Code | When |
+| --- | --- |
+| 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict. |
+| 1 | A trial is not `PASS` and did not match `known_bugs`, a `sometimes` check is unmet, or a replay does not match. |
+| 2 | The scenario, flags, bundle, manifest, or environment cannot be loaded. |
+| 3 | A control is broken, or `-regressions` found a `lock_files` SHA-256 mismatch. |
+| 4 | `-strict-exit` only. At least one inconclusive trial and no correctness failure. |
+| 130 | `SIGINT` after topologies and FUSE mounts are torn down. |
+| 143 | `SIGTERM` after the same cleanup. |
+
+The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](../STABILITY.md). Verdict meanings are in [verdicts.md](verdicts.md).
+
+## Network faults
+
+Network actions affect TCP traffic routed through Fuss proxies. Enable `topology.peers.via_proxy` for peer links or `topology.client_via_proxy` for client links.
+
+| Action | Effect |
+| --- | --- |
+| `isolate_node` | Faults the peer links to and from one node, as selected by `direction`. |
+| `isolate_client` | Faults the client proxy for one node and leaves its peer links up. |
+| `isolate_object_store` | Faults one node's proxy in front of `topology.object_store.upstream`. Peer links and client links stay up. |
+| `partition_halves` | Splits the nodes into a seeded minority and the remaining nodes, then faults peer links between the groups. |
+| `cut_link` | Faults the selected peer paths between `from` and `to`. Other peer and client links stay up. Use `per_pair` or `per_node_owned` for pair selection. |
+| `heal_all` | Restores healthy forwarding on all peer and client proxies. Healing closes sockets that discarded bytes during a blackhole. |
+
+- **`mode`** selects the behavior. A two-way `reset` closes open sockets and refuses new ones. `blackhole` discards bytes while leaving sockets open. `degraded` applies latency, seeded jitter, or seeded drops of forwarded byte chunks.
+- **`direction`** selects which peer links receive the fault. For `cut_link`, `outbound` picks `from` → `to`, `inbound` picks `to` → `from`, and `both` picks both links.
+- **`flow`** selects the byte direction on each chosen link. `a_to_b` is dialer to upstream, `b_to_a` is upstream to dialer, and `both` is the default. On a shared `per_node_owned` proxy, a source-specific `reset` closes and refuses whole sockets for that source. Use `blackhole` or `degraded` for a one-way fault there.
+
+## Process faults and file triggers
+
+| Action or trigger | Effect |
+| --- | --- |
+| `kill_node` | Sends `SIGKILL` to one node and restarts it after `restart_delay`. Omit the delay for an immediate restart. |
+| `pause_node` | Sends `SIGSTOP` to the targeted node process group(s) (`-pgid`, `scope: single`, `majority`, or `all`) to simulate GC pauses or VM stalls, and schedules `SIGCONT` after `pause_duration` (default `2s`). `heal_all`, end-of-schedule recovery, and teardown resume paused nodes immediately. |
+| `fault.after.file` | Waits until a file matches the configured glob and contains the marker, then applies the one-shot `fault.isolate` or `fault.pause`. |
+| `kill.at: file` | Uses the matching file and marker to time the trial's `SIGKILL`. For a topology, this ends the runner's hold process so the trial can enter its check. Use `kill.at: delay` for a seeded delay. |
+
+For node-targeted nemesis actions, set `target` to an explicit index such as `"0"` or `node_0`, use `random` for a seeded draw, or use `leader` with a `node_file` on the action or nemesis. `cut_link` takes these selectors in `from` and `to`. A one-shot isolate can use a fixed `node` or read the target from `node_file` when its trigger fires.
+
+## Clock and process faults
+
+Process faults are `kill_node` (`SIGKILL` plus restart) and `pause_node` (`SIGSTOP` / `SIGCONT` on the node process group). `pause_node` is the stall used to simulate GC pauses or VM freezes. `heal_all`, end-of-schedule recovery, and teardown resume paused nodes immediately.
+
+Fuss does not inject clock skew or warp time. Go reads clocks via vDSO, so faking time on unmodified binaries would need VMs, `ptrace`, or root, which is a [roadmap non-goal](../ROADMAP.md). Target clocks stay non-deterministic. Histories and `nemesis_events.json` share one monotonic `scheduleStart` clock. Pick Workers IO or Antithesis when you need virtualized clock skew; see [architecture-and-comparison.md](architecture-and-comparison.md).
+
+## crashfs power-cut faults
+
+Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesystem. Mechanics are in [architecture-and-comparison.md](architecture-and-comparison.md#crashfs).
+
+| Action | Effect |
+| --- | --- |
+| `power_cut` | Freezes the targeted mount(s), kills and drains each targeted node's process group, discards unsynced regular-file writes and truncations (bytes not persisted via `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`), unfreezes, and restarts the node(s) after `restart_delay`. Opt-in `torn_writes: true` instead persists a seeded prefix of unsynced dirty sectors (`sector_size`, default 4096) and reports `torn_files` and `torn_bytes` when they are non-zero. |
+
+**`scope`** selects blast radius: `single` (default, one node via `target`), `majority` (`floor(N/2)+1` running nodes simultaneously), or `all` (all running nodes simultaneously, simulating a rack/cluster power outage).
+
+## Membership commands
+
+`run_command` execs `cmd` directly (no shell unless `cmd` starts one). `target` is `random`, `none`, or a node id such as `node_1`. The default `on_error` is `record`: an exit outside `expect_exit` is stored on the nemesis event and the trial continues. `fail_trial` aborts the nemesis when the inject does not land. `timeout` defaults to `10s`. `expect_exit` defaults to `[0]`. An inject lands only when it exits with a listed code and does not time out; `fault_action_fired` for `run_command` or the action `name` counts landed injects only.
+
+`heal_cmd` requires `duration` greater than zero. Fuss runs `heal_cmd` for the same target after that hold. Replay fires the recorded inject and heal in order. Shrink drops or keeps that pair together.
+
+The process receives `FUSS_PHASE` (`inject` or `heal`), `FUSS_TARGET_ID`, `FUSS_TARGET_INDEX`, `FUSS_TARGET_CLIENT_ADDR`, `FUSS_TARGET_CLIENT_PROXY_ADDR`, `FUSS_TARGET_PEER_ADDR`, `FUSS_TARGET_DATA_DIR`, `FUSS_ALL_CLIENT_ADDRS`, `FUSS_OTHER_CLIENT_ADDRS`, and `FUSS_OTHER_CLIENT_ADDR`. Client lists are direct client addresses in node-index order. `FUSS_OTHER_*` omits the target. `target: none` leaves the target fields empty.
+
+```yaml
+nemesis:
+  actions:
+    - type: run_command
+      name: rqlite_demote_promote
+      target: random
+      duration: 4s
+      timeout: 5s
+      on_error: record
+      cmd: ["/bin/sh", "-c", "curl -fsS -XPOST http://$FUSS_OTHER_CLIENT_ADDR/demote"]
+      heal_cmd: ["/bin/sh", "-c", "curl -fsS -XPOST http://$FUSS_OTHER_CLIENT_ADDR/promote"]
+```
+
+The rqlite scenario loops `FUSS_OTHER_CLIENT_ADDRS` and follows a follower `301` with `curl -L --post301 --post302`, so the POST body reaches the leader. A bare `301` is not a successful demote.
+
+[`rqlite-partition.yaml`](../examples/rqlite/rqlite-partition.yaml) isolates a node. [`rqlite-membership.yaml`](../examples/rqlite/rqlite-membership.yaml) uses the same cluster and workload and demotes one voter, then promotes it. Five seeds from seed 1 against `examples/rqlite/rqlited` v10.8.1: exit 0, 221.82s, 5 `PASS`, summary `acks` 3936.
+
+## Five minutes with toykv
+
+Go 1.27.2+.
+
+```bash
+go install github.com/kriyanshii/fuss@latest
+git clone https://github.com/kriyanshii/fuss.git
+cd fuss
+go build -o fuss .
+go build -o toykv ./examples/toykv
+```
+
+Default toykv returns 200 before the write is on disk. `-adapter=toykv` loads `examples/toykv/toykv.yaml`.
+
+```bash
+./fuss -adapter=toykv -seed=1 -n=10 -json
+```
+
+Each trial prints `"verdict":"LOST WRITE"` (exit 1). The `lost-write` control must show `"ok":true` first.
+
+Same binary with fsync on, so a 200 means the write is on disk (`examples/toykv/toykv-fsync.yaml` passes `-fsync`):
+
+```bash
+./fuss -target-config=examples/toykv/toykv-fsync.yaml -seed=1 -n=10 -json
+```
+
+Each trial prints `"verdict":"PASS"` (exit 0). Do not write into the target's data dir. Fuss does not. The demo server is [`examples/toykv/README.md`](../examples/toykv/README.md).
+
+## CI
+
+A GitHub Actions step can keep stdout machine-readable, save failing bundles, and append the Markdown summary:
+
+```yaml
+    - run: fuss -target-config path/to/your.yaml -target ./your-binary -seed 1 -n 10 -json -save-failed-bundle bundles -step-summary="$GITHUB_STEP_SUMMARY"
+```
+
+GitHub Actions can append the same run summary with `-step-summary="$GITHUB_STEP_SUMMARY"`. The flag never writes to stdout.
+
+Pin known seeds in `regressions.yaml`. `expected_verdict` is the verbatim `-json` verdict (`PASS`, `LOST WRITE`, …). `lock_files` SHA-256 values are checked before any seed; a tampered locked file exits `3` and runs no seeds.
+
+```yaml
+version: 1
+entries:
+  - id: toykv-fsync-seed-1
+    scenario: examples/toykv/toykv-fsync.yaml
+    seed: 1
+    expected_verdict: PASS
+    lock_files:
+      - path: examples/toykv/toykv-fsync.yaml
+        sha256: "75b3c7e3605632ee69ab6434d78e924219966e5d0e474e69bebc825aeea349d6"
+```
+
+```bash
+fuss -regressions=regressions.yaml -json -step-summary="$GITHUB_STEP_SUMMARY"
+```
+
+Other repos can call this composite action from a workflow. Pin the release: `kriyanshii/fuss@v1.2.0` automatically downloads and SHA256-verifies the prebuilt GoReleaser binary on Linux and macOS (no Go toolchain needed, with `go build` fallback on branches/SHAs):
+
+```yaml
+    - uses: kriyanshii/fuss@v1.2.0
+      with:
+        config: path/to/your.yaml
+        target: ./your-binary
+        seed: "1"
+        n: "10"
+```
+
+Every trial's `verdict` must match `expected-verdict` (default `PASS`). Set it to lock in a known failure such as toykv's `LOST WRITE`.
+
+The repository workflow also runs repkv on Linux and macOS: correct mode, bug mode, and a read that is forced to fail. The job checks the verdict, that the partition landed, and that a PASS or LOST WRITE read came from the surviving leader. The failed read must be UNKNOWN.
+
+The image is multi-arch (`linux/amd64`, `linux/arm64`) and bundles `fuss` with `fuse3`/`fusermount3` and `bash`, `curl`, `jq`, and `procps`.
+
+```bash
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN ghcr.io/kriyanshii/fuss:v1.2.0 -self-check
+docker run --rm ghcr.io/kriyanshii/fuss:v1.2.0 init --binary ./my-server > my.yaml
+docker run --rm --device /dev/fuse --cap-add SYS_ADMIN -v "$PWD:/work" ghcr.io/kriyanshii/fuss:v1.2.0 -target-config /work/target.yaml -n 5 -junit-xml /work/report.xml
+```

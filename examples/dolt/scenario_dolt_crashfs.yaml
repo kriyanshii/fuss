@@ -1,0 +1,111 @@
+# Linux /dev/fuse crashfs storage-fault & post-heal durability scenario for
+# Dolt v2.8.6 (dolt sql-server): mounts the Dolt data directory on cached
+# write-through crashfs and combines unsynced-write rollback (power_cut),
+# torn multi-sector writes (torn_writes: true, sector_size: 4096), SIGKILL
+# restarts (kill_node), mid-run durability probes (run_command expect_exit: [0]),
+# and post-heal check.convergence verifying every acknowledged ("ok") append
+# survives restart in list_ops. Requires Linux with /dev/fuse and fusermount3.
+name: dolt-crashfs
+binary:
+  default: dolt
+topology:
+  nodes: 1
+  crash_fs: true
+  crash_fs_io_mode: write_through
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/sh
+    - examples/dolt/scripts/start-dolt.sh
+    - "${data_dir}"
+    - "${client_port}"
+    - "${dir}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/dolt/scripts/ready-dolt.sh
+      - "${client_port}"
+      - examples/dolt/bin/doltworker
+    contains: "OK"
+    timeout: 60s
+  stop_grace: 5s
+nemesis:
+  warmup: 3s
+  duration: 24s
+  interval: 6s
+  quiet_period: 8s
+  actions:
+    - type: power_cut
+      scope: single
+      target: "0"
+      restart_delay: 2s
+      weight: 2
+    - type: power_cut
+      scope: single
+      target: "0"
+      torn_writes: true
+      sector_size: 4096
+      restart_delay: 2s
+      weight: 2
+    - type: kill_node
+      target: "0"
+      restart_delay: 2s
+      weight: 2
+    - type: run_command
+      name: verify_durability_mid_run
+      target: "0"
+      cmd:
+        - /bin/sh
+        - examples/dolt/scripts/verify-dolt-acks.sh
+        - "${client_port}"
+        - "${dir}/acked_appends.txt"
+        - examples/dolt/bin/doltworker
+        - -allow-empty-acks
+      expect_exit: [0]
+      on_error: record
+      timeout: 10s
+      weight: 1
+workload:
+  driver: pipe_op
+  cmd:
+    - examples/dolt/bin/doltworker
+    - -isolation
+    - "SERIALIZABLE"
+    - -ack-log
+    - "${dir}/acked_appends.txt"
+  workers: 8
+  timeout: 3s
+  start_timeout: 15s
+  targets: "${client_addrs}"
+check:
+  list_append:
+    models: [serializable]
+    ops_per_txn: 4
+    key_count: 6
+    max_writes_per_key: 32
+    txns: 2000
+    txn_timeout: 3s
+    min_ok_txns: 20
+  convergence:
+    cmd:
+      - /bin/sh
+      - examples/dolt/scripts/verify-dolt-acks.sh
+      - "${client_port}"
+      - "${dir}/acked_appends.txt"
+      - examples/dolt/bin/doltworker
+    timeout: 30s
+    poll_interval: 500ms
+    settle_reads: 2
+    normalize: trim
+    on_timeout: fail
+properties:
+  eventually:
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired:
+        action: power_cut
+    - fault_action_fired:
+        action: kill_node

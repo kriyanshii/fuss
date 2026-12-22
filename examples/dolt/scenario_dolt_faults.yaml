@@ -1,0 +1,70 @@
+# Cross-platform (macOS & Linux) Dolt v2.8.6 process-fault scenario:
+# combines SERIALIZABLE check.list_append with pause_node (SIGSTOP/SIGCONT)
+# and kill_node (SIGKILL + restart preserving existing .dolt repo).
+name: dolt-faults
+binary:
+  default: dolt
+topology:
+  nodes: 1
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/sh
+    - examples/dolt/scripts/start-dolt.sh
+    - "${data_dir}"
+    - "${client_port}"
+    - "${dir}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/dolt/scripts/ready-dolt.sh
+      - "${client_port}"
+      - examples/dolt/bin/doltworker
+    contains: "OK"
+    timeout: 45s
+  stop_grace: 5s
+nemesis:
+  warmup: 2s
+  duration: 20s
+  interval: 5s
+  quiet_period: 6s
+  actions:
+    - type: pause_node
+      scope: single
+      target: "0"
+      pause_duration: 1500ms
+      weight: 1
+    - type: kill_node
+      target: "0"
+      restart_delay: 1500ms
+      weight: 1
+workload:
+  driver: pipe_op
+  cmd:
+    - examples/dolt/bin/doltworker
+    - -isolation
+    - "SERIALIZABLE"
+  workers: 8
+  timeout: 3s
+  start_timeout: 10s
+  targets: "${client_addrs}"
+check:
+  list_append:
+    models: [serializable]
+    ops_per_txn: 4
+    key_count: 6
+    max_writes_per_key: 32
+    txns: 2000
+    txn_timeout: 3s
+    min_ok_txns: 20
+properties:
+  eventually:
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired:
+        action: pause_node
+    - fault_action_fired:
+        action: kill_node

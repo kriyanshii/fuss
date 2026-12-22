@@ -1,0 +1,83 @@
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+)
+
+type runFlags struct {
+	ping           bool
+	verifyAcks     string
+	allowEmptyAcks bool
+}
+
+func parseFlags(args []string) (Config, runFlags, error) {
+	var cfg Config
+	var rf runFlags
+
+	fs := flag.NewFlagSet("doltworker", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&cfg.Host, "host", "", "MySQL/Dolt host (defaults to target/addrs or 127.0.0.1)")
+	fs.IntVar(&cfg.Port, "port", 0, "MySQL/Dolt TCP port (0 uses Fuss target/addrs)")
+	fs.StringVar(&cfg.User, "user", "root", "MySQL/Dolt user")
+	fs.StringVar(&cfg.Password, "password", "", "MySQL/Dolt password")
+	fs.StringVar(&cfg.Database, "database", defaultDatabaseName, "Target SQL database name (created if absent during init)")
+	fs.StringVar(&cfg.Isolation, "isolation", "SERIALIZABLE", "Session transaction isolation level: READ UNCOMMITTED, READ COMMITTED, REPEATABLE READ, or SERIALIZABLE")
+	fs.DurationVar(&cfg.DialTimeout, "dial-timeout", 5*time.Second, "TCP dial and handshake timeout")
+	fs.StringVar(&cfg.AckLog, "ack-log", "", "Optional path (outside data_dir) to append committed '<k> <v>' pairs for post-heal durability verification")
+	fs.BoolVar(&rf.ping, "ping", false, "Connect, execute SELECT 1, print OK, and exit")
+	fs.StringVar(&rf.verifyAcks, "verify-acks", "", "Verify every committed '<k> <v>' pair in this ack log exists in list_ops and print a deterministic digest")
+	fs.BoolVar(&rf.allowEmptyAcks, "allow-empty-acks", false, "Allow missing or empty ack log when running -verify-acks mid-workload")
+
+	if err := fs.Parse(args); err != nil {
+		return Config{}, runFlags{}, err
+	}
+	return cfg, rf, nil
+}
+
+func main() {
+	cfg, rf, err := parseFlags(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "doltworker: %v\n", err)
+		os.Exit(2)
+	}
+
+	w, err := NewWorker(cfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "doltworker: %v\n", err)
+		os.Exit(2)
+	}
+
+	if rf.ping {
+		if err := w.Ping(); err != nil {
+			fmt.Fprintf(os.Stderr, "doltworker ping: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println("OK")
+		return
+	}
+
+	if rf.verifyAcks != "" {
+		digest, err := w.VerifyAcks(rf.verifyAcks, rf.allowEmptyAcks)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "doltworker verify-acks: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Println(digest)
+		return
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	if err := w.Run(ctx, os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintf(os.Stderr, "doltworker: %v\n", err)
+		os.Exit(1)
+	}
+}

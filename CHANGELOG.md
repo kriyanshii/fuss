@@ -2,6 +2,22 @@
 
 Release notes moved from the README. The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](STABILITY.md).
 
+## v1.4.0 (2026-12-22)
+
+- **Persistent NDJSON workers:** `workload.driver` `pipe_kv` and `pipe_op` keep one subprocess per worker slot and speak protocol 1 on stdin/stdout.
+- **Docs:** The README is a landing page. `docs/cli-and-faults.md` documents the v1 NDJSON worker protocol and the `exec_op` versus `pipe_kv` benchmark.
+
+## v1.3.1
+
+- **Elle `OpInfo` reads:** `pkg/elle` ignores unobserved nil reads on committed `OpInfo` transactions.
+
+## v1.3.0
+
+- **`pkg/elle` and `check.list_append`:** Zero-dependency Adya/Elle list-append checker, plus scenario wiring and replay support.
+- **`check.convergence`:** Post-heal replica agreement poll, with `run_command` `expect_exit` landing telemetry.
+- **`k/N` reproduction:** `-replay-bundle -repeat N` records `repro_hits`, `repro_attempts`, and `repro_rate`.
+- **CI summaries:** `-step-summary` writes a Markdown run summary. `-regressions` runs SHA-256 pinned seeds.
+
 ## v1.2.0 (2026-12-16)
 
 - **Trial classifier and `-strict-exit`:** `internal/engine/classify.go` classifies each trial once. `-strict-exit` exits `4` when every non-PASS trial is inconclusive and `1` when any trial is a correctness failure. Without the flag, a non-PASS trial still exits `1`. The `-json` `summary` line adds integer `correctness_fail` and `inconclusive` counts.

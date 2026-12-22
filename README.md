@@ -20,7 +20,7 @@ Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fu
 
 ## Trophy case
 
-The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. These four rows are the landing-page subset. Every catch, including Liftbridge, IceFireDB, VersityGW, immudb, netsy, Dagu admission rollback, and the NATS reproductions, is in [`docs/trophy-case.md`](docs/trophy-case.md).
+The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. These five rows are the landing-page subset. Every catch, including Liftbridge, IceFireDB, VersityGW, immudb, netsy, Dagu admission rollback, Dolt, and the NATS reproductions, is in [`docs/trophy-case.md`](docs/trophy-case.md).
 
 | Target | What it showed |
 | --- | --- |
@@ -28,6 +28,7 @@ The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com
 | [VaultS3](https://github.com/Kodiqa-Solutions/VaultS3) (`1794fa5c`), [VaultS3#66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66), fixed in [v5.0.18](https://github.com/Kodiqa-Solutions/VaultS3/releases/tag/v5.0.18) | Missing parent-directory `fsync` on a newly created `metadata_dir` and on bucket folders drops HTTP 200 writes on `power_cut` (`LOST WRITE`, `dropped_dir_ops=47` combined). Fixed in `043273d3` by [@eniz1806](https://github.com/eniz1806): 10/10 `-replay-bundle` `PASS`, and 5/5 fresh power cuts `PASS` each. Scenarios: [`vaults3-powercut.yaml`](examples/vaults3/vaults3-powercut.yaml), [`vaults3-ab-meta.yaml`](examples/vaults3/vaults3-ab-meta.yaml), [`vaults3-ab-data.yaml`](examples/vaults3/vaults3-ab-data.yaml). |
 | [Dagu v2.30.1](https://github.com/dagucloud/dagu) (`a072ca33`), [dagu#5168](https://github.com/dagucloud/dagu/issues/5168), fixed in [PR #5172](https://github.com/dagucloud/dagu/pull/5172) | Missing parent-directory `fsync` on new run, attempt, and queue directories drops acknowledged DAG runs on `power_cut` (`LOST_RUN`, 27 of 55 acked runs missing on seed-1 control). Fixed in `93590623`: 10/10 `-replay-bundle` `PASS` on both scenarios. Scenarios: [`dagu-powercut-warm.yaml`](examples/dagu/dagu-powercut-warm.yaml), [`dagu-powercut.yaml`](examples/dagu/dagu-powercut.yaml). |
 | [Dkron](https://github.com/dkron-io/dkron), [dkron#2131](https://github.com/dkron-io/dkron/issues/2131), fix [PR #2132](https://github.com/dkron-io/dkron/pull/2132) | When a 3-node Raft leader running a `concurrency: forbid` job is `SIGSTOP`'d (`pause_node`) long enough to lose leadership and then resumed, `ExecutionDone` dials an empty leader address (`server_addr=`) and returns a non-retryable error. The execution stays unfinished for 4 hours (`DefaultStaleExecutionThreshold`) while `GET /v1/jobs/<name>` still reports `status=success`. |
+| [Dolt v2.8.6](https://github.com/dolthub/dolt), upstream issue TODO | `dolt sql-server` accepts `SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE` and reports `@@transaction_isolation=SERIALIZABLE`, but commits `1,200/1,200` concurrent transactions with `0` serialization aborts and `ISOLATION VIOLATION` (`incompatible-order`). `fuss shrink` reduced the seed-1 schedule from 3 faults to 0 faults (`3/3` reproduced; witness `k13: [1]` vs `[2 1 3 4 ...]`). Scenario: [`scenario_dolt_serializable.yaml`](examples/dolt/scenario_dolt_serializable.yaml). Harness: [`examples/dolt`](examples/dolt). |
 
 Full table, planted-bug control, and example-run notes: [`docs/trophy-case.md`](docs/trophy-case.md). Runnable scenarios: [`examples/`](examples/). Seeds, ack counts, and the rest of the matrix are in [`docs/benchmarks.md`](docs/benchmarks.md).
 
@@ -228,6 +229,9 @@ GitHub Actions can keep stdout machine-readable and append a run summary:
 Pin known seeds with `-regressions`. Other repos can call `kriyanshii/fuss@v1.4.0`. The full CI notes are in [`docs/cli-and-faults.md`](docs/cli-and-faults.md#ci).
 
 Optional scenarios live under [`examples/`](examples/). The skill's examples-by-shape table names the folder to copy. Or type `/fuss` in Claude Code and let it draft the config. See [`skills/fuss/SKILL.md`](skills/fuss/SKILL.md) and [`skills/fuss/INSTALL.md`](skills/fuss/INSTALL.md).
+
+- [`examples/postgres`](examples/postgres): pure-stdlib PostgreSQL v3 `pipe_op` worker with `SCRAM-SHA-256`, PostgreSQL 17.12 `REPEATABLE READ` vs `SERIALIZABLE` calibration, and `immudb 1.12.3 --pgsql-server` probes.
+- [`examples/dolt`](examples/dolt): pure-stdlib MySQL v10 `pipe_op` worker for Dolt v2.8.6 `SERIALIZABLE` list-append checks.
 
 Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill runs this same loop. People pick the promise and approve the check. Verdicts come from Fuss.
 

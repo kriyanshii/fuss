@@ -1,0 +1,533 @@
+package engine
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/kriyanshii/fuss/history"
+	"github.com/kriyanshii/fuss/pkg/elle"
+)
+
+func TestPipeHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_PIPE_HELPER") != "1" {
+		return
+	}
+	mode := os.Getenv("GO_PIPE_HELPER_MODE")
+	if mode == "" {
+		mode = "kv"
+	}
+	fmt.Fprintf(os.Stderr, "pipe-helper-diag mode=%s pid=%d\n", mode, os.Getpid())
+	if mode == "crashinit" {
+		fmt.Fprintln(os.Stderr, "pipe-helper-crashinit")
+		os.Exit(1)
+	}
+	defer os.Exit(0)
+
+	in := bufio.NewReader(os.Stdin)
+	store := map[string]string{}
+	for {
+		line, err := readBoundedLine(in, 8<<20)
+		if err != nil {
+			os.Exit(0)
+		}
+		var req PipeRequest
+		if err := json.Unmarshal(line, &req); err != nil {
+			os.Exit(2)
+		}
+		switch req.Op {
+		case "init":
+			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK, Protocol: 1})
+		case "shutdown":
+			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK})
+			os.Exit(0)
+		case "put":
+			store[req.Key] = req.Value
+			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK})
+		case "get":
+			if (mode == "hang" || mode == "race") && req.Key == "hang" {
+				startHangChild()
+				select {}
+			}
+			if mode == "badjson" && req.Key == "badjson" {
+				fmt.Fprintln(os.Stdout, "{not-json")
+				continue
+			}
+			if mode == "idmismatch" && req.Key == "mismatch" {
+				writeHelperResp(PipeResponse{ID: req.ID + 99, Status: PipeStatusOK, Found: true, Value: "x"})
+				continue
+			}
+			if (mode == "crashop" || mode == "race") && req.Key == "crash" {
+				fmt.Fprintln(os.Stderr, "pipe-helper-crashop")
+				os.Exit(1)
+			}
+			if (mode == "slow" || mode == "race") && req.Key == "slow" {
+				time.Sleep(time.Second)
+			}
+			v, ok := store[req.Key]
+			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK, Found: ok, Value: v})
+		case "cas":
+			cur, ok := store[req.Key]
+			if !ok || cur != req.Old {
+				writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusFail, Error: "cas mismatch"})
+				continue
+			}
+			store[req.Key] = req.New
+			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK})
+		case "delete":
+			delete(store, req.Key)
+			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK})
+		case "txn":
+			if mode == "toolong" {
+				fmt.Fprintln(os.Stdout, strings.Repeat("x", 300))
+				continue
+			}
+			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusOK, Mops: helperTxnMops(req.Mops, mode == "largetxn")})
+		default:
+			writeHelperResp(PipeResponse{ID: req.ID, Status: PipeStatusFail, Error: "unknown op"})
+		}
+	}
+}
+
+func writeHelperResp(resp PipeResponse) {
+	body, _ := json.Marshal(resp)
+	fmt.Fprintf(os.Stdout, "%s\n", body)
+}
+
+func startHangChild() {
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "sleep start: %v\n", err)
+		return
+	}
+	if path := os.Getenv("GO_PIPE_CHILD_PID_FILE"); path != "" {
+		_ = os.WriteFile(path, []byte(strconv.Itoa(cmd.Process.Pid)), 0o644)
+	}
+	fmt.Fprintf(os.Stderr, "grandchild=%d\n", cmd.Process.Pid)
+}
+
+func helperTxnMops(raw json.RawMessage, large bool) json.RawMessage {
+	var rows [][]any
+	if err := json.Unmarshal(raw, &rows); err != nil {
+		return raw
+	}
+	out := make([]any, 0, len(rows))
+	for _, row := range rows {
+		if len(row) >= 1 {
+			kind, _ := row[0].(string)
+			if kind == "r" {
+				key := ""
+				if len(row) > 1 {
+					key = fmt.Sprint(row[1])
+				}
+				read := []int64{}
+				if large {
+					read = make([]int64, 40<<10)
+					for i := range read {
+						read[i] = int64(i)
+					}
+				}
+				out = append(out, []any{"r", key, read})
+				continue
+			}
+		}
+		out = append(out, row)
+	}
+	body, _ := json.Marshal(out)
+	return body
+}
+
+func pipeHelperConfig(t *testing.T, mode string, extra map[string]string) PipeConfig {
+	t.Helper()
+	env := map[string]string{
+		"GO_WANT_PIPE_HELPER": "1",
+		"GO_PIPE_HELPER_MODE": mode,
+	}
+	for k, v := range extra {
+		env[k] = v
+	}
+	return PipeConfig{
+		Cmd:          []string{os.Args[0], "-test.run=TestPipeHelperProcess", "-test.count=1"},
+		Env:          env,
+		StartTimeout: 5 * time.Second,
+		OpTimeout:    2 * time.Second,
+		StopGrace:    200 * time.Millisecond,
+		MaxLineBytes: pipeDefaultMaxLineBytes,
+	}
+}
+
+func TestPipeWorkerKVThroughputAndCorrectness(t *testing.T) {
+	pool, err := startPipePool(pipeHelperConfig(t, "kv", nil), 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	pid0 := pool.OSPid(0)
+	if pid0 == 0 {
+		t.Fatal("missing worker pid")
+	}
+	ctx := context.Background()
+	for i := 0; i < 1000; i++ {
+		key := fmt.Sprintf("k%d", i%7)
+		switch i % 4 {
+		case 0:
+			resp, _, err := pool.Call(ctx, 0, PipeRequest{Op: "put", Key: key, Value: fmt.Sprintf("v%d", i)})
+			if err != nil || resp.Status != PipeStatusOK {
+				t.Fatalf("put %d: resp=%+v err=%v", i, resp, err)
+			}
+		case 1:
+			resp, _, err := pool.Call(ctx, 0, PipeRequest{Op: "get", Key: key})
+			if err != nil || resp.Status != PipeStatusOK {
+				t.Fatalf("get %d: resp=%+v err=%v", i, resp, err)
+			}
+		case 2:
+			_, _, err := pool.Call(ctx, 0, PipeRequest{Op: "cas", Key: key, Old: "missing", New: "n"})
+			if err != nil {
+				t.Fatalf("cas %d: %v", i, err)
+			}
+		case 3:
+			resp, _, err := pool.Call(ctx, 0, PipeRequest{Op: "delete", Key: key})
+			if err != nil || resp.Status != PipeStatusOK {
+				t.Fatalf("delete %d: resp=%+v err=%v", i, resp, err)
+			}
+		}
+		if got := pool.OSPid(0); got != pid0 {
+			t.Fatalf("worker pid changed at op %d: %d -> %d", i, pid0, got)
+		}
+	}
+
+	if _, _, err := pool.Call(ctx, 0, PipeRequest{Op: "delete", Key: "absent"}); err != nil {
+		t.Fatal(err)
+	}
+	missing, _, err := pool.Call(ctx, 0, PipeRequest{Op: "get", Key: "absent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing.Found || missing.Value != "" {
+		t.Fatalf("missing get = %+v, want found=false", missing)
+	}
+	if _, _, err := pool.Call(ctx, 0, PipeRequest{Op: "put", Key: "empty", Value: ""}); err != nil {
+		t.Fatal(err)
+	}
+	empty, _, err := pool.Call(ctx, 0, PipeRequest{Op: "get", Key: "empty"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !empty.Found || empty.Value != "" {
+		t.Fatalf("empty get = %+v, want found=true value=\"\"", empty)
+	}
+
+	status, _, absent, _ := pool.kv(ctx, 0, history.OpGet, "absent", "", "", "")
+	if status != history.StatusOK || !absent {
+		t.Fatalf("kv absent = %s absent=%v", status, absent)
+	}
+	status, got, absent, _ := pool.kv(ctx, 0, history.OpGet, "empty", "", "", "")
+	if status != history.StatusOK || absent || got != "" {
+		t.Fatalf("kv empty = %s %q absent=%v", status, got, absent)
+	}
+}
+
+func TestPipeWorkerTimeoutKillsPGIDAndRetiresPID(t *testing.T) {
+	pidFile := t.TempDir() + "/child.pid"
+	cfg := pipeHelperConfig(t, "hang", map[string]string{"GO_PIPE_CHILD_PID_FILE": pidFile})
+	cfg.OpTimeout = 300 * time.Millisecond
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+
+	oldPID := pool.PID(0)
+	ctx, cancel := context.WithTimeout(context.Background(), cfg.OpTimeout)
+	resp, used, err := pool.Call(ctx, 0, PipeRequest{Op: "get", Key: "hang", TimeoutMS: cfg.OpTimeout.Milliseconds()})
+	cancel()
+	if err == nil || !strings.Contains(err.Error(), ErrWorkerReset.Error()) {
+		t.Fatalf("hang err=%v resp=%+v", err, resp)
+	}
+	if resp.Status != PipeStatusInfo {
+		t.Fatalf("status %s, want info", resp.Status)
+	}
+	if used != oldPID {
+		t.Fatalf("used pid %d, want old %d", used, oldPID)
+	}
+	if pool.PID(0) == oldPID {
+		t.Fatalf("jepsen pid did not retire: %d", oldPID)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var childPID int
+	for time.Now().Before(deadline) {
+		b, rerr := os.ReadFile(pidFile)
+		if rerr == nil {
+			childPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+			if childPID > 0 {
+				break
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if childPID == 0 {
+		t.Fatal("grandchild pid not reported")
+	}
+	dead := false
+	for time.Now().Before(deadline) {
+		if err := syscall.Kill(childPID, 0); err == syscall.ESRCH {
+			dead = true
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !dead {
+		t.Fatalf("grandchild %d still alive", childPID)
+	}
+
+	ok, _, err := pool.Call(context.Background(), 0, PipeRequest{Op: "put", Key: "after", Value: "1"})
+	if err != nil || ok.Status != PipeStatusOK {
+		t.Fatalf("respawn put: resp=%+v err=%v", ok, err)
+	}
+}
+
+func TestPipeWorkerMalformedJSONAndIDMismatch(t *testing.T) {
+	cfg := pipeHelperConfig(t, "badjson", nil)
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, _, err := pool.Call(context.Background(), 0, PipeRequest{Op: "get", Key: "badjson"})
+	if err == nil || !strings.Contains(err.Error(), ErrWorkerReset.Error()) {
+		t.Fatalf("badjson err=%v resp=%+v", err, resp)
+	}
+	if resp.Status != PipeStatusInfo {
+		t.Fatalf("status %s", resp.Status)
+	}
+	if !strings.Contains(resp.Error, "pipe-helper-diag") && !strings.Contains(err.Error(), "pipe-helper-diag") {
+		t.Fatalf("missing stderr diagnostics: resp=%+v err=%v", resp, err)
+	}
+	ok, _, err := pool.Call(context.Background(), 0, PipeRequest{Op: "put", Key: "a", Value: "1"})
+	if err != nil || ok.Status != PipeStatusOK {
+		t.Fatalf("respawn after badjson: %+v %v", ok, err)
+	}
+	_ = pool.Close()
+
+	cfg = pipeHelperConfig(t, "idmismatch", nil)
+	pool, err = startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	old := pool.PID(0)
+	resp, used, err := pool.Call(context.Background(), 0, PipeRequest{Op: "get", Key: "mismatch"})
+	if err == nil || !strings.Contains(err.Error(), ErrWorkerReset.Error()) {
+		t.Fatalf("mismatch err=%v resp=%+v", err, resp)
+	}
+	if !strings.Contains(resp.Error, "pipe-helper-diag") && !strings.Contains(err.Error(), "pipe-helper-diag") {
+		t.Fatalf("missing stderr diagnostics: resp=%+v err=%v", resp, err)
+	}
+	if used != old || pool.PID(0) == old {
+		t.Fatalf("pid not retired: used=%d old=%d now=%d", used, old, pool.PID(0))
+	}
+	ok, _, err = pool.Call(context.Background(), 0, PipeRequest{Op: "put", Key: "b", Value: "2"})
+	if err != nil || ok.Status != PipeStatusOK {
+		t.Fatalf("respawn after mismatch: %+v %v", ok, err)
+	}
+}
+
+func TestPipeWorkerLargeListAppendPayload(t *testing.T) {
+	cfg := pipeHelperConfig(t, "largetxn", nil)
+	pool, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	invoke := []elle.MicroOp{{Kind: elle.MicroRead, Key: "k0"}, {Kind: elle.MicroAppend, Key: "k0", Append: 1}}
+	completed, status, _ := pool.txn(context.Background(), 0, "127.0.0.1:1", invoke)
+	if status != elle.OpOk {
+		t.Fatalf("large txn status %s", status)
+	}
+	if len(completed) != 2 || len(completed[0].Read) < 1000 {
+		t.Fatalf("large txn read len %d", len(completed[0].Read))
+	}
+	raw, _ := encodeElleMops(completed)
+	if len(raw) < 128<<10 {
+		t.Fatalf("large txn payload %d bytes, want > 128KiB", len(raw))
+	}
+	_ = pool.Close()
+
+	cfg = pipeHelperConfig(t, "toolong", nil)
+	cfg.MaxLineBytes = 128
+	pool, err = startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	_, status, _ = pool.txn(context.Background(), 0, "", invoke)
+	if status != elle.OpInfo {
+		t.Fatalf("oversize status %s, want info", status)
+	}
+}
+
+func TestPipeWorkerCrashLoopCircuitBreaker(t *testing.T) {
+	cfg := pipeHelperConfig(t, "crashinit", nil)
+	cfg.StartTimeout = time.Second
+	start := time.Now()
+	_, err := startPipePool(cfg, 1, []string{"127.0.0.1:1"})
+	if err == nil {
+		t.Fatal("expected crash loop")
+	}
+	if !strings.Contains(err.Error(), "worker_crash_loop") {
+		t.Fatalf("err %v, want worker_crash_loop", err)
+	}
+	if !strings.Contains(err.Error(), "pipe-helper-crashinit") && !strings.Contains(err.Error(), "pipe-helper-diag") {
+		t.Fatalf("err %v, want stderr snippet", err)
+	}
+	if time.Since(start) > 8*time.Second {
+		t.Fatalf("crash loop hung for %s", time.Since(start))
+	}
+}
+
+func TestPipeDriverConcurrentRace(t *testing.T) {
+	cfg := pipeHelperConfig(t, "race", nil)
+	cfg.OpTimeout = 400 * time.Millisecond
+	pool, err := startPipePool(cfg, 8, []string{"127.0.0.1:1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errCh := make(chan error, 8)
+	for slot := 0; slot < 8; slot++ {
+		wg.Add(1)
+		go func(slot int) {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				key := fmt.Sprintf("s%d-%d", slot, i%5)
+				var req PipeRequest
+				switch {
+				case i%37 == 0:
+					req = PipeRequest{Op: "get", Key: "slow"}
+				case i%53 == 0:
+					req = PipeRequest{Op: "get", Key: "crash"}
+				default:
+					req = PipeRequest{Op: "put", Key: key, Value: strconv.Itoa(i)}
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), cfg.OpTimeout)
+				resp, _, err := pool.Call(ctx, slot, req)
+				cancel()
+				if err != nil && !strings.Contains(err.Error(), ErrWorkerReset.Error()) && !strings.Contains(err.Error(), "worker_crash_loop") {
+					errCh <- fmt.Errorf("slot %d op %d: %v resp=%+v", slot, i, err, resp)
+					return
+				}
+			}
+		}(slot)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	pids := make([]int, 8)
+	for i := 0; i < 8; i++ {
+		pids[i] = pool.OSPid(i)
+	}
+	if err := pool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i, pid := range pids {
+		if pid == 0 {
+			continue
+		}
+		if err := syscall.Kill(pid, 0); err != syscall.ESRCH {
+			t.Fatalf("slot %d pid %d still alive after Close: %v", i, pid, err)
+		}
+	}
+}
+
+func TestPipeConfigValidation(t *testing.T) {
+	head := `name: pipe-fixture
+topology: {nodes: 1}
+nemesis: {duration: 1s, interval: 1s, actions: [{type: heal_all}]}
+`
+	validKV := head + `
+workload:
+  driver: pipe_kv
+  workers: 2
+  rate: 5
+  cmd: ["${dir}/worker", "${binary}"]
+  env: {BIN: "${binary}", ROOT: "${dir}"}
+  start_timeout: 3s
+  stop_grace: 250ms
+  max_line_bytes: 2048
+`
+	a, err := LoadYAMLTarget(writeYAML(t, validKV))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := a.cfg.Workload
+	if w.Driver != "pipe_kv" || w.Workers != 2 || w.timeout != 2*time.Second || w.startTimeout != 3*time.Second || w.stopGrace != 250*time.Millisecond || w.maxLineBytes != 2048 {
+		t.Fatalf("pipe_kv loaded %+v timeout=%s start=%s grace=%s max=%d", w, w.timeout, w.startTimeout, w.stopGrace, w.maxLineBytes)
+	}
+	vars := map[string]string{"dir": "/tmp/trial", "binary": "/opt/db"}
+	gotCmd := expandPipeCmd(w.Cmd, vars)
+	if strings.Join(gotCmd, " ") != "/tmp/trial/worker /opt/db" {
+		t.Fatalf("cmd expansion %v", gotCmd)
+	}
+	gotEnv := expandPipeEnv(w.Env, vars)
+	if gotEnv["BIN"] != "/opt/db" || gotEnv["ROOT"] != "/tmp/trial" {
+		t.Fatalf("env expansion %v", gotEnv)
+	}
+
+	validOp := head + `
+workload:
+  driver: pipe_op
+  cmd: ["${binary}"]
+check:
+  list_append:
+    txns: 4
+    min_ok_txns: 0
+`
+	a, err = LoadYAMLTarget(writeYAML(t, validOp))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.cfg.Workload.Driver != "pipe_op" || a.cfg.Workload.timeout != 2*time.Second || a.cfg.Workload.maxLineBytes != pipeDefaultMaxLineBytes {
+		t.Fatalf("pipe_op loaded %+v", a.cfg.Workload)
+	}
+	if !a.listAppendEnabled() {
+		t.Fatal("pipe_op list_append should be enabled without endpoint")
+	}
+
+	rejects := []struct{ body, want string }{
+		{head + "workload: {driver: pipe_kv}\n", "workload.cmd is required"},
+		{head + "workload: {driver: pipe_op, cmd: [\"/bin/true\"], start_timeout: 0s}\n", "start_timeout"},
+		{head + "workload: {driver: pipe_kv, cmd: [\"/bin/true\"], stop_grace: -1s}\n", "stop_grace"},
+		{head + "workload: {driver: pipe_kv, cmd: [\"/bin/true\"], max_line_bytes: -1}\n", "max_line_bytes"},
+		{head + "workload: {driver: exec_op, exec: {command: [/bin/true]}, start_timeout: 1s}\n", "start_timeout requires pipe_kv or pipe_op"},
+		{head + "workload: {driver: http_kv, targets: loopback, get: {url: /k}, stop_grace: 1s}\n", "stop_grace requires pipe_kv or pipe_op"},
+	}
+	for _, tc := range rejects {
+		if _, err := LoadYAMLTarget(writeYAML(t, tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("load %q err=%v want %q", tc.body, err, tc.want)
+		}
+	}
+}
+
+func TestPipeReadBoundedLine(t *testing.T) {
+	r := bufio.NewReader(strings.NewReader("hello\nworld\n"))
+	got, err := readBoundedLine(r, 16)
+	if err != nil || string(got) != "hello" {
+		t.Fatalf("got %q err=%v", got, err)
+	}
+	long := strings.Repeat("a", 100) + "\n"
+	r = bufio.NewReaderSize(strings.NewReader(long), 16)
+	if _, err := readBoundedLine(r, 32); err != ErrLineTooLong {
+		t.Fatalf("err=%v, want ErrLineTooLong", err)
+	}
+}

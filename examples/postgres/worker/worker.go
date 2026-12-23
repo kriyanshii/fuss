@@ -177,6 +177,16 @@ func (w *Worker) Close() {
 	}
 }
 
+// InitSchema connects, creates list_state if needed, and closes cleanly.
+func (w *Worker) InitSchema() error {
+	addr := w.resolveAddr("")
+	if err := w.ensureConn(addr, w.cfg.DialTimeout); err != nil {
+		return err
+	}
+	defer w.Close()
+	return w.ensureSchema(time.Now().Add(w.cfg.DialTimeout))
+}
+
 // Ping connects, runs SELECT 1, and closes cleanly.
 func (w *Worker) Ping() error {
 	addr := w.resolveAddr("")

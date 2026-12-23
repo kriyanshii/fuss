@@ -1461,3 +1461,89 @@ func TestAckLogAndVerifyAcksDurability(t *testing.T) {
 		t.Fatalf("unexpected lost-write stderr: %s", lostOut)
 	}
 }
+
+func TestInitSchemaCreatesListState(t *testing.T) {
+	srv := newMockPGServer(t, authCleartext, "immudb", "immudb", "defaultdb")
+	bin := getWorkerBin(t)
+	cmd := exec.Command(bin,
+		"-dialect", "immudb",
+		"-host", "127.0.0.1",
+		"-port", strconv.Itoa(srv.Port()),
+		"-dial-timeout", "2s",
+		"-init-schema",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("init-schema failed: %v\n%s", err, out)
+	}
+	_, logs := srv.SnapshotLogs()
+	var sqls []string
+	for _, l := range logs {
+		sqls = append(sqls, l.sql)
+	}
+	joined := strings.Join(sqls, "\n")
+	want := "CREATE TABLE IF NOT EXISTS list_state (k INTEGER NOT NULL, vals VARCHAR(65535) NOT NULL, PRIMARY KEY (k))"
+	if !strings.Contains(joined, want) {
+		t.Fatalf("init-schema did not create list_state; SQL:\n%s", joined)
+	}
+}
+
+func TestImmudbCrashfsRunCommandOmitsUnexpandedTemplates(t *testing.T) {
+	raw, err := os.ReadFile("scenario_immudb_crashfs.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := runCommandArgv(string(raw), "verify_durability_mid_run")
+	if len(cmd) == 0 {
+		t.Fatal("scenario_immudb_crashfs.yaml: missing verify_durability_mid_run cmd")
+	}
+	joined := strings.Join(cmd, " ")
+	if strings.Contains(joined, "${dir}") || strings.Contains(joined, "${client_port}") {
+		t.Fatalf("run_command cmd still contains unexpanded templates: %v", cmd)
+	}
+	if !strings.Contains(joined, "-allow-empty-acks") {
+		t.Fatalf("mid-run probe must pass -allow-empty-acks, got %v", cmd)
+	}
+
+	script := exec.Command("/bin/sh", "scripts/verify-immudb-acks.sh", "5432", "${dir}/acked_appends.txt", "examples/postgres/bin/pgworker")
+	out, err := script.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected unexpanded placeholder rejection, got success: %s", out)
+	}
+	if !strings.Contains(string(out), "unexpanded placeholder") {
+		t.Fatalf("unexpected placeholder error: %s", out)
+	}
+}
+
+func runCommandArgv(yamlText, name string) []string {
+	lines := strings.Split(yamlText, "\n")
+	inAction := false
+	inCmd := false
+	var cmd []string
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "- type:") {
+			inAction = false
+			inCmd = false
+		}
+		if trim == "name: "+name {
+			inAction = true
+			continue
+		}
+		if !inAction {
+			continue
+		}
+		if trim == "cmd:" {
+			inCmd = true
+			continue
+		}
+		if inCmd {
+			if strings.HasPrefix(trim, "- ") {
+				cmd = append(cmd, strings.Trim(strings.TrimPrefix(trim, "- "), `"'`))
+				continue
+			}
+			break
+		}
+	}
+	return cmd
+}

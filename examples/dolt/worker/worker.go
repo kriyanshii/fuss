@@ -167,10 +167,26 @@ func (w *Worker) Close() {
 	}
 }
 
+// InitSchema connects, creates fuss_dolt and list_state if needed, and closes cleanly.
+func (w *Worker) InitSchema() error {
+	addr := w.resolveAddr("")
+	if err := w.ensureConn(addr, w.cfg.DialTimeout); err != nil {
+		return err
+	}
+	defer w.Close()
+	return nil
+}
+
 // Ping connects, runs SELECT 1, and closes cleanly.
 func (w *Worker) Ping() error {
+	return w.pingDatabase(w.cfg.Database)
+}
+
+// pingDatabase connects with the given schema name (empty skips handshake DB)
+// and runs SELECT 1.
+func (w *Worker) pingDatabase(database string) error {
 	addr := w.resolveAddr("")
-	conn, err := DialMySQL(addr, w.cfg.User, w.cfg.Password, w.cfg.Database, w.cfg.DialTimeout)
+	conn, err := DialMySQL(addr, w.cfg.User, w.cfg.Password, database, w.cfg.DialTimeout)
 	if err != nil {
 		return err
 	}
@@ -196,7 +212,7 @@ func (w *Worker) resolveAddr(target string) string {
 	return net.JoinHostPort(host, "3306")
 }
 
-func (w *Worker) ensureConn(addr string, timeout time.Duration, configureSession bool) error {
+func (w *Worker) ensureConn(addr string, timeout time.Duration) error {
 	if w.conn != nil && w.connAddr == addr {
 		return nil
 	}
@@ -206,38 +222,19 @@ func (w *Worker) ensureConn(addr string, timeout time.Duration, configureSession
 	}
 	deadline := time.Now().Add(timeout)
 
-	db := w.cfg.dbName()
-	conn, err := DialMySQL(addr, w.cfg.User, w.cfg.Password, db, timeout)
-	if err != nil && isUnknownDatabaseError(err) {
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			return err
-		}
-		conn, err = DialMySQL(addr, w.cfg.User, w.cfg.Password, "", rem)
-		if err != nil {
-			return err
-		}
-		if _, qerr := conn.Query(w.cfg.createDBStatement(), deadline); qerr != nil && !isConcurrentDDLError(qerr) {
-			_ = conn.Close()
-			return qerr
-		}
-		if _, qerr := conn.Query(w.cfg.useDBStatement(), deadline); qerr != nil {
-			_ = conn.Close()
-			return qerr
-		}
-	} else if err != nil {
+	// Handshake without a schema so a power_cut rollback of fuss_dolt cannot
+	// fail reconnect with ERROR 1049 before CREATE DATABASE runs.
+	conn, err := DialMySQL(addr, w.cfg.User, w.cfg.Password, "", timeout)
+	if err != nil {
 		return err
-	}
-
-	if configureSession {
-		if _, qerr := conn.Query(w.cfg.setIsolationStatement(), deadline); qerr != nil {
-			_ = conn.Close()
-			return fmt.Errorf("set isolation: %w", qerr)
-		}
 	}
 
 	w.conn = conn
 	w.connAddr = addr
+	if err := w.ensureSchemaAndIsolation(deadline); err != nil {
+		w.Close()
+		return err
+	}
 	return nil
 }
 
@@ -258,7 +255,7 @@ func (w *Worker) ensureConnWithBackoff(addr string, deadline time.Time) error {
 			}
 			return errors.New("mysql dial: deadline exceeded")
 		}
-		err := w.ensureConn(addr, rem, true)
+		err := w.ensureConn(addr, rem)
 		if err == nil {
 			return nil
 		}
@@ -409,7 +406,7 @@ func (w *Worker) handleInit(req PipeRequest) PipeResponse {
 		timeout = time.Duration(req.TimeoutMS) * time.Millisecond
 	}
 	deadline := time.Now().Add(timeout)
-	if err := w.ensureConn(addr, timeout, false); err != nil {
+	if err := w.ensureConn(addr, timeout); err != nil {
 		fmt.Fprintf(os.Stderr, "doltworker init connect (%s): %v\n", addr, err)
 		return PipeResponse{ID: req.ID, Status: "fail", Error: err.Error()}
 	}
@@ -463,6 +460,9 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 	}
 
 	if _, err := w.conn.Query("BEGIN", deadline); err != nil {
+		if isMissingAcknowledgedSchema(err) {
+			return infoResp(err)
+		}
 		if _, isMySQL := asMySQLError(err); isMySQL {
 			w.rollbackBestEffort(deadline)
 			return PipeResponse{ID: req.ID, Status: "fail", Error: err.Error()}
@@ -477,6 +477,9 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 			sql := fmt.Sprintf("SELECT vals FROM list_state WHERE k = %d", mop.sqlKey)
 			qres, err := w.conn.Query(sql, deadline)
 			if err != nil {
+				if isMissingAcknowledgedSchema(err) {
+					return infoResp(err)
+				}
 				if _, isMySQL := asMySQLError(err); isMySQL {
 					w.rollbackBestEffort(deadline)
 					return PipeResponse{ID: req.ID, Status: "fail", Error: err.Error()}
@@ -496,6 +499,9 @@ func (w *Worker) handleTxn(req PipeRequest) PipeResponse {
 				mop.sqlKey, mop.appendVal,
 			)
 			if _, err := w.conn.Query(sql, deadline); err != nil {
+				if isMissingAcknowledgedSchema(err) {
+					return infoResp(err)
+				}
 				if _, isMySQL := asMySQLError(err); isMySQL {
 					w.rollbackBestEffort(deadline)
 					return PipeResponse{ID: req.ID, Status: "fail", Error: err.Error()}
@@ -554,7 +560,7 @@ func (w *Worker) reconnectAfterError(addr string, deadline time.Time) {
 	if budget > 150*time.Millisecond {
 		budget = 150 * time.Millisecond
 	}
-	_ = w.ensureConn(addr, budget, true)
+	_ = w.ensureConn(addr, budget)
 }
 
 func parseValsList(raw string) ([]int64, error) {
@@ -620,7 +626,7 @@ func (w *Worker) VerifyAcks(ackPath string, allowEmpty bool) (string, error) {
 	raw, err := os.ReadFile(ackPath)
 	if err != nil {
 		if os.IsNotExist(err) && allowEmpty {
-			if err := w.Ping(); err != nil {
+			if err := w.pingDatabase(""); err != nil {
 				return "", err
 			}
 			return "OK acks=0 keys=0", nil
@@ -659,7 +665,7 @@ func (w *Worker) VerifyAcks(ackPath string, allowEmpty bool) (string, error) {
 	}
 	if totalAcks == 0 {
 		if allowEmpty {
-			if err := w.Ping(); err != nil {
+			if err := w.pingDatabase(""); err != nil {
 				return "", err
 			}
 			return "OK acks=0 keys=0", nil
@@ -674,7 +680,7 @@ func (w *Worker) VerifyAcks(ackPath string, allowEmpty bool) (string, error) {
 	sort.Slice(keys, func(i, j int) bool { return keys[i] < keys[j] })
 
 	addr := w.resolveAddr("")
-	conn, err := DialMySQL(addr, w.cfg.User, w.cfg.Password, w.cfg.dbName(), w.cfg.DialTimeout)
+	conn, err := DialMySQL(addr, w.cfg.User, w.cfg.Password, "", w.cfg.DialTimeout)
 	if err != nil {
 		return "", err
 	}
@@ -682,8 +688,17 @@ func (w *Worker) VerifyAcks(ackPath string, allowEmpty bool) (string, error) {
 
 	h := sha256.New()
 	deadline := time.Now().Add(w.cfg.DialTimeout)
+	if _, err := conn.Query(w.cfg.useDBStatement(), deadline); err != nil {
+		if isMissingAcknowledgedSchema(err) {
+			return "", fmt.Errorf("missing acknowledged data: %w", err)
+		}
+		return "", fmt.Errorf("verify USE %s: %w", w.cfg.dbName(), err)
+	}
 	qres, err := conn.Query("SELECT k, vals FROM list_state", deadline)
 	if err != nil {
+		if isMissingAcknowledgedSchema(err) {
+			return "", fmt.Errorf("missing acknowledged data: %w", err)
+		}
 		return "", fmt.Errorf("verify query list_state: %w", err)
 	}
 	gotByKey := make(map[int64][]int64, len(qres.Rows))

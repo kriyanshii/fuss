@@ -13,6 +13,8 @@ import (
 
 type runFlags struct {
 	ping           bool
+	initSchema     bool
+	syncTree       string
 	verifyAcks     string
 	allowEmptyAcks bool
 }
@@ -34,6 +36,8 @@ func parseFlags(args []string) (Config, runFlags, error) {
 	fs.BoolVar(&cfg.RangeProbe, "range-probe", false, "Execute SELECT COUNT(*) FROM list_state WHERE k BETWEEN k-1 AND k+1 before each read in the same transaction")
 	fs.StringVar(&cfg.AckLog, "ack-log", "", "Optional path (outside data_dir) to append committed '<k> <v>' pairs for post-heal durability verification")
 	fs.BoolVar(&rf.ping, "ping", false, "Connect, execute SELECT 1, print OK, and exit")
+	fs.BoolVar(&rf.initSchema, "init-schema", false, "Connect, create list_state if needed, close cleanly, and exit")
+	fs.StringVar(&rf.syncTree, "sync-tree", "", "Recursively fsync files and directories under this path and exit")
 	fs.StringVar(&rf.verifyAcks, "verify-acks", "", "Verify every committed '<k> <v>' pair in this ack log exists in list_state and print a deterministic digest")
 	fs.BoolVar(&rf.allowEmptyAcks, "allow-empty-acks", false, "Allow missing or empty ack log when running -verify-acks mid-workload")
 
@@ -62,6 +66,22 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println("OK")
+		return
+	}
+
+	if rf.initSchema {
+		if err := w.InitSchema(); err != nil {
+			fmt.Fprintf(os.Stderr, "pgworker init-schema: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if rf.syncTree != "" {
+		if err := syncTree(rf.syncTree); err != nil {
+			fmt.Fprintf(os.Stderr, "pgworker sync-tree: %v\n", err)
+			os.Exit(1)
+		}
 		return
 	}
 

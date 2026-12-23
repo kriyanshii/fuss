@@ -8,6 +8,8 @@
 name: immudb-pgsql-crashfs
 binary:
   default: immudb
+env:
+  FUSS_BOOTSTRAP_SYNC: "1"
 topology:
   nodes: 1
   crash_fs: true
@@ -28,6 +30,7 @@ topology:
       - examples/postgres/scripts/ready-immudb.sh
       - "5432"
       - examples/postgres/bin/pgworker
+      - "${data_dir}"
     contains: "OK"
     timeout: 60s
   stop_grace: 5s
@@ -60,7 +63,6 @@ nemesis:
         - /bin/sh
         - examples/postgres/scripts/verify-immudb-acks.sh
         - "5432"
-        - "${dir}/acked_appends.txt"
         - examples/postgres/bin/pgworker
         - -allow-empty-acks
       expect_exit: [0]

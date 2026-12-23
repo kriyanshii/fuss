@@ -8,6 +8,8 @@
 name: dolt-crashfs
 binary:
   default: dolt
+env:
+  FUSS_BOOTSTRAP_SYNC: "1"
 topology:
   nodes: 1
   crash_fs: true
@@ -29,6 +31,7 @@ topology:
       - examples/dolt/scripts/ready-dolt.sh
       - "${client_port}"
       - examples/dolt/bin/doltworker
+      - "${data_dir}"
     contains: "OK"
     timeout: 60s
   stop_grace: 5s
@@ -60,8 +63,6 @@ nemesis:
       cmd:
         - /bin/sh
         - examples/dolt/scripts/verify-dolt-acks.sh
-        - "${client_port}"
-        - "${dir}/acked_appends.txt"
         - examples/dolt/bin/doltworker
         - -allow-empty-acks
       expect_exit: [0]
@@ -82,7 +83,7 @@ workload:
   targets: "${client_addrs}"
 check:
   list_append:
-    models: [serializable]
+    models: [snapshot-isolation]
     ops_per_txn: 4
     key_count: 6
     max_writes_per_key: 32

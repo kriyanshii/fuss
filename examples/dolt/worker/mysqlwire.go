@@ -90,15 +90,41 @@ func isConflictError(err error) bool {
 // isUnknownDatabaseError reports MySQL error 1049 (ER_BAD_DB_ERROR) or Dolt's
 // equivalent "database not found" error during handshake.
 func isUnknownDatabaseError(err error) bool {
-	mErr, ok := asMySQLError(err)
-	if !ok {
+	if err == nil {
 		return false
 	}
-	if mErr.Code == 1049 {
-		return true
+	mErr, ok := asMySQLError(err)
+	if ok {
+		if mErr.Code == 1049 {
+			return true
+		}
+		low := strings.ToLower(mErr.Message)
+		return strings.Contains(low, "unknown database") || strings.Contains(low, "database not found")
 	}
-	low := strings.ToLower(mErr.Message)
+	low := strings.ToLower(err.Error())
 	return strings.Contains(low, "unknown database") || strings.Contains(low, "database not found")
+}
+
+// isMissingTableError reports MySQL error 1146 (ER_NO_SUCH_TABLE) or a
+// "table ... doesn't exist" / "does not exist" message.
+func isMissingTableError(err error) bool {
+	if err == nil {
+		return false
+	}
+	mErr, ok := asMySQLError(err)
+	msg := err.Error()
+	if ok {
+		if mErr.Code == 1146 {
+			return true
+		}
+		msg = mErr.Message
+	}
+	low := strings.ToLower(msg)
+	return strings.Contains(low, "doesn't exist") || strings.Contains(low, "does not exist")
+}
+
+func isMissingAcknowledgedSchema(err error) bool {
+	return isUnknownDatabaseError(err) || isMissingTableError(err)
 }
 
 // isConcurrentDDLError reports benign races when multiple workers execute

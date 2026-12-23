@@ -23,11 +23,11 @@ End-to-end validation of Fuss's persistent NDJSON `pipe_op` driver and `pkg/elle
   - [`scenario_pg_faults.yaml`](scenario_pg_faults.yaml): Cross-platform (macOS & Linux) PostgreSQL 17 `SERIALIZABLE` scenario combining `pause_node` (`SIGSTOP`/`SIGCONT`) and `kill_node` (`SIGKILL` + WAL crash recovery restart).
   - [`scenario_immudb_faults.yaml`](scenario_immudb_faults.yaml): Cross-platform (macOS & Linux) `immudb --pgsql-server=true` scenario combining `pause_node` and `kill_node` + restart.
   - [`scenario_pg_crashfs.yaml`](scenario_pg_crashfs.yaml): Linux `/dev/fuse` `crashfs` (`write_through`) scenario for PostgreSQL 17 combining unsynced-write rollback (`power_cut`), torn multi-sector writes (`torn_writes: true`, `sector_size: 4096`), and `kill_node` + restart.
-  - [`scenario_immudb_crashfs.yaml`](scenario_immudb_crashfs.yaml): Linux `/dev/fuse` `crashfs` (`write_through`) scenario for `immudb --pgsql-server=true` combining `power_cut` (unsynced rollback + `torn_writes: true`, `sector_size: 4096`), `kill_node` + restart, mid-run `run_command` (`expect_exit: [0]`), and post-heal `check.convergence` verifying every acknowledged append survives in `list_state`.
+  - [`scenario_immudb_crashfs.yaml`](scenario_immudb_crashfs.yaml): Linux `/dev/fuse` `crashfs` (`write_through`) scenario for `immudb --pgsql-server=true` combining `power_cut` (unsynced rollback + `torn_writes: true`, `sector_size: 4096`), `kill_node` + restart, mid-run `run_command` (`expect_exit: [0]`), and post-heal `check.convergence` verifying every acknowledged append survives in `list_state`. Sets `FUSS_BOOTSTRAP_SYNC=1` so the first ready probe creates `list_state` and recursively fsyncs the data directory before warmup.
 - Restart-safe lifecycle scripts:
   - [`scripts/start-postgres.sh`](scripts/start-postgres.sh): Runs `initdb` only when `${data_dir}/PG_VERSION` is absent, then `exec`s `postgres` directly on existing `PGDATA` so `kill_node` and `power_cut` restarts exercise WAL recovery with zero orphaned processes.
   - [`scripts/start-immudb.sh`](scripts/start-immudb.sh): Reuses `${data_dir}` across restarts and `exec`s `immudb --synced=true --pgsql-server=true` directly.
-  - [`scripts/ready-postgres.sh`](scripts/ready-postgres.sh) & [`scripts/ready-immudb.sh`](scripts/ready-immudb.sh): Readiness probes via `pgworker -ping`.
+  - [`scripts/ready-postgres.sh`](scripts/ready-postgres.sh) & [`scripts/ready-immudb.sh`](scripts/ready-immudb.sh): Readiness probes via `pgworker -ping`. When `FUSS_BOOTSTRAP_SYNC=1`, `ready-immudb.sh` also takes `${data_dir}`, creates `list_state` on the first successful ready, recursively fsyncs files then directories, and writes a marker in the trial directory (parent of `${data_dir}`) so post-cut ready does not re-sync recovery writes.
 
 ## Verified Live Results
 
@@ -40,6 +40,18 @@ Recorded directly from Fuss `-json` output on macOS (`darwin/arm64`) against unm
 | `immudb 1.12.3` | [`scenario_immudb.yaml`](scenario_immudb.yaml) | `--pgsql-server=true`, `-dialect immudb -port 5432` | 3 | `3/3 PASS` | `248` (`80 / 82 / 86`) | `0` | `models: [serializable]`, `CyclesFound=0`, `valid=true` |
 | `immudb 1.12.3` | [`scenario_immudb_empty_key.yaml`](scenario_immudb_empty_key.yaml) | `--pgsql-server=true`, uninitialized-key skew (`key_count: 3`, `ops_per_txn: 3`, 12 workers, `pause_node` jitter) | 3 | `3/3 PASS` | `1,114` (`362 / 374 / 378`) | `0` | `302` keys rotated/seed, `all_nodes_ready: 3/3`, `CyclesFound=0` |
 | `immudb 1.12.3` | [`scenario_immudb_range_read.yaml`](scenario_immudb_range_read.yaml) | `--pgsql-server=true`, `-range-probe` (`key_count: 5`, `BETWEEN k-1 AND k+1`, `pause_node` jitter) | 3 | `3/3 PASS` | `383` (`124 / 126 / 133`) | `0` | `102–103` keys/seed, `all_nodes_ready: 3/3`, `CyclesFound=0` |
+
+### Linux `/dev/fuse` `crashfs` (`power_cut` + `torn_writes` + `kill_node`)
+
+Recorded from Fuss `-json` in a non-root Linux container (`--device /dev/fuse --cap-add SYS_ADMIN`, `TMPDIR=/var/tmp/fuss-crashfs`) against unmodified PostgreSQL 17.12 and `immudb 1.12.3 --synced=true --pgsql-server=true`. Seeds 1–3, `-n 3`, `-strict-exit`.
+
+| Target | Scenario | Seeds | Verdict (`-json`) | Acks | Exit | Notes |
+| --- | --- | ---: | --- | --- | ---: | --- |
+| PostgreSQL 17.12 | [`scenario_pg_crashfs.yaml`](scenario_pg_crashfs.yaml) | 3 | `3/3 PASS` | `1,133` (`370 / 387 / 376`) | `0` | `all_nodes_ready` `3/3`, `fault_action_fired_power_cut` `3/3`, `fault_action_fired_kill_node` `3/3` |
+| `immudb 1.12.3` | [`scenario_immudb_crashfs.yaml`](scenario_immudb_crashfs.yaml) without bootstrap sync | 3 | `3/3 CONVERGENCE TIMEOUT` | mid-run `landed` `0` | `1` | `label` `before-start`; seed 1 shrunk from 4 faults to one `power_cut` (`dropped_files=8`, `dropped_dir_ops=14`); shrunk replay `10/10 CONVERGENCE TIMEOUT` |
+| `immudb 1.12.3` | [`scenario_immudb_crashfs.yaml`](scenario_immudb_crashfs.yaml) (`FUSS_BOOTSTRAP_SYNC=1`) | 3 | `3/3 PASS` | `1,344` (`450 / 431 / 463`) | `0` | `convergence.status` `converged`; mid-run `landed` `1/1`, `1/1`, `2/2`; `all_nodes_ready` `3/3`, `power_cut` `3/3`, `kill_node` `1/3` |
+
+Without bootstrap sync, restart re-initialized an empty immudb directory after the cut. With `FUSS_BOOTSTRAP_SYNC=1`, the first ready probe fsyncs the initial directory entries before faults, and acknowledged appends survive `power_cut`.
 
 ## Build the Worker
 
@@ -238,7 +250,7 @@ go run . -replay-bundle /tmp/immudb-crashfs-failed/seed-1 -target /usr/local/bin
 
 ## Hermetic Tests
 
-The wire protocol, authentication modes (`Ok`, cleartext, MD5, `SCRAM-SHA-256`), dialect DDL, empty-list `[]` vs `null` (`info`) encoding, `40001`/`40P01` no-retry aborts, `-range-probe` `BETWEEN` SQL emission, `-ack-log` / `-verify-acks` durability verification, `kill_node`/`pause_node` drop & stall recovery, and `LoadYAMLTarget` validation of all nine scenario configs are tested hermetically with zero external databases required:
+The wire protocol, authentication modes (`Ok`, cleartext, MD5, `SCRAM-SHA-256`), dialect DDL, empty-list `[]` vs `null` (`info`) encoding, `40001`/`40P01` no-retry aborts, `-range-probe` `BETWEEN` SQL emission, `-ack-log` / `-verify-acks` durability verification, `-init-schema` / `-sync-tree` bootstrap, `kill_node`/`pause_node` drop & stall recovery, and `LoadYAMLTarget` validation of all nine scenario configs are tested hermetically with zero external databases required:
 
 ```sh
 go test -race -count=1 ./examples/postgres/...

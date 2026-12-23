@@ -46,6 +46,7 @@ type mockMySQLServer struct {
 	conns       int
 	activeConns map[net.Conn]struct{}
 	dbs         map[string]bool
+	tableExists bool
 	logs        []mockQueryLog
 	store       map[int64][]int64
 	faults      []queryFault
@@ -71,6 +72,7 @@ func newMockMySQLServer(t *testing.T, user, pass string, authSwitch, requireCrea
 		requireCreateDB: requireCreateDB,
 		activeConns:     make(map[net.Conn]struct{}),
 		dbs:             dbs,
+		tableExists:     !requireCreateDB,
 		store:           make(map[int64][]int64),
 	}
 	s.wg.Add(1)
@@ -94,6 +96,27 @@ func (s *mockMySQLServer) Close() {
 	}
 	s.mu.Unlock()
 	s.wg.Wait()
+}
+
+func (s *mockMySQLServer) wipeSchemaAndDropConns() {
+	s.mu.Lock()
+	delete(s.dbs, "fuss_dolt")
+	s.tableExists = false
+	s.store = make(map[int64][]int64)
+	conns := make([]net.Conn, 0, len(s.activeConns))
+	for c := range s.activeConns {
+		conns = append(conns, c)
+	}
+	s.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+}
+
+func (s *mockMySQLServer) schemaReady() (dbOK, tableOK bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dbs["fuss_dolt"], s.tableExists
 }
 
 func (s *mockMySQLServer) AddFault(f queryFault) {
@@ -278,6 +301,16 @@ func (s *mockMySQLServer) serveConn(conn net.Conn, connID int) {
 					_ = writeMockOK(w, cseq+1, 0, 0)
 				}
 			case strings.HasPrefix(upper, "CREATE TABLE "):
+				s.mu.Lock()
+				dbOK := s.dbs["fuss_dolt"]
+				if dbOK {
+					s.tableExists = true
+				}
+				s.mu.Unlock()
+				if !dbOK {
+					_ = writeMockERR(w, cseq+1, 1046, "3D000", "No database selected")
+					continue
+				}
 				_ = writeMockOK(w, cseq+1, 0, 0)
 			case strings.HasPrefix(upper, "SET SESSION TRANSACTION ISOLATION LEVEL "):
 				sessionIso = strings.TrimSpace(upper[len("SET SESSION TRANSACTION ISOLATION LEVEL "):])
@@ -304,6 +337,13 @@ func (s *mockMySQLServer) serveConn(conn net.Conn, connID int) {
 				inTx = false
 				_ = writeMockOK(w, cseq+1, 0, 0)
 			case upper == "SELECT K, VALS FROM LIST_STATE":
+				if dbOK, tableOK := s.schemaReady(); !dbOK {
+					_ = writeMockERR(w, cseq+1, 1049, "42000", "database not found: fuss_dolt")
+					continue
+				} else if !tableOK {
+					_ = writeMockERR(w, cseq+1, 1146, "42S02", "table list_state doesn't exist")
+					continue
+				}
 				s.mu.Lock()
 				snap := make(map[int64][]int64, len(s.store))
 				for k, vals := range s.store {
@@ -319,6 +359,13 @@ func (s *mockMySQLServer) serveConn(conn net.Conn, connID int) {
 				}
 				_ = writeMockTwoColResultset(w, cseq+1, "k", "vals", rows)
 			case strings.HasPrefix(upper, "SELECT VALS FROM LIST_STATE WHERE K = "):
+				if dbOK, tableOK := s.schemaReady(); !dbOK {
+					_ = writeMockERR(w, cseq+1, 1049, "42000", "database not found: fuss_dolt")
+					continue
+				} else if !tableOK {
+					_ = writeMockERR(w, cseq+1, 1146, "42S02", "table list_state doesn't exist")
+					continue
+				}
 				k, ok := parseSelectKey(sql)
 				if !ok {
 					_ = writeMockERR(w, cseq+1, 1064, "42000", "bad select: "+sql)
@@ -339,6 +386,13 @@ func (s *mockMySQLServer) serveConn(conn net.Conn, connID int) {
 					_ = writeMockSingleColResultset(w, cseq+1, "vals", nil)
 				}
 			case strings.HasPrefix(upper, "INSERT INTO LIST_STATE (K, VALS) VALUES ("):
+				if dbOK, tableOK := s.schemaReady(); !dbOK {
+					_ = writeMockERR(w, cseq+1, 1049, "42000", "database not found: fuss_dolt")
+					continue
+				} else if !tableOK {
+					_ = writeMockERR(w, cseq+1, 1146, "42S02", "table list_state doesn't exist")
+					continue
+				}
 				k, v, ok := parseUpsertKV(sql)
 				if !ok {
 					_ = writeMockERR(w, cseq+1, 1064, "42000", "bad upsert: "+sql)
@@ -1099,4 +1153,162 @@ func TestScenariosLoadViaFussYAMLValidator(t *testing.T) {
 			t.Fatalf("expected LoadYAMLTarget error for invalid YAML, got:\n%s", string(out))
 		}
 	})
+}
+
+func TestDoltCrashfsRunCommandOmitsUnexpandedTemplates(t *testing.T) {
+	raw, err := os.ReadFile("scenario_dolt_crashfs.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "models: [snapshot-isolation]") {
+		t.Fatal("scenario_dolt_crashfs.yaml must check snapshot-isolation")
+	}
+	cmd := runCommandArgv(text, "verify_durability_mid_run")
+	if len(cmd) == 0 {
+		t.Fatal("scenario_dolt_crashfs.yaml: missing verify_durability_mid_run cmd")
+	}
+	joined := strings.Join(cmd, " ")
+	if strings.Contains(joined, "${dir}") || strings.Contains(joined, "${client_port}") {
+		t.Fatalf("run_command cmd still contains unexpanded templates: %v", cmd)
+	}
+	if !strings.Contains(joined, "-allow-empty-acks") {
+		t.Fatalf("mid-run probe must pass -allow-empty-acks, got %v", cmd)
+	}
+
+	script := exec.Command("/bin/sh", "scripts/verify-dolt-acks.sh", "${client_port}", "${dir}/acked_appends.txt", "examples/dolt/bin/doltworker")
+	out, err := script.CombinedOutput()
+	if err == nil {
+		t.Fatalf("expected unexpanded placeholder rejection, got success: %s", out)
+	}
+	if !strings.Contains(string(out), "unexpanded placeholder") {
+		t.Fatalf("unexpected placeholder error: %s", out)
+	}
+}
+
+func TestPowerCutSchemaLossReturnsInfoAndRecreates(t *testing.T) {
+	srv := newMockMySQLServer(t, "root", "", false, true)
+	w := startWorkerProc(t, "-isolation", "SERIALIZABLE")
+
+	initResp := w.call(t, fmt.Sprintf(`{"id":0,"op":"init","worker_id":0,"addrs":[%q]}`, srv.Addr()))
+	if initResp.Status != "ok" || initResp.Protocol != 1 {
+		t.Fatalf("init failed: %+v (stderr=%s)", initResp, w.stderr.String())
+	}
+
+	okResp := w.call(t, fmt.Sprintf(`{"id":1,"op":"txn","target":%q,"mops":[["append","k0",1],["r","k0",null]],"timeout_ms":2000}`, srv.Addr()))
+	if okResp.Status != "ok" {
+		t.Fatalf("pre-cut txn failed: %+v (stderr=%s)", okResp, w.stderr.String())
+	}
+
+	srv.wipeSchemaAndDropConns()
+
+	infoResp := w.call(t, fmt.Sprintf(`{"id":2,"op":"txn","target":%q,"mops":[["r","k0",null],["append","k0",2]],"timeout_ms":2000}`, srv.Addr()))
+	if infoResp.Status != "info" {
+		t.Fatalf("post-cut txn status = %q, want info (resp=%+v stderr=%s)", infoResp.Status, infoResp, w.stderr.String())
+	}
+	if !strings.Contains(string(infoResp.Mops), `["r","k0",null]`) {
+		t.Fatalf("post-cut txn mops = %s, want null reads", infoResp.Mops)
+	}
+
+	dbOK, tableOK := srv.schemaReady()
+	if !dbOK || !tableOK {
+		_, logs := srv.SnapshotLogs()
+		t.Fatalf("reconnect did not recreate fuss_dolt/list_state: db=%v table=%v logs=%v stderr=%s", dbOK, tableOK, logs, w.stderr.String())
+	}
+
+	retry := w.call(t, fmt.Sprintf(`{"id":3,"op":"txn","target":%q,"mops":[["append","k0",3],["r","k0",null]],"timeout_ms":2000}`, srv.Addr()))
+	if retry.Status != "ok" {
+		t.Fatalf("post-recreate txn failed: %+v (stderr=%s)", retry, w.stderr.String())
+	}
+	if string(retry.Mops) != `[["append","k0",3],["r","k0",[3]]]` {
+		t.Fatalf("post-recreate txn mops = %s", retry.Mops)
+	}
+
+	shut := w.call(t, `{"id":4,"op":"shutdown"}`)
+	if shut.Status != "ok" {
+		t.Fatalf("shutdown after schema loss: %+v (stderr=%s)", shut, w.stderr.String())
+	}
+}
+
+func TestInitSchemaCreatesFussDoltAndListState(t *testing.T) {
+	srv := newMockMySQLServer(t, "root", "", false, true)
+	bin := getWorkerBin(t)
+	cmd := exec.Command(bin,
+		"-host", "127.0.0.1",
+		"-port", strconv.Itoa(srv.Port()),
+		"-user", "root",
+		"-password", "",
+		"-database", "fuss_dolt",
+		"-dial-timeout", "2s",
+		"-init-schema",
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("init-schema failed: %v\n%s", err, out)
+	}
+	dbOK, tableOK := srv.schemaReady()
+	if !dbOK || !tableOK {
+		_, logs := srv.SnapshotLogs()
+		t.Fatalf("init-schema did not create fuss_dolt/list_state: db=%v table=%v logs=%v", dbOK, tableOK, logs)
+	}
+}
+
+func TestVerifyAcksMissingFussDolt(t *testing.T) {
+	srv := newMockMySQLServer(t, "root", "", false, true)
+	bin := getWorkerBin(t)
+	ackPath := filepath.Join(t.TempDir(), "acked_appends.txt")
+
+	emptyCmd := exec.Command(bin, "-port", strconv.Itoa(srv.Port()), "-database", "fuss_dolt", "-verify-acks", ackPath, "-allow-empty-acks")
+	emptyOut, err := emptyCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("allow-empty-acks should pass before fuss_dolt exists: %v\n%s", err, emptyOut)
+	}
+	if strings.TrimSpace(string(emptyOut)) != "OK acks=0 keys=0" {
+		t.Fatalf("unexpected empty-ack digest: %q", emptyOut)
+	}
+
+	if err := os.WriteFile(ackPath, []byte("0 11\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lostCmd := exec.Command(bin, "-port", strconv.Itoa(srv.Port()), "-database", "fuss_dolt", "-verify-acks", ackPath)
+	lostOut, err := lostCmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("verify-acks passed with acks on disk and missing fuss_dolt: %s", lostOut)
+	}
+	if !strings.Contains(string(lostOut), "missing acknowledged data") {
+		t.Fatalf("expected missing acknowledged data error, got: %s", lostOut)
+	}
+}
+
+func runCommandArgv(yamlText, name string) []string {
+	lines := strings.Split(yamlText, "\n")
+	inAction := false
+	inCmd := false
+	var cmd []string
+	for _, line := range lines {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "- type:") {
+			inAction = false
+			inCmd = false
+		}
+		if trim == "name: "+name {
+			inAction = true
+			continue
+		}
+		if !inAction {
+			continue
+		}
+		if trim == "cmd:" {
+			inCmd = true
+			continue
+		}
+		if inCmd {
+			if strings.HasPrefix(trim, "- ") {
+				cmd = append(cmd, strings.Trim(strings.TrimPrefix(trim, "- "), `"'`))
+				continue
+			}
+			break
+		}
+	}
+	return cmd
 }

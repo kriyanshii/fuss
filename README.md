@@ -20,7 +20,7 @@ Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fu
 
 ## Trophy case
 
-The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. These five rows are the landing-page subset. Every catch, including Liftbridge, IceFireDB, VersityGW, immudb, netsy, Dagu admission rollback, Dolt, and the NATS reproductions, is in [`docs/trophy-case.md`](docs/trophy-case.md).
+The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. These six rows are the landing-page subset. Every catch, including Liftbridge, IceFireDB, VersityGW, immudb, netsy, Dagu admission rollback, Dolt, SeaweedFS, and the NATS reproductions, is in [`docs/trophy-case.md`](docs/trophy-case.md).
 
 | Target | What it showed |
 | --- | --- |
@@ -29,6 +29,7 @@ The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com
 | [Dagu v2.30.1](https://github.com/dagucloud/dagu) (`a072ca33`), [dagu#5168](https://github.com/dagucloud/dagu/issues/5168), fixed in [PR #5172](https://github.com/dagucloud/dagu/pull/5172) | Missing parent-directory `fsync` on new run, attempt, and queue directories drops acknowledged DAG runs on `power_cut` (`LOST_RUN`, 27 of 55 acked runs missing on seed-1 control). Fixed in `93590623`: 10/10 `-replay-bundle` `PASS` on both scenarios. Scenarios: [`dagu-powercut-warm.yaml`](examples/dagu/dagu-powercut-warm.yaml), [`dagu-powercut.yaml`](examples/dagu/dagu-powercut.yaml). |
 | [Dkron](https://github.com/dkron-io/dkron), [dkron#2131](https://github.com/dkron-io/dkron/issues/2131), fix [PR #2132](https://github.com/dkron-io/dkron/pull/2132) | When a 3-node Raft leader running a `concurrency: forbid` job is `SIGSTOP`'d (`pause_node`) long enough to lose leadership and then resumed, `ExecutionDone` dials an empty leader address (`server_addr=`) and returns a non-retryable error. The execution stays unfinished for 4 hours (`DefaultStaleExecutionThreshold`) while `GET /v1/jobs/<name>` still reports `status=success`. |
 | [Dolt v2.8.6](https://github.com/dolthub/dolt) | `dolt sql-server` accepts `SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE` for MySQL client compatibility and reports `@@transaction_isolation=SERIALIZABLE`, while executing `REPEATABLE READ` / Snapshot Isolation. Under the one-row-per-key `list_state` schema, `models: [snapshot-isolation]` is `3/3 PASS` (`349` acks). `models: [serializable]` surfaces pure `G2-item` write skew (`3/3 ISOLATION VIOLATION`, `12` cycles/seed). Scenario: [`scenario_dolt_serializable.yaml`](examples/dolt/scenario_dolt_serializable.yaml). Harness: [`examples/dolt`](examples/dolt). |
+| [SeaweedFS](https://github.com/seaweedfs/seaweedfs) `4.55` ([`examples/seaweedfs/seaweedfs-3filer.yaml`](examples/seaweedfs/seaweedfs-3filer.yaml)) | `UNAVAILABLE` during the 5s quiet window after `SIGKILL` + restart of leader `node_0` (shrunk to 1 `kill_node` fault, reproduced **10/10**). Surviving masters keep advertising the killed leader while returning `raft.Server: Not current leader` (~10.4s from leader EOF to the next `becomes leader`) and filers stall in `WaitUntilConnected`. Post-election `meta_aggregator` converges identically across all 3 filers. Status: unfiled; reproduced `10/10` locally. |
 
 Full table, planted-bug control, and example-run notes: [`docs/trophy-case.md`](docs/trophy-case.md). Runnable scenarios: [`examples/`](examples/). Seeds, ack counts, and the rest of the matrix are in [`docs/benchmarks.md`](docs/benchmarks.md).
 
@@ -232,6 +233,7 @@ Optional scenarios live under [`examples/`](examples/). The skill's examples-by-
 
 - [`examples/postgres`](examples/postgres): pure-stdlib PostgreSQL v3 `pipe_op` worker with `SCRAM-SHA-256`, PostgreSQL 17.12 `REPEATABLE READ` vs `SERIALIZABLE` calibration, and `immudb 1.12.3 --pgsql-server` probes.
 - [`examples/dolt`](examples/dolt): pure-stdlib MySQL v10 `pipe_op` worker for Dolt v2.8.6 `SERIALIZABLE` list-append checks.
+- [`examples/seaweedfs`](examples/seaweedfs): [`seaweedfs.yaml`](examples/seaweedfs/seaweedfs.yaml) runs one filer on node 0. [`seaweedfs-3filer.yaml`](examples/seaweedfs/seaweedfs-3filer.yaml) runs 3-master, 3-volume, 3-filer `meta_aggregator` convergence under `kill_node` of `node_0`, `pause_node`, and `isolate_client`.
 
 Fuss is also a skill for Claude Code, Cursor, Codex, and Gemini CLI. The skill runs this same loop. People pick the promise and approve the check. Verdicts come from Fuss.
 

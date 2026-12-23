@@ -1,0 +1,150 @@
+# Three weed server processes. Each runs master, volume, and filer.
+# Filers keep local leveldb2 metadata and replicate through meta_aggregator.
+# peers.via_proxy stays off: weed -master.port is bind and advertise.
+# Client pipe_kv traffic uses all three filer HTTP proxies.
+# kill_node includes node_0. Not run in CI.
+name: seaweedfs-3filer
+binary:
+  default: weed
+  extra: ["./examples/seaweedfs/weed"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [master, master_grpc, volume, volume_grpc, filer_grpc]
+  start:
+    - /bin/sh
+    - examples/seaweedfs/scripts/start-3filer.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_master}"
+    - "${port_master_grpc}"
+    - "${port_volume}"
+    - "${port_volume_grpc}"
+    - "${port_filer_grpc}"
+    - "${client_port}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/seaweedfs/scripts/ready-3filer.sh
+      - "${i}"
+      - "${dir}"
+      - "${port_master}"
+      - "${client_port}"
+    contains: READY
+    timeout: 30s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 5s
+  actions:
+    - type: isolate_client
+      target: "0"
+      mode: blackhole
+      weight: 2
+    - type: isolate_client
+      target: "1"
+      mode: blackhole
+      weight: 2
+    - type: isolate_client
+      target: "2"
+      mode: reset
+      weight: 2
+    - type: kill_node
+      target: "0"
+      restart_delay: 2s
+      weight: 2
+    - type: kill_node
+      target: "1"
+      restart_delay: 2s
+      weight: 1
+    - type: kill_node
+      target: "2"
+      restart_delay: 2s
+      weight: 1
+    - type: pause_node
+      target: "0"
+      pause_duration: 2s
+      weight: 1
+    - type: pause_node
+      target: "1"
+      pause_duration: 2s
+      weight: 1
+    - type: pause_node
+      target: "2"
+      pause_duration: 2s
+      weight: 1
+    - type: run_command
+      name: verify_convergence_mid_run
+      target: "0"
+      cmd:
+        - /bin/sh
+        - examples/seaweedfs/scripts/verify-convergence.sh
+        - -allow-empty-acks
+      expect_exit: [0]
+      on_error: record
+      timeout: 10s
+      weight: 1
+    - type: heal_all
+      weight: 2
+workload:
+  driver: pipe_kv
+  cmd:
+    - examples/seaweedfs/bin/seaweedworker
+    - -ack-log
+    - "${dir}/acked_kv.txt"
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 2000ms
+  start_timeout: 10s
+  targets: "${client_addrs}"
+  put:
+    method: PUT
+    url: "http://${target}/kv/${key}"
+    headers:
+      Content-Type: text/plain
+    body: "${value}"
+  get:
+    method: GET
+    url: "http://${target}/kv/${key}"
+check:
+  convergence:
+    cmd:
+      - /bin/sh
+      - examples/seaweedfs/scripts/verify-convergence.sh
+      - "${dir}/acked_kv.txt"
+      - "${client_addr_0},${client_addr_1},${client_addr_2}"
+    timeout: 30s
+    poll_interval: 500ms
+    settle_reads: 2
+    normalize: trim
+    on_timeout: fail
+properties:
+  always:
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+    - all_nodes_ready: true
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - info_ops_observed: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: kill_node
+      min_hits: 1
+    - fault_action_fired:
+        action: pause_node
+      min_hits: 1
+    - fault_action_fired:
+        action: isolate_client
+      min_hits: 1

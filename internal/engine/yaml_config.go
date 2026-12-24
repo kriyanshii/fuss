@@ -226,30 +226,31 @@ func (n yamlNemesis) active() bool { return len(n.Actions) > 0 }
 // yamlNemesisAction is one weighted step. target is leader, random, or a node index.
 // cut_link uses from and to (each leader, random, or a node index) instead of target.
 type yamlNemesisAction struct {
-	Type          string   `yaml:"type"`
-	Target        string   `yaml:"target"`
-	Scope         string   `yaml:"scope"`
-	From          string   `yaml:"from"`
-	To            string   `yaml:"to"`
-	NodeFile      string   `yaml:"node_file"`
-	Mode          string   `yaml:"mode"`
-	Direction     string   `yaml:"direction"`
-	Flow          string   `yaml:"flow"`
-	Latency       string   `yaml:"latency"`
-	Jitter        string   `yaml:"jitter"`
-	DropRate      float64  `yaml:"drop_rate"`
-	Weight        int      `yaml:"weight"`
-	RestartDelay  string   `yaml:"restart_delay"`
-	PauseDuration string   `yaml:"pause_duration"`
-	TornWrites    bool     `yaml:"torn_writes"`
-	SectorSize    int      `yaml:"sector_size"`
-	Name          string   `yaml:"name"`
-	Cmd           []string `yaml:"cmd"`
-	HealCmd       []string `yaml:"heal_cmd"`
-	Duration      string   `yaml:"duration"`
-	Timeout       string   `yaml:"timeout"`
-	OnError       string   `yaml:"on_error"`
-	ExpectExit    []int    `yaml:"expect_exit"`
+	Type          string           `yaml:"type"`
+	Target        string           `yaml:"target"`
+	Scope         string           `yaml:"scope"`
+	From          string           `yaml:"from"`
+	To            string           `yaml:"to"`
+	NodeFile      string           `yaml:"node_file"`
+	Mode          string           `yaml:"mode"`
+	Direction     string           `yaml:"direction"`
+	Flow          string           `yaml:"flow"`
+	Latency       string           `yaml:"latency"`
+	Jitter        string           `yaml:"jitter"`
+	DropRate      float64          `yaml:"drop_rate"`
+	Weight        int              `yaml:"weight"`
+	RestartDelay  string           `yaml:"restart_delay"`
+	PauseDuration string           `yaml:"pause_duration"`
+	TornWrites    bool             `yaml:"torn_writes"`
+	SectorSize    int              `yaml:"sector_size"`
+	Name          string           `yaml:"name"`
+	Cmd           []string         `yaml:"cmd"`
+	HealCmd       []string         `yaml:"heal_cmd"`
+	Duration      string           `yaml:"duration"`
+	Timeout       string           `yaml:"timeout"`
+	OnError       string           `yaml:"on_error"`
+	ExpectExit    []int            `yaml:"expect_exit"`
+	Corrupt       *yamlCorruptSpec `yaml:"corrupt,omitempty"`
 
 	latency      time.Duration
 	jitter       time.Duration
@@ -356,6 +357,7 @@ type yamlWorkload struct {
 	Workers             int               `yaml:"workers"`
 	Rate                float64           `yaml:"rate"`
 	Keyspace            int               `yaml:"keyspace"`
+	MaxInFlightPerKey   int               `yaml:"max_in_flight_per_key"`
 	Timeout             string            `yaml:"timeout"`
 	Targets             string            `yaml:"targets"`
 	InfoOnErrorContains []string          `yaml:"info_on_error_contains"`
@@ -485,6 +487,7 @@ type yamlCheck struct {
 	AllNodesReady *yamlFlag            `yaml:"all_nodes_ready"`
 	Convergence   *yamlConvergence     `yaml:"convergence"`
 	ListAppend    *yamlListAppend      `yaml:"list_append"`
+	VerifyAcks    *yamlFlag            `yaml:"verify_acks"`
 	timeout       time.Duration
 }
 
@@ -823,6 +826,9 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	if err := validateWorkload(path, &cfg); err != nil {
 		return nil, err
 	}
+	if err := validateVerifyAcks(path, &cfg); err != nil {
+		return nil, err
+	}
 	if err := cfg.Check.Eventually.validate(path, "check"); err != nil {
 		return nil, err
 	}
@@ -837,6 +843,50 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 		return nil, err
 	}
 	return &YAMLAdapter{path: path, cfg: cfg, knownBugs: bugs}, nil
+}
+
+func validateVerifyAcks(path string, cfg *yamlTarget) error {
+	if cfg == nil || !cfg.Check.VerifyAcks.enabled() {
+		return nil
+	}
+	if err := verifyAcksKVReady(cfg); err != nil {
+		return fmt.Errorf("target-config %s: %w", path, err)
+	}
+	return nil
+}
+
+// verifyAcksKVReady reports whether verify_acks can run a single-key get.
+// pipe_op, bank, list_append, and probe-only targets must fail here so a
+// missing reader cannot become PASS.
+func verifyAcksKVReady(cfg *yamlTarget) error {
+	if cfg == nil {
+		return fmt.Errorf("check.verify_acks requires a KV driver with get read-back")
+	}
+	if cfg.Check.ListAppend != nil && cfg.Check.ListAppend.configured() {
+		return fmt.Errorf("check.verify_acks does not apply to list_append; use pkg/elle for those histories")
+	}
+	w := cfg.Workload
+	switch w.Driver {
+	case "http_kv":
+		if strings.TrimSpace(w.Get.URL) == "" {
+			return fmt.Errorf("check.verify_acks needs workload.get")
+		}
+	case "resp_kv", "pipe_kv":
+	case "exec_op":
+		if w.isBank() {
+			return fmt.Errorf("check.verify_acks does not apply to exec_op bank mode")
+		}
+		if len(w.Exec.Get) == 0 && len(w.Exec.Command) == 0 {
+			return fmt.Errorf("check.verify_acks needs workload.exec.get")
+		}
+	case "pipe_op":
+		return fmt.Errorf("check.verify_acks is not supported for pipe_op; verify acks via FUSS_HISTORY_PATH in check.convergence")
+	case "":
+		return fmt.Errorf("check.verify_acks requires a KV driver with get read-back")
+	default:
+		return fmt.Errorf("check.verify_acks requires a KV driver with get read-back")
+	}
+	return nil
 }
 
 var knownBugNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
@@ -1083,7 +1133,7 @@ func validateNemesis(path string, cfg *yamlTarget) error {
 			return err
 		}
 	}
-	return nil
+	return validateCorruptActions(path, cfg)
 }
 
 func validateProperties(path string, cfg *yamlTarget) error {
@@ -1114,6 +1164,9 @@ func validateProperties(path string, cfg *yamlTarget) error {
 		}
 		if prop.AllNodesReady != nil {
 			return fmt.Errorf("target-config %s: properties.always %q: all_nodes_ready belongs under properties.eventually", path, prop.Name)
+		}
+		if prop.VerifyAcks != nil {
+			return fmt.Errorf("target-config %s: properties.always %q: verify_acks belongs under check", path, prop.Name)
 		}
 		if !prop.hasAlwaysChecker() {
 			return fmt.Errorf("target-config %s: properties.always %q needs porcupine, set, bank, or a rule check", path, prop.Name)
@@ -1348,6 +1401,9 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.Type == "power_cut" && !cfg.Topology.CrashFS {
 		return fmt.Errorf("target-config %s: power_cut requires topology.crash_fs: true", path)
 	}
+	if a.Corrupt != nil && a.Type != "kill_node" {
+		return fmt.Errorf("target-config %s: corrupt is only valid on kill_node", path)
+	}
 	if a.TornWrites && a.Type != "power_cut" {
 		return fmt.Errorf("target-config %s: torn_writes is only valid on power_cut", path)
 	}
@@ -1432,6 +1488,11 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.Type == "kill_node" || a.Type == "power_cut" {
 		if a.restartDelay, err = optionalNemesisDuration(path, "restart_delay", a.RestartDelay); err != nil {
 			return err
+		}
+	}
+	if a.Type == "kill_node" && a.Corrupt != nil {
+		if err := a.Corrupt.validate(); err != nil {
+			return fmt.Errorf("target-config %s: %w", path, err)
 		}
 	}
 	if a.Type == "pause_node" {
@@ -1649,7 +1710,7 @@ func (y *YAMLAdapter) vars(t *BaseTrial, n string) map[string]string {
 }
 
 func expandTemplates(s string, vars map[string]string) string {
-	keys := []string{"run_id", "binary", "home", "addr", "seed", "dir", "key", "n", "i", "id", "role", "port", "data_dir", "peers", "peers_via_proxy", "name", "client_port", "client_proxy", "client_addrs", "object_store_addr", "object_store_url"}
+	keys := []string{"run_id", "binary", "home", "addr", "seed", "dir", "key", "n", "i", "id", "role", "port", "data_dir", "peers", "peers_via_proxy", "name", "client_port", "client_proxy", "client_addrs", "object_store_addr", "object_store_url", "FUSS_HISTORY_PATH"}
 	for _, k := range keys {
 		s = strings.ReplaceAll(s, "${"+k+"}", vars[k])
 	}

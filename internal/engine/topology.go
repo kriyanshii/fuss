@@ -158,6 +158,12 @@ type topologyRuntime struct {
 	procs         *procTracker
 	stopOnce      sync.Once
 	stopErr       error
+	// corruptAtNS is the scheduled fire offset used to seed kill_node
+	// corruption. Replay restores it from event details so ddmin cannot
+	// change the mutation by shifting action slice indices.
+	corruptAtNS  int64
+	corruptAtSet bool
+	corruptGuard *minorityCorruptGuard
 }
 
 func (rt *topologyRuntime) trackProc(cmd *exec.Cmd) {

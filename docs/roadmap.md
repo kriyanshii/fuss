@@ -56,7 +56,7 @@ type FaultProfile struct {
     Mode      LinkMode
     Latency   time.Duration // Base one-way delay
     Jitter    time.Duration // +/- uniform random delay seeded by trial RNG
-    DropRate  float64       // [0.0, 1.0] probability of discarding one already-read TCP chunk. The socket stays up, so framing desynchronizes. New dials are still accepted.
+    DropRate  float64       // [0.0, 1.0] probability of aborting both relay ends with TCP RST after one already-read TCP chunk. The live stream is never spliced. New dials are still accepted.
     Direction string        // "both", "a_to_b", "b_to_a" (asymmetric partitions)
 }
 ```
@@ -80,7 +80,7 @@ type FaultProfile struct {
 #### Settled proxy semantics
 
 - Each relay reads the live `FaultProfile` under the link mutex on every chunk. `Apply` on an already-open connection takes effect on the next chunk. A delay already in progress is woken, and that chunk is classified again before it is written. `ModeReset` still closes the sockets.
-- `DropRate` discards one already-read TCP chunk and forwards what follows. That removes an arbitrary byte range and desynchronizes framing. New dials are still accepted. This is a framing fault, not a refused connection and not a stall.
+- `DropRate` aborts both relay ends with TCP RST after one already-read TCP chunk. Later bytes are not forwarded on that socket, so the live stream is never spliced. New dials are still accepted. This is a hard link drop, not a refused connection and not a stall.
 - `ModeBlackhole` reads and discards. The sender's `Write` succeeds. The peer blocks until its read deadline. Targets that depend on TCP send-buffer backpressure (`Write` blocking) see no stall. A pause/throttle mode is not part of this proxy.
 
 ### Phase 2: Composable Nemesis Loop in `yaml_target.go`

@@ -848,7 +848,8 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 	if y.listAppendEnabled() {
 		primary = mergeListAppend(primary, y.checkListAppend(t))
 	}
-	return y.finishWithConvergence(t, primary)
+	primary = y.finishWithConvergence(t, primary)
+	return y.finishWithVerifyAcks(t, primary)
 }
 
 func (y *YAMLAdapter) checkNamedPrimary(t *BaseTrial, killed bool, phase string, rt *topologyRuntime) CheckResult {
@@ -1112,6 +1113,9 @@ func (y *YAMLAdapter) withTornSummary(t *BaseTrial, cr CheckResult) CheckResult 
 	return cr
 }
 
+// Frozen: do not extend this legacy YAML data-assertion matcher. New
+// target-specific checks belong in an external worker or convergence probe.
+//
 // countMatchingFiles is filepath.Glob, then optionally keeps only files whose
 // contents match. An empty contains and jsonField counts every glob hit, as
 // before. jsonField is either a dotted path (dagRun.id) or a bare key name
@@ -1153,6 +1157,8 @@ func jsonFieldEquals(b []byte, field, want string) bool {
 	return jsonHasFieldEquals(v, field, want)
 }
 
+// Frozen: do not extend this legacy YAML data-assertion matcher. New
+// target-specific checks belong in an external worker or convergence probe.
 func jsonPathEquals(v any, path []string, want string) bool {
 	cur := v
 	for _, p := range path {
@@ -1189,6 +1195,8 @@ func jsonHasFieldEquals(v any, field, want string) bool {
 	return false
 }
 
+// Frozen: do not extend this legacy YAML data-assertion matcher. New
+// target-specific checks belong in an external worker or convergence probe.
 func matchYAMLRule(ifm map[string]any, vals map[string]any) bool {
 	if len(ifm) == 0 {
 		return false
@@ -1399,6 +1407,8 @@ func (y *YAMLAdapter) WaitBeforeKill(at AdapterTrial, seed int64) (time.Duration
 	return time.Since(start), true, nil
 }
 
+// Frozen: do not extend this legacy YAML data-assertion matcher. New
+// target-specific checks belong in an external worker or convergence probe.
 func waitFileContains(glob, needle string, poll, timeout time.Duration) error {
 	return waitFileContainsContext(context.Background(), glob, needle, poll, timeout)
 }

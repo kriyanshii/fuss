@@ -60,7 +60,7 @@ func TestPorcupineAbsentRead(t *testing.T) {
 func TestFailureWindowCapsOverlappingOperations(t *testing.T) {
 	ops := []OpRecord{{Process: 0, Op: OpGet, Key: "k", Value: "never written", CallNS: 10, ReturnNS: 20, Status: StatusOK}}
 	for i := 1; i <= 8; i++ {
-		ops = append(ops, OpRecord{Process: i, Op: OpGet, Key: "k", CallNS: 11, ReturnNS: 21, Status: StatusInfo})
+		ops = append(ops, OpRecord{Process: i, Op: OpGet, Key: "k", Value: "never written", CallNS: 11, ReturnNS: 21, Status: StatusOK})
 	}
 	report := CheckPorcupine(ops, 0)
 	window, ok := report.FailureWindow(ops)

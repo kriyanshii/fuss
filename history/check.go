@@ -136,16 +136,10 @@ func CheckPorcupine(ops []OpRecord, timeout time.Duration) PorcupineReport {
 	if ok == 0 {
 		return PorcupineReport{Kind: PorcupineEmpty}
 	}
-	pop := porcupineOps(ops)
+	versioned := historyVersioned(ops)
+	pop := porcupineOps(ops, versioned)
 	if len(pop) == 0 {
 		return PorcupineReport{Kind: PorcupineEmpty}
-	}
-	versioned := false
-	for _, op := range ops {
-		if op.Op == OpVCas || op.Version != nil {
-			versioned = true
-			break
-		}
 	}
 	model := kvModel(versioned)
 	res, info := porcupine.CheckOperationsVerbose(model, pop, timeout)
@@ -176,12 +170,21 @@ type timedOp struct {
 	ret  int64
 }
 
-func porcupineOps(ops []OpRecord) []porcupine.Operation {
-	out, _ := expandPorcupine(ops)
+func historyVersioned(ops []OpRecord) bool {
+	for _, op := range ops {
+		if op.Op == OpVCas || op.Version != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func porcupineOps(ops []OpRecord, versioned bool) []porcupine.Operation {
+	out, _ := expandPorcupine(ops, versioned)
 	return out
 }
 
-func expandPorcupine(ops []OpRecord) ([]porcupine.Operation, []timedOp) {
+func expandPorcupine(ops []OpRecord, versioned bool) ([]porcupine.Operation, []timedOp) {
 	var end int64
 	for _, op := range ops {
 		if op.CallNS > end {
@@ -189,6 +192,21 @@ func expandPorcupine(ops []OpRecord) ([]porcupine.Operation, []timedOp) {
 		}
 		if op.ReturnNS > end {
 			end = op.ReturnNS
+		}
+	}
+	hasCAS := make(map[string]bool)
+	observedGetVals := make(map[string]map[string]struct{})
+	for _, op := range ops {
+		if op.Op == OpCas || op.Op == OpVCas {
+			hasCAS[op.Key] = true
+		}
+		if op.Status == StatusOK && op.Op == OpGet {
+			vals := observedGetVals[op.Key]
+			if vals == nil {
+				vals = make(map[string]struct{})
+				observedGetVals[op.Key] = vals
+			}
+			vals[op.Value] = struct{}{}
 		}
 	}
 	out := make([]porcupine.Operation, 0, len(ops))
@@ -199,6 +217,14 @@ func expandPorcupine(ops []OpRecord) ([]porcupine.Operation, []timedOp) {
 		}
 		if op.Op == OpTransfer || op.Op == OpReadAll {
 			continue
+		}
+		if op.Status == StatusInfo && op.Op == OpGet {
+			continue
+		}
+		if op.Status == StatusInfo && op.Op == OpPut && !versioned && !hasCAS[op.Key] {
+			if _, seen := observedGetVals[op.Key][op.Value]; !seen {
+				continue
+			}
 		}
 		ret := op.ReturnNS
 		unknown := op.Status == StatusInfo
@@ -675,7 +701,7 @@ func (p PorcupineReport) FailureWindow(ops []OpRecord) (FailureWindow, bool) {
 	if p.Kind != PorcupineIllegal {
 		return FailureWindow{}, false
 	}
-	_, kept := expandPorcupine(ops)
+	_, kept := expandPorcupine(ops, historyVersioned(ops))
 	keys, groups := groupTimed(kept)
 	partials := p.info.PartialLinearizations()
 	if len(keys) == 0 || len(partials) == 0 {

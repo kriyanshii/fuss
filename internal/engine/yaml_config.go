@@ -356,6 +356,7 @@ type yamlWorkload struct {
 	Workers             int               `yaml:"workers"`
 	Rate                float64           `yaml:"rate"`
 	Keyspace            int               `yaml:"keyspace"`
+	MaxInFlightPerKey   int               `yaml:"max_in_flight_per_key"`
 	Timeout             string            `yaml:"timeout"`
 	Targets             string            `yaml:"targets"`
 	InfoOnErrorContains []string          `yaml:"info_on_error_contains"`

@@ -1,6 +1,7 @@
 package history
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -302,6 +303,102 @@ func TestCheckFinalValues(t *testing.T) {
 	if kind, _ := CheckFinalValues(amnesia, nil); kind != "unknown" {
 		t.Fatalf("missing read-back: %s", kind)
 	}
+}
+
+func TestExpandPorcupineValueSupportPruning(t *testing.T) {
+	ver := func(n int64) *int64 { return &n }
+
+	t.Run("drops StatusInfo OpGet unconditionally", func(t *testing.T) {
+		ops := []OpRecord{
+			{Key: "k1", Op: OpPut, Value: "v1", Status: StatusOK, CallNS: 10, ReturnNS: 20},
+			{Key: "k1", Op: OpGet, Status: StatusInfo, CallNS: 25, ReturnNS: 30},
+		}
+		for _, versioned := range []bool{false, true} {
+			expanded, _ := expandPorcupine(ops, versioned)
+			if len(expanded) != 1 {
+				t.Fatalf("versioned=%v: got %d ops, want 1 (StatusInfo OpGet dropped)", versioned, len(expanded))
+			}
+		}
+	})
+
+	t.Run("prunes unobserved StatusInfo puts on unversioned pure PUT/GET keys", func(t *testing.T) {
+		ops := []OpRecord{
+			{Key: "k1", Op: OpPut, Value: "v1", Status: StatusOK, CallNS: 10, ReturnNS: 20},
+			{Key: "k1", Op: OpPut, Value: "v_unseen_1", Status: StatusInfo, CallNS: 25, ReturnNS: 30},
+			{Key: "k1", Op: OpPut, Value: "v_seen", Status: StatusInfo, CallNS: 26, ReturnNS: 31},
+			{Key: "k1", Op: OpGet, Value: "v_seen", Status: StatusOK, CallNS: 40, ReturnNS: 50},
+		}
+		expanded, _ := expandPorcupine(ops, false)
+		if len(expanded) != 3 {
+			t.Fatalf("got %d ops, want 3 (unobserved StatusInfo PUT pruned)", len(expanded))
+		}
+	})
+
+	t.Run("keeps empty-string StatusInfo put when GET observes empty/absent", func(t *testing.T) {
+		ops := []OpRecord{
+			{Key: "k1", Op: OpPut, Value: "v1", Status: StatusOK, CallNS: 10, ReturnNS: 20},
+			{Key: "k1", Op: OpPut, Value: "", Status: StatusInfo, CallNS: 25, ReturnNS: 30},
+			{Key: "k1", Op: OpGet, Value: "", Status: StatusOK, CallNS: 40, ReturnNS: 50},
+		}
+		expanded, _ := expandPorcupine(ops, false)
+		if len(expanded) != 3 {
+			t.Fatalf("got %d ops, want 3 (empty StatusInfo PUT must be kept when GET sees empty)", len(expanded))
+		}
+	})
+
+	t.Run("versioned guard retains unobserved StatusInfo put for version counter bump", func(t *testing.T) {
+		ops := []OpRecord{
+			{Key: "k1", Op: OpPut, Value: "v1", Version: ver(1), Status: StatusOK, CallNS: 10, ReturnNS: 20},
+			{Key: "k1", Op: OpPut, Value: "v_unseen", Status: StatusInfo, CallNS: 25, ReturnNS: 30},
+			{Key: "k1", Op: OpPut, Value: "v3", Version: ver(3), Status: StatusOK, CallNS: 40, ReturnNS: 50},
+			{Key: "k1", Op: OpGet, Value: "v3", Version: ver(3), Status: StatusOK, CallNS: 60, ReturnNS: 70},
+		}
+		expanded, _ := expandPorcupine(ops, true)
+		if len(expanded) != 4 {
+			t.Fatalf("versioned key: got %d ops, want 4 (must NOT prune StatusInfo PUT)", len(expanded))
+		}
+	})
+
+	t.Run("CAS guard retains unobserved StatusInfo put on keys with CAS", func(t *testing.T) {
+		ops := []OpRecord{
+			{Key: "k1", Op: OpPut, Value: "v1", Status: StatusOK, CallNS: 10, ReturnNS: 20},
+			{Key: "k1", Op: OpPut, Value: "v_unseen", Status: StatusInfo, CallNS: 25, ReturnNS: 30},
+			{Key: "k1", Op: OpCas, OldValue: "v1", Value: "v2", Status: StatusOK, CallNS: 40, ReturnNS: 50},
+		}
+		expanded, _ := expandPorcupine(ops, false)
+		if len(expanded) != 3 {
+			t.Fatalf("CAS key: got %d ops, want 3 (must NOT prune StatusInfo PUT)", len(expanded))
+		}
+	})
+
+	t.Run("20 unobserved StatusInfo puts during blackhole collapse without PorcupineTimeout", func(t *testing.T) {
+		ops := []OpRecord{
+			{Key: "k1", Op: OpPut, Value: "v0", Status: StatusOK, CallNS: 10, ReturnNS: 20},
+		}
+		for i := 0; i < 20; i++ {
+			ops = append(ops, OpRecord{
+				Key:      "k1",
+				Op:       OpPut,
+				Value:    fmt.Sprintf("dropped-%d", i),
+				Status:   StatusInfo,
+				CallNS:   int64(30 + i),
+				ReturnNS: int64(100 + i),
+			})
+		}
+		ops = append(ops, OpRecord{
+			Key: "k1", Op: OpGet, Value: "v0", Status: StatusOK, CallNS: 200, ReturnNS: 210,
+		})
+
+		expanded, _ := expandPorcupine(ops, false)
+		if len(expanded) != 2 {
+			t.Fatalf("got %d ops, want 2 after collapsing 20 unobserved StatusInfo writes", len(expanded))
+		}
+
+		res := CheckPorcupine(ops, 2*time.Second)
+		if res.Kind != PorcupinePass {
+			t.Fatalf("expected linearizable PASS, got %+v", res)
+		}
+	})
 }
 
 func TestCheckEventually(t *testing.T) {

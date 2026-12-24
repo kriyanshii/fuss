@@ -92,6 +92,9 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 	if w.Keyspace <= 0 {
 		w.Keyspace = 1
 	}
+	if w.MaxInFlightPerKey < 0 {
+		return fmt.Errorf("target-config %s: workload.max_in_flight_per_key must be >= 0, got %d", path, w.MaxInFlightPerKey)
+	}
 	if w.Rate <= 0 {
 		w.Rate = 10
 	}
@@ -441,6 +444,8 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 	log := history.NewLog(origin)
 	t.Data()["history"] = log
 	t.Data()["workload_targets"] = targets
+	limiter := newKeyLimiter(spec.MaxInFlightPerKey)
+	keys := kvKeyNames(spec.Keyspace)
 	client := &http.Client{Timeout: spec.timeout}
 	ctx, cancel := context.WithCancel(t.Context())
 	if pool != nil {
@@ -485,6 +490,8 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 				rng:      wr,
 				log:      log,
 				keyspace: spec.Keyspace,
+				keys:     keys,
+				limiter:  limiter,
 				ops:      ops,
 				targets:  targets,
 				timeout:  spec.timeout,
@@ -532,6 +539,8 @@ type opRunner struct {
 	rng            *rand.Rand
 	log            *history.Log
 	keyspace       int
+	keys           []string
+	limiter        *keyLimiter
 	ops            []string
 	targets        []string
 	timeout        time.Duration
@@ -589,7 +598,16 @@ func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
 	if forcePut {
 		op = history.OpPut
 	}
-	key := fmt.Sprintf("k%d", w.rng.Intn(w.keyspace))
+	start := w.rng.Intn(w.keyspace)
+	keys := w.keys
+	if len(keys) != w.keyspace {
+		keys = kvKeyNames(w.keyspace)
+	}
+	key, release, acquired := acquireHotKey(ctx, w.limiter, keys, start)
+	if !acquired {
+		return
+	}
+	defer release()
 	value := fmt.Sprintf("v%d-%d", w.process, w.seq)
 	w.seq++
 	target := w.targets[w.rng.Intn(len(w.targets))]

@@ -63,7 +63,7 @@ func mainCLI(args []string) int {
 	fs := flag.NewFlagSet("fuss", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	showVersion := fs.Bool("version", false, "print the build version and exit")
-	adapterName := fs.String("adapter", "", `target adapter: "fake", or examples/<name>/<name>.yaml`)
+	adapterName := fs.String("adapter", "", `target adapter: "fake" (YAML targets use -target-config)`)
 	targetConfig := fs.String("target-config", "", "path to a YAML target config")
 	saveBundle := fs.String("save-bundle", "", "after one seed, write a replay bundle (scenario, revision, checksum, ack, cut, read) to this directory")
 	saveFailedBundle := fs.String("save-failed-bundle", "", "for each non-PASS seed, write a replay bundle under <dir>/seed-<seed>/")
@@ -212,16 +212,6 @@ func mainCLI(args []string) int {
 		return runAdapter(adapter, *target, *seed, *n, *doKill, *control, options)
 	}
 	if *adapterName != "" {
-		exampleYAML := filepath.Join("examples", *adapterName, *adapterName+".yaml")
-		if _, err := os.Stat(exampleYAML); err == nil {
-			adapter, err := LoadYAMLTarget(exampleYAML)
-			if err != nil {
-				fatal(err)
-			}
-			jsonOut = *jsonFlag
-			noteStepScenario(exampleYAML, "sweep", *strictExit, firstNonEmpty(*saveFailedBundle, *saveBundle), "")
-			return runAdapter(adapter, *target, *seed, *n, *doKill, *control, options)
-		}
 		noteStepScenario(*adapterName, "sweep", *strictExit, firstNonEmpty(*saveFailedBundle, *saveBundle), "")
 		return runWithAdapter(*adapterName, *target, *seed, *n, *doKill, *jsonFlag, *control, options)
 	}
@@ -408,7 +398,7 @@ func runWithAdapter(adapterName, targetFlag string, seed int64, n int, doKill, j
 	case "fake":
 		adapter = NewFakeAdapter()
 	default:
-		fatal(fmt.Errorf("unknown adapter %q; supported: fake, or examples/<name>/<name>.yaml", adapterName))
+		fatal(fmt.Errorf("unknown adapter %q; supported: fake (for YAML targets, pass -target-config=examples/<name>/<name>.yaml)", adapterName))
 	}
 
 	if err != nil {
@@ -643,11 +633,13 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 			"type":     "trial",
 			"mode":     adapter.Name(),
 			"seed":     s,
-			"label":    result.phase,
 			"verdict":  result.verdict,
 			"dir":      result.dir,
 			"dir_kept": result.verdict != "PASS",
 			"evidence": ev,
+		}
+		if result.phase != "" {
+			record["label"] = result.phase
 		}
 		if len(result.commands) > 0 {
 			record["commands"] = result.commands
@@ -973,7 +965,7 @@ func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, bi
 		if !fileWaited && !waitTrial(ctx, result.delay) {
 			return nil, ctx.Err()
 		}
-		result.phase = determinePhase(at)
+		result.phase = determinePhase(adapter, at)
 		select {
 		case <-done:
 		default:
@@ -1102,7 +1094,17 @@ func runAdapterTrialContext(ctx context.Context, adapter Adapter, seed int64, bi
 	return result, nil
 }
 
-func determinePhase(at AdapterTrial) string {
+func determinePhase(adapter Adapter, at AdapterTrial) string {
+	// The start/middle/end record scan is the fake adapter's progress log.
+	// YAML targets record acknowledgements instead, so they must not inherit
+	// the fake "before-start" fallback.
+	if adapter != nil && adapter.Name() == "fake" {
+		return fakeRecordPhase(at)
+	}
+	return yamlAckPhase(adapter, at)
+}
+
+func fakeRecordPhase(at AdapterTrial) string {
 	rec := at.RecordContent()
 	runID := at.RunID()
 
@@ -1122,6 +1124,35 @@ func determinePhase(at AdapterTrial) string {
 		return "after-end"
 	}
 	return "in-progress"
+}
+
+func yamlAckPhase(adapter Adapter, at AdapterTrial) string {
+	rec := at.RecordContent()
+	if strings.Contains(rec, "ack ") {
+		return "post-ack"
+	}
+	if yamlAckRecordApplies(adapter) {
+		return "pre-ack"
+	}
+	return ""
+}
+
+func yamlAckRecordApplies(adapter Adapter) bool {
+	y, ok := adapter.(*YAMLAdapter)
+	if !ok || y == nil {
+		return false
+	}
+	if y.cfg.Workload.WaitFirstAck {
+		return true
+	}
+	if strings.TrimSpace(y.cfg.Workload.Ack.Record) != "" {
+		return true
+	}
+	if strings.TrimSpace(y.cfg.Check.ForEach) == "ack" {
+		return true
+	}
+	// The default HTTP PUT loop writes "ack ${key}" even when ack.record is omitted.
+	return strings.TrimSpace(y.cfg.Workload.HTTP.URL) != ""
 }
 
 // correctnessFailure is the auto-shrink predicate. It uses ClassifyTrial so

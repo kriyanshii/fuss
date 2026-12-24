@@ -8,7 +8,7 @@ The landing-page commands are on the [README](../README.md). The existing flag p
 | --- | --- | --- |
 | `-target-config` | | Path to a YAML scenario. |
 | `-target` | | Target binary. Overrides `binary.default`. |
-| `-adapter` | | `fake`, or `examples/<name>/<name>.yaml` when that file exists. |
+| `-adapter` | | `fake`. YAML targets use `-target-config`. |
 | `-seed` | `1` | First seed. The same seed replays the same run. |
 | `-n` | `1` | Number of seeds, starting at `-seed`. |
 | `-jobs` | `1` | Concurrent seeds. Ephemeral ports are reserved per trial. |
@@ -144,10 +144,10 @@ go build -o fuss .
 go build -o toykv ./examples/toykv
 ```
 
-Default toykv returns 200 before the write is on disk. `-adapter=toykv` loads `examples/toykv/toykv.yaml`.
+Default toykv returns 200 before the write is on disk. `-target-config=examples/toykv/toykv.yaml` loads that scenario.
 
 ```bash
-./fuss -adapter=toykv -seed=1 -n=10 -json
+./fuss -target-config=examples/toykv/toykv.yaml -seed=1 -n=10 -json
 ```
 
 Each trial prints `"verdict":"LOST WRITE"` (exit 1). The `lost-write` control must show `"ok":true` first.

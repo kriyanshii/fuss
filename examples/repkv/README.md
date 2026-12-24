@@ -66,8 +66,7 @@ verdict: LOST WRITE
 Exit 0 means the new run showed those three facts, the read named the same key as the acknowledgement, and the verdict matched. The
 target's own exit status for bug mode is 1, because the verdict is LOST WRITE.
 
-`-adapter=repkv` loads `examples/repkv/repkv.yaml`. Prefer `-target-config` so
-the path is explicit.
+Load the scenario with `-target-config=examples/repkv/repkv.yaml`.
 
 ## Client history
 

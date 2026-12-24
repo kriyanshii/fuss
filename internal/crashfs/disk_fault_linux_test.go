@@ -112,6 +112,17 @@ func TestCrashFSOSyncWriteHonorsFsyncFaultAndLeavesPagesDirty(t *testing.T) {
 	if err := f.Close(); err != nil {
 		t.Fatal(err)
 	}
+	parent, err := os.Open(mountDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.Sync(); err != nil {
+		_ = parent.Close()
+		t.Fatal(err)
+	}
+	if err := parent.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	ctrl := mount.DiskFaults()
 	ctrl.Activate(DiskFaultRule{Code: DiskErrEIO, OnFsync: true})
@@ -155,6 +166,33 @@ func TestCrashFSRemountKeepsActiveDiskFault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	path := filepath.Join(mountDir, "keep.wal")
+	if err := os.WriteFile(path, []byte("seed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	parent, err := os.Open(mountDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := parent.Sync(); err != nil {
+		_ = parent.Close()
+		t.Fatal(err)
+	}
+	if err := parent.Close(); err != nil {
+		t.Fatal(err)
+	}
+
 	ctrl := mount.DiskFaults()
 	ctrl.Activate(DiskFaultRule{Code: DiskErrENOSPC, OnWrite: true})
 	if err := mount.Unmount(); err != nil {
@@ -170,16 +208,26 @@ func TestCrashFSRemountKeepsActiveDiskFault(t *testing.T) {
 	if next.DiskFaults() != ctrl {
 		t.Fatal("remount allocated a new DiskFaultController")
 	}
-	path := filepath.Join(mountDir, "keep.wal")
-	if err := os.WriteFile(path, []byte("seed"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.OpenFile(path, os.O_RDWR, 0)
+	f, err = os.OpenFile(path, os.O_WRONLY, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
 	if _, err := f.Write([]byte("blocked")); !errors.Is(err, syscall.ENOSPC) {
+		_ = f.Close()
 		t.Fatalf("write after remount = %v, want ENOSPC", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "seed" {
+		t.Fatalf("keep.wal after faulted write = %q, want seed", got)
+	}
+	ctrl.Clear()
+	if err := os.WriteFile(path, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("WriteFile after Clear = %v", err)
 	}
 }

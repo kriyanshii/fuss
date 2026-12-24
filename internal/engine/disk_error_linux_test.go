@@ -30,6 +30,11 @@ func TestTopologyMountRemountKeepsDiskError(t *testing.T) {
 		}
 	})
 
+	path := filepath.Join(mountDir, "node.wal")
+	if err := os.WriteFile(path, []byte("seed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	ctrl := m.DiskFaults()
 	gen := ctrl.Activate(crashfs.DiskFaultRule{Code: crashfs.DiskErrEIO, OnWrite: true})
 	if err := m.Unmount(); err != nil {
@@ -46,16 +51,19 @@ func TestTopologyMountRemountKeepsDiskError(t *testing.T) {
 		t.Fatalf("generation after remount = %d, want %d", m.DiskFaults().Gen(), gen)
 	}
 
-	path := filepath.Join(mountDir, "node.wal")
-	if err := os.WriteFile(path, []byte("seed"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	f, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
 	if _, err := f.Write([]byte("blocked")); !errors.Is(err, syscall.EIO) {
+		_ = f.Close()
 		t.Fatalf("write after remount = %v, want EIO", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctrl.Clear()
+	if err := os.WriteFile(path, []byte("ok"), 0o600); err != nil {
+		t.Fatalf("write after Clear = %v", err)
 	}
 }

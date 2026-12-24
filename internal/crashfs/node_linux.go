@@ -503,6 +503,9 @@ func (c *pageCache) wrap(ctx context.Context, handle fs.FileHandle, flags uint32
 }
 
 func (n *cacheNode) relPath() string {
+	if n == nil || n.RootData == nil || n.RootData.RootNode == nil {
+		return ""
+	}
 	return n.Path(n.RootData.RootNode.EmbeddedInode())
 }
 

@@ -664,10 +664,18 @@ func TestDegradedLatencyAndDrop(t *testing.T) {
 	}
 	defer c.Close()
 	waitOpen(t, link, 1)
-	if _, err := c.Write([]byte("drop-me")); err != nil {
-		t.Fatal(err)
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	_, werr := c.Write([]byte("drop-me"))
+	buf := make([]byte, 16)
+	_, rerr := c.Read(buf)
+	if werr == nil && rerr == nil {
+		t.Fatal("expected connection reset after DropRate=1")
 	}
-	wantReadTimeout(t, c, 200*time.Millisecond)
+	if rerr != nil {
+		if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+			t.Fatal("DropRate=1 stalled until the read deadline, want reset")
+		}
+	}
 
 	link.Heal()
 	echoRoundTrip(t, link.Addr().String(), []byte("restored"))

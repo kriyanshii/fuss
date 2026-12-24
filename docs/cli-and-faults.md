@@ -76,7 +76,7 @@ Network actions affect TCP traffic routed through Fuss proxies. Enable `topology
 | `cut_link` | Faults the selected peer paths between `from` and `to`. Other peer and client links stay up. Use `per_pair` or `per_node_owned` for pair selection. |
 | `heal_all` | Restores healthy forwarding on all peer and client proxies. Healing closes sockets that discarded bytes during a blackhole. |
 
-- **`mode`** selects the behavior. A two-way `reset` closes open sockets and refuses new ones. `blackhole` discards bytes while leaving sockets open. `degraded` applies latency, seeded jitter, or seeded drops of forwarded byte chunks.
+- **`mode`** selects the behavior. A two-way `reset` closes open sockets and refuses new ones. `blackhole` discards bytes while leaving sockets open. `degraded` applies latency, seeded jitter, or a seeded DropRate that aborts both relay ends with TCP RST.
 - **`direction`** selects which peer links receive the fault. For `cut_link`, `outbound` picks `from` → `to`, `inbound` picks `to` → `from`, and `both` picks both links.
 - **`flow`** selects the byte direction on each chosen link. `a_to_b` is dialer to upstream, `b_to_a` is upstream to dialer, and `both` is the default. On a shared `per_node_owned` proxy, a source-specific `reset` closes and refuses whole sockets for that source. Use `blackhole` or `degraded` for a one-way fault there.
 

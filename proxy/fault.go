@@ -22,9 +22,9 @@ const (
 	// be required before Write itself stalls.
 	ModeBlackhole LinkMode = "blackhole"
 	// ModeDegraded applies one-way latency, jitter, and DropRate. DropRate
-	// discards an already-read chunk and forwards the bytes that follow, so
-	// framing (HTTP bodies, length-prefixed Raft, gRPC) desynchronizes while
-	// the socket stays up. New dials are still accepted.
+	// treats a dropped already-read chunk as an unrecoverable link failure
+	// and aborts both relay ends with TCP RST, so a live stream is never
+	// spliced. New dials are still accepted.
 	ModeDegraded LinkMode = "degraded"
 )
 
@@ -39,12 +39,12 @@ const (
 
 // FaultProfile is one link's fault. Latency and Jitter are one-way.
 // Direction "a_to_b" is client to upstream; "b_to_a" is the reverse.
-// DropRate is the probability of discarding one already-read TCP chunk.
-// The socket stays open and later chunks are still forwarded, which breaks
-// message framing. DropRate does not refuse a new dial and does not stall
-// the sender. Jitter and DropRate draw on the *rand.Rand passed to Apply.
-// A nil generator applies Latency with no jitter and drops only when
-// DropRate >= 1.
+// DropRate is the probability of aborting both relay ends with TCP RST
+// after one already-read TCP chunk. Later bytes are not forwarded on that
+// socket, so framing stays intact. DropRate does not refuse a new dial
+// and does not stall the sender. Jitter and DropRate draw on the
+// *rand.Rand passed to Apply. A nil generator applies Latency with no
+// jitter and drops only when DropRate >= 1.
 type FaultProfile struct {
 	Mode      LinkMode
 	Latency   time.Duration
@@ -366,7 +366,13 @@ func (l *Link) forward(dst, src net.Conn, payload []byte, dir int) bool {
 	}
 	l.mu.Unlock()
 	if drop {
-		return true
+		// Real TCP cannot silently drop bytes mid-stream and keep the
+		// socket alive. Treat an injected drop as an unrecoverable link
+		// failure and abort both halves with TCP RST so framed protocols
+		// (gRPC, Raft RPC, SQL) never observe a spliced byte stream.
+		resetConn(src)
+		resetConn(dst)
+		return false
 	}
 	if delay > 0 {
 		l.sleepOrWake(dir, delay)
@@ -388,6 +394,18 @@ func (l *Link) forward(dst, src net.Conn, payload []byte, dir int) bool {
 	}
 	_, err := dst.Write(payload)
 	return err == nil
+}
+
+// resetConn aborts a TCP connection with RST (SO_LINGER=0) so peers observe
+// a hard network reset instead of a graceful FIN or a torn mid-stream splice.
+func resetConn(c net.Conn) {
+	if c == nil {
+		return
+	}
+	if lc, ok := c.(interface{ SetLinger(int) error }); ok {
+		_ = lc.SetLinger(0)
+	}
+	_ = c.Close()
 }
 
 func (l *Link) sleepOrWake(dir int, d time.Duration) {

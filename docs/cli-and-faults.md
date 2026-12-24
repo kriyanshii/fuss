@@ -34,6 +34,53 @@ The rest of the flag list, including `-no-known-bugs`, `-export-edn`, and shrink
 
 Without `-target`, a YAML scenario uses `binary.default` or `binary.extra` and stops with an error if that binary is not found. It prints the binary it resolved to stderr at startup (`fuss: <target> = … (from …)`).
 
+## fuss explore
+
+```bash
+fuss explore [flags] <scenario.yaml>
+```
+
+`fuss explore` loads one YAML scenario, sweeps capability-gated fault templates, shrinks the first violation, and optionally replays it. Template validation runs before live controls. `-h` / `--help` exits `0`. A missing scenario, a bad flag, or an illegal `--templates` value exits `3`.
+
+| Flag | Default | What it does |
+| --- | --- | --- |
+| `--budget` | `5m` | Wall-clock cap for the search sweep. `0` bounds the sweep solely by `--max-trials`. At least one of `--budget` or `--max-trials` must be positive. |
+| `--max-trials` | `20` | Hard upper bound on sweep trials. `0` bounds the sweep solely by `--budget`. |
+| `--seed` | `1` | Base seed. Trial `i` uses `seed+i`. |
+| `--templates` | `auto` | Comma-separated template filter. Empty or `auto` selects every template legal for the scenario. |
+| `--corrupt-glob` | | Relative glob that enables `kill_corrupt_bitflip` and `kill_corrupt_truncate`. |
+| `--repeat` | `10` | Replay runs against the shrunk reproducer. `0` skips replay. |
+| `--no-shrink` | off | Skip ddmin shrinking and replay the original failing trial. |
+| `--keep-passing` | off | Keep passing trial artifact directories. Passing trials are removed by default. |
+| `--out` | | Output directory. Empty writes `fuss-explore-YYYYMMDD-HHMMSS`. |
+| `--json` | off | Print `<out>/summary.json` to stdout. |
+
+`--templates auto` emits templates in this order when the scenario allows them:
+
+| Template | Emitted when |
+| --- | --- |
+| `base` | The scenario already has `nemesis.actions`. |
+| `kill_node`, `pause_node` | The cluster has at least 1 replica. |
+| `power_cut` | `topology.crash_fs: true`. |
+| `disk_error_enospc` | `topology.crash_fs: true` and at least 3 replicas. Synthesizes one `disk_error` with `target: random`, `error: enospc`, `ops: [write, fsync]`, `duration: 4s`, and an empty `glob`. |
+| `cut_link`, `partition_and_kill` | The cluster has at least 2 replicas. |
+| `kill_corrupt_bitflip`, `kill_corrupt_truncate` | At least 3 replicas and a non-empty `--corrupt-glob`. |
+
+An explicit `--templates` name that the cluster cannot run, including `disk_error_enospc` without crashfs or with fewer than 3 replicas, fails with `explore template "…" is illegal for this cluster` and exits `3` before controls start.
+
+The sweep clones the scenario, replaces `nemesis.actions` with the template, and runs trial `i` at seed `seed+i`. Templates rotate until `--max-trials` or `--budget` is hit, or until the first non-`PASS` trial. That trial is moved to `<out>/failing`. Unless `--no-shrink` is set, Fuss shrinks it to `<out>/shrunk`. A shrink error leaves the original failing directory as the replay target and records `shrink_error`. `--repeat` greater than 0 then replays that directory into `<out>/replay`. `--repeat 0` skips replay and still reports a reproducible find.
+
+`<out>/summary.json` records `status` (`clean`, `reproducible`, `flaky`, or `error`), `exit_code`, `trials`, and on a find `winning_template`, `winning_seed`, `verdict`, `failing_dir`, `shrunk_dir`, and `explain_cmd`. `explain_cmd` is `fuss explain` plus the shrunk directory, or the failing directory when shrink did not produce an artifact. Without `--json`, the same fields print as text, including `explain_cmd`.
+
+| Code | When |
+| --- | --- |
+| 0 | Sweep finished with no violation (`status: clean`). |
+| 1 | A violation was found and, when `--repeat` is greater than 0, at least one replay reproduced it (`status: reproducible`). `--repeat 0` also exits `1` after a find. |
+| 2 | A violation was found, `--repeat` is greater than 0, and no replay reproduced it (`status: flaky`). |
+| 3 | Setup, template, control, or infrastructure error (`status: error`). |
+| 130 | `SIGINT` after the sweep context is cancelled. |
+| 143 | `SIGTERM` after the same cancellation. |
+
 ## Replay and shrink
 
 `-save-failed-bundle <dir>` captures `history.jsonl`, `history.edn`, `nemesis_events.json`, `porcupine.html`, `target.log`, `scenario.yaml`, `bundle.json`, and `triage.json` under `<dir>/seed-<seed>/` for any non-PASS trial, ready for `-replay-bundle` and `fuss explain`. `triage.json` is also written for a failing `-save-bundle` and for shrink output. Its `replay_command` is `fuss -replay-bundle .`, run from that bundle directory. The schema is in `skills/fuss/CONFIG.md`. `-save-bundle` still records one seed, so `-n` must be 1.
@@ -62,6 +109,33 @@ Exit 0 on `-replay-bundle` means the replay matched the saved verdict. A fix tha
 | 143 | `SIGTERM` after the same cleanup. |
 
 The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](../STABILITY.md). Verdict meanings are in [verdicts.md](verdicts.md).
+
+## Check `verify_acks`
+
+```yaml
+check:
+  verify_acks: true
+```
+
+`check.verify_acks` is off unless set. After the primary checkers and `check.convergence`, Fuss reads every key that has a `StatusOK` write and judges those observations with `history.CheckFinalValues`. A failed read-back is `LOST WRITE`. An indeterminate read-back is `UNKNOWN`. Zero successful writes is `FAIL` with reason `no_acknowledged_writes`.
+
+`CheckFinalValues` uses the causal-frontier rule. A `StatusOK` write is a legal final value when it returned at or after the latest `StatusOK` call on that key, so overlapping acknowledged writes may each linearize last. A `StatusOK` write that returned before that call is superseded. Every mutating `StatusInfo` write stays legal, because it can still commit at the end of the history, and it does not advance the `StatusOK` frontier. `StatusFail` writes, including a rejected CAS, are excluded. Absence is legal only when the key has no mutating `StatusOK` write, so unanimous amnesia fails. An acknowledged empty-string write (`""`) is a present value: a read-back of `""` is legal, and a missing key is still a lost write.
+
+YAML load and the runtime check both require a KV driver with get read-back. `http_kv` needs `workload.get`. `exec_op` needs `workload.exec.get` or `workload.exec.command`, and rejects bank mode. `resp_kv` and `pipe_kv` are accepted. `pipe_op` is rejected (`check.verify_acks is not supported for pipe_op; verify acks via FUSS_HISTORY_PATH in check.convergence`). `list_append` is rejected. A missing `workload.driver` is rejected.
+
+`check.convergence` probes receive `FUSS_HISTORY_PATH` in template variables and `cmd.Env`. The path is a temporary NDJSON file of every `StatusOK` and `StatusInfo` op from the trial history. Fuss removes that file on every convergence exit path. Use it for an external durability probe when `verify_acks` cannot run, including `pipe_op`. See [architecture-and-comparison.md](architecture-and-comparison.md#yaml-target-contract-boundary).
+
+## Workload `max_in_flight_per_key`
+
+```yaml
+workload:
+  driver: http_kv
+  workers: 8
+  keyspace: 4
+  max_in_flight_per_key: 1
+```
+
+`workload.max_in_flight_per_key` caps concurrent in-flight operations on one key through `keyLimiter`. The default `0` leaves the cap off. A negative value is a setup error. When the drawn key is at the cap, the worker spills to the next free key in `k0`…`k{keyspace-1}` order from that draw. If every key is saturated, the worker waits on the original key until a slot opens or the trial context ends. Distinct keys still run in parallel, so a partition cannot pile unbounded overlapping ops onto one key and drive `PorcupineTimeout`, while a hot key can still take up to the configured number of concurrent operations.
 
 ## Network faults
 
@@ -123,8 +197,29 @@ Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesys
 | Action | Effect |
 | --- | --- |
 | `power_cut` | Freezes the targeted mount(s), kills and drains each targeted node's process group, discards unsynced regular-file writes and truncations (bytes not persisted via `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`), unfreezes, and restarts the node(s) after `restart_delay`. Opt-in `torn_writes: true` instead persists a seeded prefix of unsynced dirty sectors (`sector_size`, default 4096) and reports `torn_files` and `torn_bytes` when they are non-zero. |
+| `disk_error` | Returns `ENOSPC` or `EIO` from matching `write` and `fsync` calls on one replica for a bounded `duration`. `Read` is unchanged. Details are in [`disk_error` storage faults](#disk_error-storage-faults). |
 
 **`scope`** selects blast radius: `single` (default, one node via `target`), `majority` (`floor(N/2)+1` running nodes simultaneously), or `all` (all running nodes simultaneously, simulating a rack/cluster power outage).
+
+### `disk_error` storage faults
+
+```yaml
+nemesis:
+  actions:
+    - type: disk_error
+      target: random
+      error: enospc
+      ops: [write, fsync]
+      duration: 4s
+```
+
+`target` is required (`random`, `leader` with `node_file`, or an explicit replica). `error` is required and must be `enospc` or `eio`. `duration` is required and must be greater than 0. `ops` defaults to `[write, fsync]` and must be a non-empty subset of those two names, with no duplicates. Optional `glob` is relative to the node data directory and must not contain `..`.
+
+YAML load rejects `disk_error` unless `topology.crash_fs: true` and the cluster has at least 3 replicas. `disk_error` cannot target a sidecar. `disk_error` and `kill_node` `corrupt` share one minority storage-fault budget of `(N-1)/2` distinct replicas. An explicit schedule that names more replicas than that budget is rejected at load. `random` and `leader` stay load-legal; at runtime Fuss refuses a newly resolved replica that would exceed the budget and records `disk_error refused: node N would exceed minority budget B`.
+
+On the mount, `ops: [write]` faults `Write`. `ops: [fsync]` faults `Fsync`, `Fsyncdir`, and writes opened with `O_SYNC` or `O_DSYNC`. `Read` is not checked. An empty `glob` faults every file and every directory `Fsyncdir`. A non-empty `glob` matches the operation path: a glob with no `/` matches the basename, otherwise the slash-normalized relative path. A file glob such as `*.wal` therefore faults matching files and does not match parent-directory `Fsyncdir` calls, whose path is the directory itself.
+
+The active rule lives on the crashfs controller, so a `power_cut` remount within the duration window keeps returning the same error. The fault clears when `duration` expires, when the trial context is cancelled, on `heal_all`, on end-of-schedule recovery, or on teardown. Clear records `disk_error_clear` with `disk_error_hits`.
 
 ## Membership commands
 

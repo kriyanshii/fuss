@@ -40,7 +40,8 @@ if [ -z "$filers" ]; then
   exit 1
 fi
 
-worker_bin=${SEAWEEDFS_WORKER:-examples/seaweedfs/bin/seaweedworker}
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+worker_bin=${SEAWEEDFS_WORKER:-"$SCRIPT_DIR/../bin/seaweedworker"}
 if [ ! -x "$worker_bin" ]; then
   echo "examples/seaweedfs: build worker first: go build -o examples/seaweedfs/bin/seaweedworker ./examples/seaweedfs/worker" >&2
   exit 1

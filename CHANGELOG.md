@@ -4,7 +4,20 @@ Release notes moved from the README. The v1.0.0 contract for exit codes, `-json`
 
 ## Unreleased
 
+## v1.5.0 (2026-12-24)
+
+- **`fuss explore`:** Black-box sweep of capability-gated templates (`base`, `kill_node`, `pause_node`, `power_cut`, `disk_error_enospc`, `cut_link`, `partition_and_kill`, and `--corrupt-glob` `kill_corrupt_*`). Explore reloads generated YAML, resolves scenario-relative paths, and rejects illegal `--templates` before controls start. The first non-PASS trial is shrunk and optionally replayed.
+- **`crashfs` `disk_error`:** Minority-replica `ENOSPC`/`EIO` on `write` and `fsync` for a bounded `duration`. Requires `topology.crash_fs: true` and at least 3 replicas. Shares the `(N-1)/2` storage-fault budget with `kill_node` `corrupt`. Linux FUSE `relPath`/`Fsyncdir` nil guards keep stub mounts from panicking.
+- **`kill_node` `corrupt`:** Optional `bitflip` or `truncate` of one regular file under a killed replica's `data_dir` after process exit and before restart. Valid only on clusters of at least 3 replicas, with a minority budget of `(N-1)/2`.
+- **`check.verify_acks` and `FUSS_HISTORY_PATH`:** Optional KV read-back of every `StatusOK` write after the primary checkers. `pipe_op` is rejected; convergence probes receive a temporary NDJSON history at `FUSS_HISTORY_PATH`.
+- **`workload.max_in_flight_per_key`:** Optional `keyLimiter` cap on concurrent in-flight operations per key. Unobserved `StatusInfo` puts are pruned from Porcupine expansion so partitions do not drive `PorcupineTimeout`.
+- **`ModeDegraded` TCP RST:** A degraded DropRate now aborts both relay ends with TCP RST instead of splicing live byte streams.
 - **`FUSS_BOOTSTRAP_SYNC`:** Dolt and immudb `crashfs` ready probes can create the initial schema and recursively fsync the data directory before warmup, so a later `power_cut` does not treat an unsynced bootstrap as target durability.
+- **YAML trial phase:** `determinePhase` no longer labels YAML targets `before-start` from the fake adapter's progress log. Acknowledged YAML trials report `pre-ack` or `post-ack`.
+- **Examples:** NATS 3-node JetStream target; SeaweedFS 3-filer `meta_aggregator` convergence scenario, with `verify-convergence.sh` resolving `seaweedworker` relative to the script directory; PostgreSQL/immudb and Dolt `pipe_op` harnesses.
+- **ToyKV quickstart:** README Step 1 uses `-target-config=examples/toykv/toykv.yaml`. CI runs that exact command and fails unless a `LOST WRITE` trial has `acks > 0` and no `before-start` label with acks.
+- **Docs:** Impact-first Trophy Case, including SeaweedFS and Dolt upstream fix links. `docs/cli-and-faults.md`, `llms.txt`, `skills/fuss/SKILL.md`, and `skills/fuss/CONFIG.md` document explore, `disk_error`, `corrupt`, `verify_acks`, `max_in_flight_per_key`, and `FUSS_HISTORY_PATH`.
+- **Go floor:** The module baseline is `Go 1.26.0`.
 
 ## v1.4.0 (2026-12-22)
 

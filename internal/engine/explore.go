@@ -137,6 +137,7 @@ var exploreTemplateOrder = []string{
 	"kill_node",
 	"pause_node",
 	"power_cut",
+	"disk_error_enospc",
 	"cut_link",
 	"partition_and_kill",
 	"kill_corrupt_bitflip",
@@ -507,6 +508,9 @@ func applicableExploreTemplates(cfg *YAMLScenarioConfig, corruptGlob string) []s
 	if cfg.Topology.CrashFS {
 		out = append(out, "power_cut")
 	}
+	if n >= 3 && cfg.Topology.CrashFS {
+		out = append(out, "disk_error_enospc")
+	}
 	if n >= 2 {
 		out = append(out, "cut_link", "partition_and_kill")
 	}
@@ -548,6 +552,15 @@ func synthesizeExploreActions(cfg *YAMLScenarioConfig, template, corruptGlob str
 		return []yamlNemesisAction{
 			{Type: "power_cut", Target: "random", Scope: "single", RestartDelay: "2s", Weight: 1},
 		}, nil
+	case "disk_error_enospc":
+		return []yamlNemesisAction{{
+			Type:     "disk_error",
+			Target:   "random",
+			Error:    "enospc",
+			Ops:      []string{"write", "fsync"},
+			Duration: "4s",
+			Weight:   1,
+		}}, nil
 	case "cut_link":
 		return isolateReplicaCuts(cfg), nil
 	case "partition_and_kill":

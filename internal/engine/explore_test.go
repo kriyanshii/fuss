@@ -52,6 +52,81 @@ func TestBuildExploreTemplatesByClusterCapabilities(t *testing.T) {
 	if _, err := BuildExploreTemplates(two, []string{"kill_corrupt_truncate"}, "*.blk"); err == nil {
 		t.Fatal("kill_corrupt_truncate on fewer than 3 nodes should fail")
 	}
+
+	threeCrash := loadExploreFixture(t, "name: three-crash\ntopology: {nodes: 3, crash_fs: true}\nnemesis: {duration: 1s, interval: 1s, actions: [{type: heal_all}]}\n")
+	got, err = BuildExploreTemplates(threeCrash, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTemplateSet(t, got, []string{"base", "kill_node", "pause_node", "power_cut", "disk_error_enospc", "cut_link", "partition_and_kill"})
+
+	got, err = BuildExploreTemplates(threeCrash, []string{"disk_error_enospc"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTemplateSet(t, got, []string{"disk_error_enospc"})
+
+	twoCrash := loadExploreFixture(t, "name: two-crash\ntopology: {nodes: 2, crash_fs: true}\n")
+	got, err = BuildExploreTemplates(twoCrash, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTemplateSet(t, got, []string{"kill_node", "pause_node", "power_cut", "cut_link", "partition_and_kill"})
+
+	for _, cfg := range []*YAMLScenarioConfig{one, crash, two, twoCrash, three} {
+		got, err = BuildExploreTemplates(cfg, nil, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range got {
+			if name == "disk_error_enospc" {
+				t.Fatalf("disk_error_enospc included for unsupported scenario %q: %v", cfg.Name, got)
+			}
+		}
+	}
+
+	unsupported := []struct {
+		name string
+		cfg  *YAMLScenarioConfig
+	}{
+		{"1-node", one},
+		{"1-node crashfs", crash},
+		{"2-node", two},
+		{"2-node crashfs", twoCrash},
+		{"3-node without crashfs", three},
+	}
+	for _, tc := range unsupported {
+		_, err := BuildExploreTemplates(tc.cfg, []string{"disk_error_enospc"}, "")
+		if err == nil {
+			t.Fatalf("explicit disk_error_enospc on %s should fail", tc.name)
+		}
+		if !strings.Contains(err.Error(), "disk_error_enospc") || !strings.Contains(err.Error(), "illegal") {
+			t.Fatalf("explicit disk_error_enospc on %s: %v", tc.name, err)
+		}
+	}
+}
+
+func TestCheckExploreTemplatesDiskErrorEnospcFailsBeforeControls(t *testing.T) {
+	unsupported := []string{
+		writeExploreScenario(t, "name: one\ntopology: {nodes: 1}\n"),
+		writeExploreScenario(t, "name: one-crash\ntopology: {nodes: 1, crash_fs: true}\n"),
+		writeExploreScenario(t, "name: two\ntopology: {nodes: 2}\n"),
+		writeExploreScenario(t, "name: two-crash\ntopology: {nodes: 2, crash_fs: true}\n"),
+		writeExploreScenario(t, "name: three\ntopology: {nodes: 3}\n"),
+	}
+	for _, path := range unsupported {
+		err := CheckExploreTemplates(path, []string{"disk_error_enospc"}, "")
+		if err == nil {
+			t.Fatalf("%s: explicit disk_error_enospc should fail", path)
+		}
+		if !strings.Contains(err.Error(), "disk_error_enospc") || !strings.Contains(err.Error(), "illegal") {
+			t.Fatalf("%s: %v", path, err)
+		}
+	}
+	ok := writeExploreScenario(t, "name: three-crash\ntopology: {nodes: 3, crash_fs: true}\n")
+	if err := CheckExploreTemplates(ok, []string{"disk_error_enospc"}, ""); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestExploreAllPassHitsMaxTrialsAndCleansArtifacts(t *testing.T) {

@@ -1,10 +1,22 @@
+# Fuss
+
 [![Go Reference](https://pkg.go.dev/badge/github.com/kriyanshii/fuss.svg)](https://pkg.go.dev/github.com/kriyanshii/fuss) [![Codecov](https://codecov.io/gh/kriyanshii/fuss/graph/badge.svg)](https://codecov.io/gh/kriyanshii/fuss)
 
-# fuss
+**Catch data loss, stale reads, and crash-recovery bugs in unmodified distributed systems in seconds, without VMs or root.**
 
-Deterministic fault-injection and linearizability/isolation testing for real distributed binaries—the code decides, AI never judges.
+Fuss starts your server binaries locally, injects faults, and checks client histories with [Porcupine](https://github.com/anishathalye/porcupine) for linearizability or [Elle](pkg/elle/) for transaction isolation. Replay a failing seed, shrink the fault schedule, and inspect the timeline.
 
-Fuss starts unmodified programs, injects a seeded fault schedule, and checks the history. Define the cluster, the fault, and the check in one scenario file, then replay that seed. It runs in seconds in GitHub Actions, with no root, no VMs, and no Clojure.
+![Fuss walkthrough showing how one master restart stalled SeaweedFS writes](docs/demo.gif)
+
+[SeaweedFS 4.55 walkthrough](examples/seaweedfs/README.md) · [MP4](docs/demo.mp4) · [VHS source](docs/demo.tape)
+
+The demo reads a saved trial and its reduced schedule, then runs `fuss explain`. One leader restart left writes unconfirmed throughout the five-second recovery check. All three filers later converged.
+
+* **Run locally or in CI.** Use a laptop or a GitHub Actions runner without recompiling your target or running Docker inside Docker.
+* **Replay real faults.** Partition TCP links, kill processes, or corrupt files on a minority of replicas. Simulate power loss with `crashfs` on Linux with FUSE.
+* **Trace a failure.** Save the trial with `fuss -save-bundle`, remove unrelated faults with `fuss shrink`, then use `fuss explain` to see the sequence of events.
+
+> Jepsen-style fault injection for local development and CI.
 
 People pick the promise and approve the check. Verdicts come only from Fuss.
 
@@ -14,24 +26,21 @@ Paste this into a coding agent:
 
 > Read `https://raw.githubusercontent.com/kriyanshii/fuss/main/llms.txt` and `https://raw.githubusercontent.com/kriyanshii/fuss/main/skills/fuss/SKILL.md` and follow them to crash-test this program.
 
-Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fuss verdict `NONLINEARIZABLE`. The red mark is Porcupine's first illegal linearization point.
-
-![hraftd seed 1 Porcupine trace, first illegal linearization point](docs/hraftd-seed1-porcupine.png)
-
 ## Trophy case
 
-The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. These six rows are the landing-page subset. Every catch, including Liftbridge, IceFireDB, VersityGW, immudb, netsy, Dagu admission rollback, Dolt, SeaweedFS, and the NATS reproductions, is in [`docs/trophy-case.md`](docs/trophy-case.md).
-
-| Target | What it showed |
+| Target | What broke |
 | --- | --- |
-| [OpenBao v2.7.3](https://github.com/openbao/openbao) (`0439ef58`, unpatched on `main` `ea93649`), [openbao#4690](https://github.com/openbao/openbao/issues/4690) | Missing parent-directory `fsync` in Integrated Storage drops new Raft directories on `power_cut` (`dropped_files=0`, `dropped_dir_ops=5`/node) and triggers 10/10 split-brain under declarative `initialize`. Scenario: [`openbao-powercut-all.yaml`](examples/openbao/openbao-powercut-all.yaml). |
-| [VaultS3](https://github.com/Kodiqa-Solutions/VaultS3) (`1794fa5c`), [VaultS3#66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66), fixed in [v5.0.18](https://github.com/Kodiqa-Solutions/VaultS3/releases/tag/v5.0.18) | Missing parent-directory `fsync` on a newly created `metadata_dir` and on bucket folders drops HTTP 200 writes on `power_cut` (`LOST WRITE`, `dropped_dir_ops=47` combined). Fixed in `043273d3` by [@eniz1806](https://github.com/eniz1806): 10/10 `-replay-bundle` `PASS`, and 5/5 fresh power cuts `PASS` each. Scenarios: [`vaults3-powercut.yaml`](examples/vaults3/vaults3-powercut.yaml), [`vaults3-ab-meta.yaml`](examples/vaults3/vaults3-ab-meta.yaml), [`vaults3-ab-data.yaml`](examples/vaults3/vaults3-ab-data.yaml). |
-| [Dagu v2.30.1](https://github.com/dagucloud/dagu) (`a072ca33`), [dagu#5168](https://github.com/dagucloud/dagu/issues/5168), fixed in [PR #5172](https://github.com/dagucloud/dagu/pull/5172) | Missing parent-directory `fsync` on new run, attempt, and queue directories drops acknowledged DAG runs on `power_cut` (`LOST_RUN`, 27 of 55 acked runs missing on seed-1 control). Fixed in `93590623`: 10/10 `-replay-bundle` `PASS` on both scenarios. Scenarios: [`dagu-powercut-warm.yaml`](examples/dagu/dagu-powercut-warm.yaml), [`dagu-powercut.yaml`](examples/dagu/dagu-powercut.yaml). |
-| [Dkron](https://github.com/dkron-io/dkron), [dkron#2131](https://github.com/dkron-io/dkron/issues/2131), fix [PR #2132](https://github.com/dkron-io/dkron/pull/2132) | When a 3-node Raft leader running a `concurrency: forbid` job is `SIGSTOP`'d (`pause_node`) long enough to lose leadership and then resumed, `ExecutionDone` dials an empty leader address (`server_addr=`) and returns a non-retryable error. The execution stays unfinished for 4 hours (`DefaultStaleExecutionThreshold`) while `GET /v1/jobs/<name>` still reports `status=success`. |
-| [Dolt v2.8.6](https://github.com/dolthub/dolt) | `dolt sql-server` accepts `SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE` for MySQL client compatibility and reports `@@transaction_isolation=SERIALIZABLE`, while executing `REPEATABLE READ` / Snapshot Isolation. Under the one-row-per-key `list_state` schema, `models: [snapshot-isolation]` is `3/3 PASS` (`349` acks). `models: [serializable]` surfaces pure `G2-item` write skew (`3/3 ISOLATION VIOLATION`, `12` cycles/seed). Scenario: [`scenario_dolt_serializable.yaml`](examples/dolt/scenario_dolt_serializable.yaml). Harness: [`examples/dolt`](examples/dolt). |
-| [SeaweedFS](https://github.com/seaweedfs/seaweedfs) `4.55`, [seaweedfs#14305](https://github.com/seaweedfs/seaweedfs/issues/14305) | `UNAVAILABLE` during the 5s quiet window after `SIGKILL` + restart of leader `node_0` (shrunk to 1 `kill_node` fault, reproduced **10/10**). Surviving masters keep advertising the killed leader while returning `raft.Server: Not current leader` (~10.4s from leader EOF to the next `becomes leader`) and filers stall in `WaitUntilConnected`. Post-election `meta_aggregator` converges identically across all 3 filers. Scenario: [`seaweedfs-3filer.yaml`](examples/seaweedfs/seaweedfs-3filer.yaml). |
+| [VaultS3](examples/vaults3/) | **Confirmed uploads disappear.** After `power_cut`, an HTTP 200 upload returned 404 (`LOST WRITE`). The fix passed 10/10 replays. [Issue #66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66) · [Fix](https://github.com/Kodiqa-Solutions/VaultS3/commit/043273d3) |
+| [SeaweedFS 4.55](examples/seaweedfs/) | **Writes stall during failover.** One `kill_node` on the master leader reproduced `UNAVAILABLE` in 10/10 replays. All three filers later converged. [Issue #14305](https://github.com/seaweedfs/seaweedfs/issues/14305) |
+| [IceFireDB](examples/icefiredb/) | **Confirmed keys disappear.** A single-node `power_cut` reset Raft storage (`NONLINEARIZABLE`). The fix passed 10/10 replays. [Issue #1082](https://github.com/IceFireDB/IceFireDB/issues/1082) · [Fix](https://github.com/IceFireDB/IceFireDB/pull/1083) |
+| [OpenBao](examples/openbao/) | **Clients reach different clusters.** After `power_cut`, declarative initialization split the cluster in 10/10 runs. [Issue #4690](https://github.com/openbao/openbao/issues/4690) |
+| [Dagu](examples/dagu/) | **Accepted workflows disappear.** A `power_cut` lost 27 of 55 acknowledged runs on seed 1 (`LOST_RUN`). [Issue #5168](https://github.com/dagucloud/dagu/issues/5168) · [Fix](https://github.com/dagucloud/dagu/pull/5172) |
+| [Dkron](examples/dkron/) | **A job marked successful blocks its next run for four hours.** A leader change during `pause_node` stranded the completion report. [Issue #2131](https://github.com/dkron-io/dkron/issues/2131) · [Fix](https://github.com/dkron-io/dkron/pull/2132) |
+| [Dolt v2.8.6](examples/dolt/) | **Transactions violate serializable isolation.** Concurrent list appends produced write skew on 3/3 seeds (`ISOLATION VIOLATION`). [Scenario](examples/dolt/scenario_dolt_serializable.yaml) |
 
-Full table, planted-bug control, and example-run notes: [`docs/trophy-case.md`](docs/trophy-case.md). Runnable scenarios: [`examples/`](examples/). Seeds, ack counts, and the rest of the matrix are in [`docs/benchmarks.md`](docs/benchmarks.md).
+**Outside the 10/10 replay gate** — [t4 v1.7.0](https://github.com/t4db/t4/issues/484) lost confirmed writes after leader disk replacement in 6/10 replays. [PR #487](https://github.com/t4db/t4/pull/487) fixed both the Go implementation and the [TLA+ model](https://github.com/t4db/t4/blob/29641364c2ebf0fe8d93b42ca2acba798bfb9150/specs/tla/election/Election.tla).
+
+The 10/10 `-replay-bundle` gate applies from IceFireDB #1082 onward. See the [full trophy case](docs/trophy-case.md) for repro commands, controls, and fix verification, and [benchmarks](docs/benchmarks.md) for seeds and acknowledgement counts.
 
 ## 60-second quickstart
 
@@ -181,7 +190,15 @@ Each seed gets a verdict for its configured check. `UNKNOWN` means the trial cou
 
 A `PASS` means the configured checks passed for the faults exercised in that trial. See [Found in the wild](docs/benchmarks.md#found-in-the-wild) for upstream issues surfaced or reproduced with Fuss.
 
-Disk I/O errors (`EIO` injection), silent disk corruption, and writeback reordering are outside Fuss's fault model. Torn writes are opt-in on `power_cut` (`torn_writes: true`). Clock skew is not a Fuss fault: process stalls use `pause_node`. Details: [`docs/cli-and-faults.md`](docs/cli-and-faults.md).
+Disk I/O errors (`EIO` injection), silent corruption on live nodes, and writeback reordering are outside Fuss's fault model. Torn writes are opt-in on `power_cut` (`torn_writes: true`). Clock skew is not a Fuss fault: process stalls use `pause_node`. Details: [`docs/cli-and-faults.md`](docs/cli-and-faults.md).
+
+## How Verification Works
+
+[Porcupine](https://github.com/anishathalye/porcupine) checks whether operations can be ordered to satisfy the data model while respecting real time. For example, if a write finishes before a read starts, the read must reflect that write or a later one. For list-append transaction histories, [Fuss’s Elle checker](pkg/elle/) looks for dependency cycles that violate the requested isolation level.
+
+Window of the seed-1 hraftd trace (`notes/runs/hraftd-seed1/porcupine.html`). Fuss verdict `NONLINEARIZABLE`. The red mark is Porcupine's first illegal linearization point.
+
+![hraftd seed 1 Porcupine trace, first illegal linearization point](docs/hraftd-seed1-porcupine.png)
 
 ## Standalone library (`pkg/elle`)
 

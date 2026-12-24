@@ -27,27 +27,34 @@ type corruptResult struct {
 	Bytes  int
 }
 
-// minorityCorruptGuard tracks distinct replicas corrupted in one trial.
-// Re-corrupting a node already in the set is allowed. A new node is refused
-// once the set would exceed (N-1)/2.
-type minorityCorruptGuard struct {
+// minorityStorageGuard tracks distinct replicas that received a storage fault
+// (kill_node corrupt or disk_error) in one trial. Re-faulting a node already
+// in the set is allowed. A new node is refused once the set would exceed (N-1)/2.
+type minorityStorageGuard struct {
 	mu        sync.Mutex
 	replicas  int
 	corrupted map[int]bool
 }
 
-func newMinorityCorruptGuard(replicas int) *minorityCorruptGuard {
-	return &minorityCorruptGuard{replicas: replicas, corrupted: map[int]bool{}}
+// minorityCorruptGuard is the historical name for the shared storage-fault guard.
+type minorityCorruptGuard = minorityStorageGuard
+
+func newMinorityStorageGuard(replicas int) *minorityStorageGuard {
+	return &minorityStorageGuard{replicas: replicas, corrupted: map[int]bool{}}
 }
 
-func (g *minorityCorruptGuard) budget() int {
+func newMinorityCorruptGuard(replicas int) *minorityCorruptGuard {
+	return newMinorityStorageGuard(replicas)
+}
+
+func (g *minorityStorageGuard) budget() int {
 	if g == nil || g.replicas < 3 {
 		return 0
 	}
 	return (g.replicas - 1) / 2
 }
 
-func (g *minorityCorruptGuard) Allow(nodeIdx int) error {
+func (g *minorityStorageGuard) Allow(nodeIdx int) error {
 	if g == nil {
 		return fmt.Errorf("corrupt refused: minority guard is missing")
 	}
@@ -65,7 +72,19 @@ func (g *minorityCorruptGuard) Allow(nodeIdx int) error {
 	return nil
 }
 
-func (g *minorityCorruptGuard) Mark(nodeIdx int) {
+func (g *minorityStorageGuard) exceeds(nodeIdx int) (int, bool) {
+	if g == nil {
+		return 0, true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.corrupted[nodeIdx] {
+		return g.budget(), false
+	}
+	return g.budget(), len(g.corrupted) >= g.budget()
+}
+
+func (g *minorityStorageGuard) Mark(nodeIdx int) {
 	if g == nil {
 		return
 	}
@@ -309,17 +328,28 @@ func formatCorruptDetails(atNS int64, spec *yamlCorruptSpec, res corruptResult) 
 }
 
 func validateCorruptActions(path string, cfg *yamlTarget) error {
+	return validateStorageFaultActions(path, cfg)
+}
+
+func validateStorageFaultActions(path string, cfg *yamlTarget) error {
 	n := len(cfg.Topology.clusterIndices())
 	explicit := map[int]bool{}
-	saw := false
+	sawCorrupt := false
+	sawDisk := false
 	for i := range cfg.Nemesis.Actions {
 		a := &cfg.Nemesis.Actions[i]
-		if a.Corrupt == nil {
+		storage := a.Type == "disk_error" || a.Corrupt != nil
+		if !storage {
 			continue
 		}
-		saw = true
-		if a.Type != "kill_node" {
-			return fmt.Errorf("target-config %s: corrupt is only valid on kill_node", path)
+		if a.Corrupt != nil {
+			sawCorrupt = true
+			if a.Type != "kill_node" {
+				return fmt.Errorf("target-config %s: corrupt is only valid on kill_node", path)
+			}
+		}
+		if a.Type == "disk_error" {
+			sawDisk = true
 		}
 		target := strings.TrimSpace(a.Target)
 		if target == "random" || target == "leader" {
@@ -334,18 +364,30 @@ func validateCorruptActions(path string, cfg *yamlTarget) error {
 		}
 		idx := candidates[0]
 		if cfg.Topology.isSidecar(idx) {
+			if a.Type == "disk_error" {
+				return fmt.Errorf("target-config %s: disk_error cannot target sidecar %q", path, a.Target)
+			}
 			return fmt.Errorf("target-config %s: corrupt cannot target sidecar %q", path, a.Target)
 		}
 		explicit[idx] = true
 	}
-	if !saw {
+	if !sawCorrupt && !sawDisk {
 		return nil
 	}
 	if n < 3 {
-		return fmt.Errorf("target-config %s: corrupt requires a cluster of at least 3 nodes", path)
+		if sawDisk && !sawCorrupt {
+			return fmt.Errorf("target-config %s: disk_error requires a cluster of at least 3 nodes", path)
+		}
+		if sawCorrupt && !sawDisk {
+			return fmt.Errorf("target-config %s: corrupt requires a cluster of at least 3 nodes", path)
+		}
+		return fmt.Errorf("target-config %s: storage faults require a cluster of at least 3 nodes", path)
 	}
 	budget := (n - 1) / 2
 	if len(explicit) > budget {
+		if sawDisk {
+			return fmt.Errorf("target-config %s: disk_error and kill_node corrupt target %d distinct replicas, minority budget is %d", path, len(explicit), budget)
+		}
 		return fmt.Errorf("target-config %s: corrupt targets %d distinct replicas, minority budget is %d", path, len(explicit), budget)
 	}
 	return nil
@@ -380,11 +422,15 @@ func (rt *topologyRuntime) corruptAt() int64 {
 	return 0
 }
 
-func (rt *topologyRuntime) ensureCorruptGuard(replicas int) *minorityCorruptGuard {
+func (rt *topologyRuntime) ensureCorruptGuard(replicas int) *minorityStorageGuard {
+	return rt.ensureStorageGuard(replicas)
+}
+
+func (rt *topologyRuntime) ensureStorageGuard(replicas int) *minorityStorageGuard {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	if rt.corruptGuard == nil {
-		rt.corruptGuard = newMinorityCorruptGuard(replicas)
+		rt.corruptGuard = newMinorityStorageGuard(replicas)
 	}
 	return rt.corruptGuard
 }

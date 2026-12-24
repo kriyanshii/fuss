@@ -145,7 +145,7 @@ func (n *cacheNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint
 	if errno != 0 {
 		return nil, 0, errno
 	}
-	f, errno := c.wrap(ctx, handle, flags)
+	f, errno := c.wrap(ctx, handle, flags, n.mount.DiskFaults(), n.relPath())
 	if errno != 0 {
 		return nil, 0, errno
 	}
@@ -188,7 +188,11 @@ func (n *cacheNode) Create(ctx context.Context, name string, flags, mode uint32,
 		j.release(key)
 		return nil, nil, 0, errno
 	}
-	f, errno := c.wrap(ctx, handle, flags)
+	childPath := name
+	if parent := n.relPath(); parent != "" {
+		childPath = parent + "/" + name
+	}
+	f, errno := c.wrap(ctx, handle, flags, n.mount.DiskFaults(), childPath)
 	if errno != 0 {
 		_ = n.LoopbackNode.Unlink(ctx, name)
 		j.release(key)
@@ -453,7 +457,7 @@ func (n *cacheNode) Setattr(ctx context.Context, handle fs.FileHandle, in *fuse.
 			if errno != 0 {
 				return errno
 			}
-			f, errno = c.wrap(ctx, file, syscall.O_WRONLY)
+			f, errno = c.wrap(ctx, file, syscall.O_WRONLY, n.mount.DiskFaults(), n.relPath())
 			if errno != 0 {
 				return errno
 			}
@@ -472,6 +476,8 @@ func (n *cacheNode) Setattr(ctx context.Context, handle fs.FileHandle, in *fuse.
 
 type cacheFile struct {
 	cache      *pageCache
+	diskFault  *DiskFaultController
+	relPath    string
 	loop       *fs.LoopbackFile
 	fd         int
 	id         fileID
@@ -479,7 +485,7 @@ type cacheFile struct {
 	generation uint64
 }
 
-func (c *pageCache) wrap(ctx context.Context, handle fs.FileHandle, flags uint32) (*cacheFile, syscall.Errno) {
+func (c *pageCache) wrap(ctx context.Context, handle fs.FileHandle, flags uint32, diskFault *DiskFaultController, relPath string) (*cacheFile, syscall.Errno) {
 	loop := handle.(*fs.LoopbackFile)
 	fd, _ := loop.PassthroughFd()
 	var st unix.Stat_t
@@ -491,9 +497,16 @@ func (c *pageCache) wrap(ctx context.Context, handle fs.FileHandle, flags uint32
 		_ = loop.Release(ctx)
 		return nil, fs.ToErrno(err)
 	}
-	f := &cacheFile{cache: c, loop: loop, fd: fd, id: fileID{uint64(st.Dev), st.Ino}, flags: flags, generation: c.generation}
+	f := &cacheFile{cache: c, diskFault: diskFault, relPath: relPath, loop: loop, fd: fd, id: fileID{uint64(st.Dev), st.Ino}, flags: flags, generation: c.generation}
 	c.addHandle(f.id)
 	return f, 0
+}
+
+func (n *cacheNode) relPath() string {
+	if n == nil || n.RootData == nil || n.RootData.RootNode == nil {
+		return ""
+	}
+	return n.Path(n.RootData.RootNode.EmbeddedInode())
 }
 
 func (f *cacheFile) edit() (*dirtyFile, error) {
@@ -563,6 +576,9 @@ func (f *cacheFile) Read(_ context.Context, buf []byte, off int64) (fuse.ReadRes
 }
 
 func (f *cacheFile) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
+	if errno := f.diskFault.Check(DiskOpWrite, f.relPath); errno != 0 {
+		return 0, errno
+	}
 	if f.cache.cutFence.Load() {
 		f.cache.recordFenced()
 		return 0, syscall.EIO
@@ -633,6 +649,9 @@ func (f *cacheFile) syncWrite() syscall.Errno {
 	if f.flags&(syscall.O_SYNC|syscall.O_DSYNC) == 0 {
 		return 0
 	}
+	if errno := f.diskFault.Check(DiskOpFsync, f.relPath); errno != 0 {
+		return errno
+	}
 	return fs.ToErrno(f.sync())
 }
 
@@ -641,6 +660,9 @@ func (f *cacheFile) sync() error {
 }
 
 func (f *cacheFile) Fsync(ctx context.Context, _ uint32) syscall.Errno {
+	if errno := f.diskFault.Check(DiskOpFsync, f.relPath); errno != 0 {
+		return errno
+	}
 	if f.cache.cutFence.Load() {
 		f.cache.recordFenced()
 		return syscall.EIO

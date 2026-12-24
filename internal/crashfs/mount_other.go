@@ -44,3 +44,5 @@ func MountFrozenWithOptions(backingDir, mountDir string, opts MountOptions) (*FS
 	return nil, CheckSupport()
 }
 func (*FS) Unmount() error { return CheckSupport() }
+
+func (*FS) DiskFaults() *DiskFaultController { return nil }

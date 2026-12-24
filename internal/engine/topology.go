@@ -161,9 +161,18 @@ type topologyRuntime struct {
 	// corruptAtNS is the scheduled fire offset used to seed kill_node
 	// corruption. Replay restores it from event details so ddmin cannot
 	// change the mutation by shifting action slice indices.
-	corruptAtNS  int64
-	corruptAtSet bool
-	corruptGuard *minorityCorruptGuard
+	corruptAtNS   int64
+	corruptAtSet  bool
+	corruptGuard  *minorityStorageGuard
+	diskErrors    []activeDiskError
+	nemesisOrigin time.Time
+}
+
+type activeDiskError struct {
+	idx    int
+	gen    uint64
+	timer  *time.Timer
+	cancel context.CancelFunc
 }
 
 func (rt *topologyRuntime) trackProc(cmd *exec.Cmd) {
@@ -1484,6 +1493,7 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 		rt.triggerCancel()
 		rt.triggerWG.Wait()
 	}
+	y.clearDiskErrors(rt)
 	rt.cutMu.Lock()
 	defer rt.cutMu.Unlock()
 	rt.mu.Lock()

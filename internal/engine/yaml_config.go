@@ -251,12 +251,16 @@ type yamlNemesisAction struct {
 	OnError       string           `yaml:"on_error"`
 	ExpectExit    []int            `yaml:"expect_exit"`
 	Corrupt       *yamlCorruptSpec `yaml:"corrupt,omitempty"`
+	Error         string           `yaml:"error"`
+	Ops           []string         `yaml:"ops"`
+	Glob          string           `yaml:"glob"`
 
 	latency      time.Duration
 	jitter       time.Duration
 	restartDelay time.Duration
 	pauseFor     time.Duration
 	holdFor      time.Duration
+	diskErrorFor time.Duration
 	cmdTimeout   time.Duration
 	expectExit   []int
 	tornSeed     int64
@@ -1133,7 +1137,7 @@ func validateNemesis(path string, cfg *yamlTarget) error {
 			return err
 		}
 	}
-	return validateCorruptActions(path, cfg)
+	return validateStorageFaultActions(path, cfg)
 }
 
 func validateProperties(path string, cfg *yamlTarget) error {
@@ -1278,7 +1282,7 @@ func validSectorSize(n int) bool {
 
 func knownNemesisAction(action string) bool {
 	switch action {
-	case "isolate_node", "isolate_client", "isolate_object_store", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "heal_all", "run_command":
+	case "isolate_node", "isolate_client", "isolate_object_store", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "disk_error", "heal_all", "run_command":
 		return true
 	default:
 		return false
@@ -1401,6 +1405,12 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.Type == "power_cut" && !cfg.Topology.CrashFS {
 		return fmt.Errorf("target-config %s: power_cut requires topology.crash_fs: true", path)
 	}
+	if a.Type == "disk_error" && !cfg.Topology.CrashFS {
+		return fmt.Errorf("target-config %s: disk_error requires topology.crash_fs: true", path)
+	}
+	if a.Type != "disk_error" && (strings.TrimSpace(a.Error) != "" || a.Ops != nil || strings.TrimSpace(a.Glob) != "") {
+		return fmt.Errorf("target-config %s: error, ops, and glob are only valid on disk_error", path)
+	}
 	if a.Corrupt != nil && a.Type != "kill_node" {
 		return fmt.Errorf("target-config %s: corrupt is only valid on kill_node", path)
 	}
@@ -1508,8 +1518,13 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 			}
 		}
 	}
+	if a.Type == "disk_error" {
+		if err := validateDiskErrorAction(path, cfg, a); err != nil {
+			return err
+		}
+	}
 	switch a.Type {
-	case "isolate_node", "isolate_client", "isolate_object_store", "kill_node":
+	case "isolate_node", "isolate_client", "isolate_object_store", "kill_node", "disk_error":
 		if err := validateNemesisTarget(path, cfg, a); err != nil {
 			return err
 		}

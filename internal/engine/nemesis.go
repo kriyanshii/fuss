@@ -98,6 +98,7 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 	rt.mu.Unlock()
 	// origin is scheduleStart for both nemesis_events.json and history.jsonl.
 	origin := time.Now()
+	rt.nemesisOrigin = origin
 	t.Data()["schedule_start"] = origin
 	if watch := y.startLeaderWatch(t); watch != nil {
 		defer func() {
@@ -281,6 +282,7 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 	}
 	rt.mu.Unlock()
 	origin := time.Now()
+	rt.nemesisOrigin = origin
 	t.Data()["schedule_start"] = origin
 	if watch := y.startLeaderWatch(t); watch != nil {
 		defer func() {
@@ -546,6 +548,23 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 			match.pauseFor = 2 * time.Second
 		}
 	}
+	if ev.Action == "disk_error" {
+		if code := nemesisDetail(ev.Details, "disk_error_code"); code != "" {
+			match.Error = code
+		}
+		if ops := nemesisDetail(ev.Details, "disk_error_ops"); ops != "" {
+			match.Ops = strings.Split(ops, ",")
+		}
+		if raw := nemesisDetail(ev.Details, "disk_error_duration"); raw != "" {
+			if dur, err := time.ParseDuration(raw); err == nil && dur > 0 {
+				match.Duration = raw
+				match.diskErrorFor = dur
+			}
+		}
+		if strings.Contains(ev.Details, "disk_error_glob=") {
+			match.Glob = nemesisDetail(ev.Details, "disk_error_glob")
+		}
+	}
 	switch ev.Action {
 	case "cut_link":
 		if len(ev.Targets) >= 1 {
@@ -681,6 +700,14 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 			ev.Targets[i] = rt.nodeID(idx)
 		}
 		ev.Details = actionDetails(action, y.pauseNodesFor(rt, indices, action.pauseFor))
+	case "disk_error":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = []string{rt.nodeID(idx)}
+		ev.Details = actionDetails(action, y.runDiskError(t, rt, idx, action, origin))
 	case "run_command":
 		y.fireRunCommand(t, rt, action, rng, origin)
 		return
@@ -729,6 +756,22 @@ func actionDetails(a yamlNemesisAction, extra string) string {
 		if dur != "" {
 			parts = append(parts, "pause_duration="+dur)
 		}
+	}
+	if a.Type == "disk_error" {
+		ops := strings.Join(a.Ops, ",")
+		if ops == "" {
+			ops = "write,fsync"
+		}
+		dur := a.Duration
+		if dur == "" && a.diskErrorFor > 0 {
+			dur = a.diskErrorFor.String()
+		}
+		parts = append(parts,
+			"disk_error_code="+a.Error,
+			"disk_error_ops="+ops,
+			"disk_error_duration="+dur,
+			"disk_error_glob="+strings.TrimSpace(a.Glob),
+		)
 	}
 	if extra != "" {
 		parts = append(parts, extra)
@@ -1374,6 +1417,7 @@ func (y *YAMLAdapter) nemesisHealAll(rt *topologyRuntime) {
 		rt.mu.Unlock()
 	}
 	y.nemesisUnpauseAll(rt)
+	y.clearDiskErrors(rt)
 }
 
 func (y *YAMLAdapter) nemesisRecover(t *BaseTrial, rt *topologyRuntime, origin time.Time) {

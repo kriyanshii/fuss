@@ -46,7 +46,11 @@ type topologyMount struct {
 }
 
 func (m *topologyMount) Remount() error {
-	next, err := crashfs.MountFrozenWithOptions(m.backing, m.path, crashfs.MountOptions{IOMode: m.ioMode})
+	opts := crashfs.MountOptions{IOMode: m.ioMode}
+	if m.FS != nil {
+		opts.DiskFaults = m.DiskFaults()
+	}
+	next, err := crashfs.MountFrozenWithOptions(m.backing, m.path, opts)
 	if err == nil {
 		m.FS = next
 	}

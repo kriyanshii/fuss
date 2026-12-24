@@ -535,6 +535,85 @@ func infoCouldOverwrite(ops []OpRecord, key, value string) bool {
 	return false
 }
 
+// mutatingOutcome reports whether op can change a register. Reads, transfers,
+// and bank reads are ignored. Failed CAS is StatusFail in this package, so
+// callers that keep only StatusOK and StatusInfo already drop it.
+func mutatingOutcome(op OpRecord) bool {
+	return isWriteOp(op.Op)
+}
+
+// CheckFinalValues fails when a definitive read-back is not a legal final
+// register value. A StatusOK write is legal when it returned at or after the
+// latest StatusOK call on that key: overlapping acknowledged writes may each
+// linearize last. A StatusOK write that returned before that call is
+// superseded. Every mutating StatusInfo write stays legal, because its commit
+// can land at the end of the history, and it does not advance the StatusOK
+// frontier. Absence is legal only when the key has no mutating StatusOK write.
+func CheckFinalValues(ops []OpRecord, obs []Observation) (kind, reason string) {
+	maxOKCall := map[string]int64{}
+	hasOK := map[string]bool{}
+	keys := map[string]struct{}{}
+	for _, op := range ops {
+		if !mutatingOutcome(op) || (op.Status != StatusOK && op.Status != StatusInfo) {
+			continue
+		}
+		keys[op.Key] = struct{}{}
+		if op.Status != StatusOK {
+			continue
+		}
+		hasOK[op.Key] = true
+		if prev, ok := maxOKCall[op.Key]; !ok || op.CallNS > prev {
+			maxOKCall[op.Key] = op.CallNS
+		}
+	}
+	if len(keys) == 0 {
+		return "pass", ""
+	}
+	allowed := map[string]map[string]struct{}{}
+	for _, op := range ops {
+		if !mutatingOutcome(op) || (op.Status != StatusOK && op.Status != StatusInfo) {
+			continue
+		}
+		if op.Status == StatusOK && op.ReturnNS < maxOKCall[op.Key] {
+			continue
+		}
+		if allowed[op.Key] == nil {
+			allowed[op.Key] = map[string]struct{}{}
+		}
+		allowed[op.Key][op.Value] = struct{}{}
+	}
+	if len(obs) == 0 {
+		if len(hasOK) == 0 {
+			return "pass", ""
+		}
+		return "unknown", "no read-back"
+	}
+	seen := map[string]bool{}
+	for _, ob := range obs {
+		if _, ok := keys[ob.Key]; !ok || ob.Status != StatusOK {
+			continue
+		}
+		if ob.Absent {
+			if hasOK[ob.Key] {
+				return "fail", fmt.Sprintf("key %s: acknowledged write missing", ob.Key)
+			}
+			seen[ob.Key] = true
+			continue
+		}
+		if _, ok := allowed[ob.Key][ob.Value]; ok {
+			seen[ob.Key] = true
+			continue
+		}
+		return "fail", fmt.Sprintf("key %s: read %q is not a legal final value", ob.Key, ob.Value)
+	}
+	for key := range hasOK {
+		if !seen[key] {
+			return "unknown", fmt.Sprintf("key %s: read-back indeterminate", key)
+		}
+	}
+	return "pass", ""
+}
+
 // CheckEventually requires n consecutive ok operations whose calls fall in
 // [quietStart, quietEnd). n <= 0 means one. The window is the quiet period
 // after heal and restart.

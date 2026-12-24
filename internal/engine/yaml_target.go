@@ -848,7 +848,8 @@ func (y *YAMLAdapter) CheckNamed(at AdapterTrial, killed bool, phase string) Che
 	if y.listAppendEnabled() {
 		primary = mergeListAppend(primary, y.checkListAppend(t))
 	}
-	return y.finishWithConvergence(t, primary)
+	primary = y.finishWithConvergence(t, primary)
+	return y.finishWithVerifyAcks(t, primary)
 }
 
 func (y *YAMLAdapter) checkNamedPrimary(t *BaseTrial, killed bool, phase string, rt *topologyRuntime) CheckResult {

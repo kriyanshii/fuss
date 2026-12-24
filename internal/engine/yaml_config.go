@@ -485,6 +485,7 @@ type yamlCheck struct {
 	AllNodesReady *yamlFlag            `yaml:"all_nodes_ready"`
 	Convergence   *yamlConvergence     `yaml:"convergence"`
 	ListAppend    *yamlListAppend      `yaml:"list_append"`
+	VerifyAcks    *yamlFlag            `yaml:"verify_acks"`
 	timeout       time.Duration
 }
 
@@ -823,6 +824,9 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 	if err := validateWorkload(path, &cfg); err != nil {
 		return nil, err
 	}
+	if err := validateVerifyAcks(path, &cfg); err != nil {
+		return nil, err
+	}
 	if err := cfg.Check.Eventually.validate(path, "check"); err != nil {
 		return nil, err
 	}
@@ -837,6 +841,50 @@ func LoadYAMLTarget(path string) (*YAMLAdapter, error) {
 		return nil, err
 	}
 	return &YAMLAdapter{path: path, cfg: cfg, knownBugs: bugs}, nil
+}
+
+func validateVerifyAcks(path string, cfg *yamlTarget) error {
+	if cfg == nil || !cfg.Check.VerifyAcks.enabled() {
+		return nil
+	}
+	if err := verifyAcksKVReady(cfg); err != nil {
+		return fmt.Errorf("target-config %s: %w", path, err)
+	}
+	return nil
+}
+
+// verifyAcksKVReady reports whether verify_acks can run a single-key get.
+// pipe_op, bank, list_append, and probe-only targets must fail here so a
+// missing reader cannot become PASS.
+func verifyAcksKVReady(cfg *yamlTarget) error {
+	if cfg == nil {
+		return fmt.Errorf("check.verify_acks requires a KV driver with get read-back")
+	}
+	if cfg.Check.ListAppend != nil && cfg.Check.ListAppend.configured() {
+		return fmt.Errorf("check.verify_acks does not apply to list_append; use pkg/elle for those histories")
+	}
+	w := cfg.Workload
+	switch w.Driver {
+	case "http_kv":
+		if strings.TrimSpace(w.Get.URL) == "" {
+			return fmt.Errorf("check.verify_acks needs workload.get")
+		}
+	case "resp_kv", "pipe_kv":
+	case "exec_op":
+		if w.isBank() {
+			return fmt.Errorf("check.verify_acks does not apply to exec_op bank mode")
+		}
+		if len(w.Exec.Get) == 0 && len(w.Exec.Command) == 0 {
+			return fmt.Errorf("check.verify_acks needs workload.exec.get")
+		}
+	case "pipe_op":
+		return fmt.Errorf("check.verify_acks is not supported for pipe_op; verify acks via FUSS_HISTORY_PATH in check.convergence")
+	case "":
+		return fmt.Errorf("check.verify_acks requires a KV driver with get read-back")
+	default:
+		return fmt.Errorf("check.verify_acks requires a KV driver with get read-back")
+	}
+	return nil
 }
 
 var knownBugNameRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`)
@@ -1114,6 +1162,9 @@ func validateProperties(path string, cfg *yamlTarget) error {
 		}
 		if prop.AllNodesReady != nil {
 			return fmt.Errorf("target-config %s: properties.always %q: all_nodes_ready belongs under properties.eventually", path, prop.Name)
+		}
+		if prop.VerifyAcks != nil {
+			return fmt.Errorf("target-config %s: properties.always %q: verify_acks belongs under check", path, prop.Name)
 		}
 		if !prop.hasAlwaysChecker() {
 			return fmt.Errorf("target-config %s: properties.always %q needs porcupine, set, bank, or a rule check", path, prop.Name)
@@ -1649,7 +1700,7 @@ func (y *YAMLAdapter) vars(t *BaseTrial, n string) map[string]string {
 }
 
 func expandTemplates(s string, vars map[string]string) string {
-	keys := []string{"run_id", "binary", "home", "addr", "seed", "dir", "key", "n", "i", "id", "role", "port", "data_dir", "peers", "peers_via_proxy", "name", "client_port", "client_proxy", "client_addrs", "object_store_addr", "object_store_url"}
+	keys := []string{"run_id", "binary", "home", "addr", "seed", "dir", "key", "n", "i", "id", "role", "port", "data_dir", "peers", "peers_via_proxy", "name", "client_port", "client_proxy", "client_addrs", "object_store_addr", "object_store_url", "FUSS_HISTORY_PATH"}
 	for _, k := range keys {
 		s = strings.ReplaceAll(s, "${"+k+"}", vars[k])
 	}

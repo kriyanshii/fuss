@@ -50,7 +50,7 @@ func (y *YAMLAdapter) workloadActive() bool {
 
 func (y *YAMLAdapter) historyChecks() bool {
 	c := y.cfg.Check
-	return c.Porcupine != nil || c.Set != nil || c.Eventually != nil
+	return c.Porcupine != nil || c.Set != nil || c.Eventually != nil || c.VerifyAcks.enabled()
 }
 
 func (w yamlWorkload) isBank() bool {
@@ -58,7 +58,7 @@ func (w yamlWorkload) isBank() bool {
 }
 
 func validateWorkload(path string, cfg *yamlTarget) error {
-	checkers := cfg.Check.Porcupine != nil || cfg.Check.Set != nil || cfg.Check.Eventually != nil
+	checkers := cfg.Check.Porcupine != nil || cfg.Check.Set != nil || cfg.Check.Eventually != nil || cfg.Check.VerifyAcks.enabled()
 	w := &cfg.Workload
 	if w.Exec.Mode == "" && (w.Exec.TransferCmd != nil || w.Exec.ReadAllCmd != nil) {
 		w.Exec.Mode = "bank"
@@ -67,7 +67,7 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 		return fmt.Errorf("target-config %s: workload.exec.mode %q requires exec_op with mode bank", path, w.Exec.Mode)
 	}
 	if checkers && strings.TrimSpace(w.Driver) == "" {
-		return fmt.Errorf("target-config %s: porcupine, set, and eventually_available require workload.driver", path)
+		return fmt.Errorf("target-config %s: porcupine, set, eventually_available, and verify_acks require workload.driver", path)
 	}
 	if err := validatePipeOnlyFields(path, w); err != nil {
 		return err

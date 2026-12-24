@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/kriyanshii/fuss/history"
 )
 
 const (
@@ -31,7 +33,7 @@ var convergenceExactPlaceholders = map[string]struct{}{
 	"key": {}, "n": {}, "i": {}, "id": {}, "role": {}, "port": {}, "data_dir": {},
 	"peers": {}, "peers_via_proxy": {}, "name": {}, "client_port": {},
 	"client_proxy": {}, "client_addrs": {}, "object_store_addr": {},
-	"object_store_url": {},
+	"object_store_url": {}, "FUSS_HISTORY_PATH": {},
 }
 
 var convergencePlaceholderPrefixes = []string{
@@ -254,6 +256,19 @@ func (y *YAMLAdapter) checkConvergence(t *BaseTrial) CheckResult {
 	if t != nil && t.Context() != nil {
 		ctx = t.Context()
 	}
+	historyPath, cleanupHistory, err := writeConvergenceHistory(t)
+	if err != nil {
+		return CheckResult{
+			Verdict:  "UNKNOWN",
+			Reason:   "convergence_history",
+			Evidence: 1,
+			Problems: []error{fmt.Errorf("check.convergence: %w", err)},
+		}
+	}
+	defer cleanupHistory()
+	if t != nil {
+		t.Data()["convergence_history_path"] = historyPath
+	}
 	deadline := time.Now().Add(c.timeout)
 	start := time.Now()
 	var last, lastDiverged []ConvergenceNode
@@ -380,6 +395,9 @@ func (y *YAMLAdapter) probeConvergenceNode(ctx context.Context, t *BaseTrial, rt
 		return res
 	}
 	env := buildFussCommandEnv(os.Environ(), rt.evidence(), node.I, "convergence")
+	if path := vars["FUSS_HISTORY_PATH"]; path != "" {
+		env = setEnvVar(env, "FUSS_HISTORY_PATH", path)
+	}
 	stdout, exit, started, overflow := runConvergenceProbe(ctx, argv, env, remain)
 	if overflow {
 		return res
@@ -419,7 +437,59 @@ func (y *YAMLAdapter) convergenceVars(t *BaseTrial, rt *topologyRuntime, node To
 	} else if node.PeerAddr != "" {
 		vars["addr"] = node.PeerAddr
 	}
+	if t != nil {
+		if path, _ := t.Data()["convergence_history_path"].(string); path != "" {
+			vars["FUSS_HISTORY_PATH"] = path
+		}
+	}
 	return vars
+}
+
+// writeConvergenceHistory writes StatusOK and StatusInfo ops as NDJSON for
+// convergence probes. The caller must invoke cleanup on every exit path.
+func writeConvergenceHistory(t *BaseTrial) (string, func(), error) {
+	noop := func() {}
+	if t == nil {
+		return "", noop, nil
+	}
+	dir := t.Dir()
+	if dir == "" {
+		dir = os.TempDir()
+	}
+	f, err := os.CreateTemp(dir, "fuss-history-*.ndjson")
+	if err != nil {
+		return "", noop, err
+	}
+	path := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(path)
+		if t != nil {
+			delete(t.Data(), "convergence_history_path")
+		}
+	}
+	var ops []history.OpRecord
+	if log, ok := t.Data()["history"].(*history.Log); ok && log != nil {
+		for _, op := range log.Snapshot() {
+			if op.Status == history.StatusOK || op.Status == history.StatusInfo {
+				ops = append(ops, op)
+			}
+		}
+	}
+	body, err := history.WriteJSONL(ops)
+	if err != nil {
+		cleanup()
+		return "", noop, err
+	}
+	if _, err := f.Write(body); err != nil {
+		cleanup()
+		return "", noop, err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", noop, err
+	}
+	return path, cleanup, nil
 }
 
 func runConvergenceProbe(ctx context.Context, argv, env []string, timeout time.Duration) (string, int, bool, bool) {

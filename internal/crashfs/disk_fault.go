@@ -35,18 +35,23 @@ type DiskFaultRule struct {
 type DiskFaultController struct {
 	mu     sync.RWMutex
 	active *DiskFaultRule
+	gen    uint64
 	hits   atomic.Int64
 }
 
-func (c *DiskFaultController) Activate(rule DiskFaultRule) {
+// Activate installs rule and returns the monotonic generation for this activation.
+func (c *DiskFaultController) Activate(rule DiskFaultRule) uint64 {
 	if c == nil {
-		return
+		return 0
 	}
 	c.mu.Lock()
+	c.gen++
 	r := rule
 	c.active = &r
 	c.hits.Store(0)
+	gen := c.gen
 	c.mu.Unlock()
+	return gen
 }
 
 // Clear deactivates any active fault and returns the number of intercepted ops.
@@ -59,6 +64,31 @@ func (c *DiskFaultController) Clear() int64 {
 	hits := c.hits.Swap(0)
 	c.mu.Unlock()
 	return hits
+}
+
+// Gen returns the current activation generation.
+func (c *DiskFaultController) Gen() uint64 {
+	if c == nil {
+		return 0
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.gen
+}
+
+// ClearGen deactivates the fault only when it is still the activation identified by gen.
+func (c *DiskFaultController) ClearGen(gen uint64) (int64, bool) {
+	if c == nil {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active == nil || c.gen != gen {
+		return 0, false
+	}
+	c.active = nil
+	hits := c.hits.Swap(0)
+	return hits, true
 }
 
 // Check returns syscall.ENOSPC, syscall.EIO, or 0 if the operation should proceed.

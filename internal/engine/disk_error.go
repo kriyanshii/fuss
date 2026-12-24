@@ -124,7 +124,6 @@ func (y *YAMLAdapter) runDiskError(t *BaseTrial, rt *topologyRuntime, idx int, a
 		return "error=no crashfs mount"
 	}
 	rule := diskErrorRule(action)
-	ctrl.Activate(rule)
 	guard.Mark(idx)
 
 	ctx := context.Background()
@@ -132,8 +131,12 @@ func (y *YAMLAdapter) runDiskError(t *BaseTrial, rt *topologyRuntime, idx int, a
 		ctx = t.Context()
 	}
 	holdCtx, cancel := context.WithCancel(ctx)
+	duration := action.diskErrorFor
+	if duration <= 0 {
+		duration = 1 * time.Millisecond
+	}
+
 	rt.mu.Lock()
-	gen := 1
 	for i := range rt.diskErrors {
 		if rt.diskErrors[i].idx == idx {
 			if rt.diskErrors[i].timer != nil {
@@ -142,23 +145,16 @@ func (y *YAMLAdapter) runDiskError(t *BaseTrial, rt *topologyRuntime, idx int, a
 			if rt.diskErrors[i].cancel != nil {
 				rt.diskErrors[i].cancel()
 			}
-			gen = rt.diskErrors[i].gen + 1
 			rt.diskErrors = append(rt.diskErrors[:i], rt.diskErrors[i+1:]...)
 			break
 		}
 	}
+	gen := ctrl.Activate(rule)
 	state := activeDiskError{idx: idx, gen: gen, cancel: cancel}
 	rt.diskErrors = append(rt.diskErrors, state)
-	rt.mu.Unlock()
-
-	duration := action.diskErrorFor
-	if duration <= 0 {
-		duration = 1 * time.Millisecond
-	}
 	timer := time.AfterFunc(duration, func() {
 		y.finishDiskError(rt, idx, gen, origin)
 	})
-	rt.mu.Lock()
 	for i := range rt.diskErrors {
 		if rt.diskErrors[i].idx == idx && rt.diskErrors[i].gen == gen {
 			rt.diskErrors[i].timer = timer
@@ -180,7 +176,7 @@ func (y *YAMLAdapter) runDiskError(t *BaseTrial, rt *topologyRuntime, idx int, a
 		idx, action.Error, ops, strings.TrimSpace(action.Glob), duration)
 }
 
-func (y *YAMLAdapter) finishDiskError(rt *topologyRuntime, idx, gen int, origin time.Time) {
+func (y *YAMLAdapter) finishDiskError(rt *topologyRuntime, idx int, gen uint64, origin time.Time) {
 	if rt == nil {
 		return
 	}
@@ -205,7 +201,9 @@ func (y *YAMLAdapter) finishDiskError(rt *topologyRuntime, idx, gen int, origin 
 	}
 	hits := int64(0)
 	if ctrl := rt.diskFaultController(idx); ctrl != nil {
-		hits = ctrl.Clear()
+		if n, ok := ctrl.ClearGen(gen); ok {
+			hits = n
+		}
 	}
 	if origin.IsZero() {
 		origin = rt.nemesisOrigin

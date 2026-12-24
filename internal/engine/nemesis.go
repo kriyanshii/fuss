@@ -548,6 +548,23 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 			match.pauseFor = 2 * time.Second
 		}
 	}
+	if ev.Action == "disk_error" {
+		if code := nemesisDetail(ev.Details, "disk_error_code"); code != "" {
+			match.Error = code
+		}
+		if ops := nemesisDetail(ev.Details, "disk_error_ops"); ops != "" {
+			match.Ops = strings.Split(ops, ",")
+		}
+		if raw := nemesisDetail(ev.Details, "disk_error_duration"); raw != "" {
+			if dur, err := time.ParseDuration(raw); err == nil && dur > 0 {
+				match.Duration = raw
+				match.diskErrorFor = dur
+			}
+		}
+		if strings.Contains(ev.Details, "disk_error_glob=") {
+			match.Glob = nemesisDetail(ev.Details, "disk_error_glob")
+		}
+	}
 	switch ev.Action {
 	case "cut_link":
 		if len(ev.Targets) >= 1 {
@@ -739,6 +756,22 @@ func actionDetails(a yamlNemesisAction, extra string) string {
 		if dur != "" {
 			parts = append(parts, "pause_duration="+dur)
 		}
+	}
+	if a.Type == "disk_error" {
+		ops := strings.Join(a.Ops, ",")
+		if ops == "" {
+			ops = "write,fsync"
+		}
+		dur := a.Duration
+		if dur == "" && a.diskErrorFor > 0 {
+			dur = a.diskErrorFor.String()
+		}
+		parts = append(parts,
+			"disk_error_code="+a.Error,
+			"disk_error_ops="+ops,
+			"disk_error_duration="+dur,
+			"disk_error_glob="+strings.TrimSpace(a.Glob),
+		)
 	}
 	if extra != "" {
 		parts = append(parts, extra)

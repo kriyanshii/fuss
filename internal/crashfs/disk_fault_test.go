@@ -79,6 +79,30 @@ func TestDiskFaultControllerClearResetsAndReturnsHits(t *testing.T) {
 	}
 }
 
+func TestDiskFaultControllerClearGenIgnoresStaleGeneration(t *testing.T) {
+	var c DiskFaultController
+	gen1 := c.Activate(DiskFaultRule{Code: DiskErrENOSPC, OnWrite: true})
+	if gen1 == 0 {
+		t.Fatal("first Activate returned gen 0")
+	}
+	gen2 := c.Activate(DiskFaultRule{Code: DiskErrEIO, OnWrite: true})
+	if gen2 <= gen1 {
+		t.Fatalf("second gen = %d, want > %d", gen2, gen1)
+	}
+	if hits, ok := c.ClearGen(gen1); ok || hits != 0 {
+		t.Fatalf("stale ClearGen(%d) = (%d, %v), want (0, false)", gen1, hits, ok)
+	}
+	if got := c.Check(DiskOpWrite, "a.wal"); got != syscall.EIO {
+		t.Fatalf("newer rule lost after stale ClearGen: %v", got)
+	}
+	if hits, ok := c.ClearGen(gen2); !ok {
+		t.Fatalf("ClearGen(%d) = (%d, %v), want success", gen2, hits, ok)
+	}
+	if got := c.Check(DiskOpWrite, "a.wal"); got != 0 {
+		t.Fatalf("write after ClearGen = %v", got)
+	}
+}
+
 func TestDiskFaultControllerConcurrentRace(t *testing.T) {
 	var c DiskFaultController
 	var wg sync.WaitGroup

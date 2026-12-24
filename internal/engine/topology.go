@@ -170,7 +170,7 @@ type topologyRuntime struct {
 
 type activeDiskError struct {
 	idx    int
-	gen    int
+	gen    uint64
 	timer  *time.Timer
 	cancel context.CancelFunc
 }

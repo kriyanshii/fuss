@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -146,6 +147,114 @@ func TestSharedMinorityStorageGuardRuntime(t *testing.T) {
 		t.Fatal("disk_error on node 1 did not activate")
 	}
 	y.clearDiskErrors(rt)
+}
+
+func TestDiskErrorStaleClearAfterHealAndReactivate(t *testing.T) {
+	rt, mounts := newDiskErrorRuntime(3)
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{Nodes: 3, CrashFS: true}}}
+	origin := time.Now()
+	rt.nemesisOrigin = origin
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	trial := &BaseTrial{ctx: ctx}
+
+	first := yamlNemesisAction{Type: "disk_error", Error: "enospc", Ops: []string{"write"}, Duration: "40ms", diskErrorFor: 40 * time.Millisecond}
+	if got := y.runDiskError(trial, rt, 1, first, origin); strings.Contains(got, "error=") {
+		t.Fatalf("first disk_error = %q", got)
+	}
+	if mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x") == 0 {
+		t.Fatal("first activation missing")
+	}
+	staleGen := mounts[1].ctrl.Gen()
+	y.nemesisHealAll(rt)
+	if mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x") != 0 {
+		t.Fatal("heal_all did not clear disk_error")
+	}
+
+	second := yamlNemesisAction{Type: "disk_error", Error: "eio", Ops: []string{"write"}, Duration: "400ms", diskErrorFor: 400 * time.Millisecond}
+	if got := y.runDiskError(trial, rt, 1, second, origin); strings.Contains(got, "error=") {
+		t.Fatalf("second disk_error = %q", got)
+	}
+	if mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x") == 0 {
+		t.Fatal("second activation missing")
+	}
+	y.finishDiskError(rt, 1, staleGen, origin)
+	time.Sleep(80 * time.Millisecond)
+	if got := mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x"); got == 0 {
+		t.Fatal("stale timer/cancel cleared the re-activated disk_error")
+	}
+	y.clearDiskErrors(rt)
+}
+
+func TestDiskErrorOverlappingReactivationKeepsNewerRule(t *testing.T) {
+	rt, mounts := newDiskErrorRuntime(3)
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{Nodes: 3, CrashFS: true}}}
+	origin := time.Now()
+	rt.nemesisOrigin = origin
+
+	first := yamlNemesisAction{Type: "disk_error", Error: "enospc", Ops: []string{"write"}, Duration: "40ms", diskErrorFor: 40 * time.Millisecond}
+	if got := y.runDiskError(nil, rt, 1, first, origin); strings.Contains(got, "error=") {
+		t.Fatalf("first disk_error = %q", got)
+	}
+	staleGen := mounts[1].ctrl.Gen()
+	second := yamlNemesisAction{Type: "disk_error", Error: "eio", Ops: []string{"write"}, Duration: "400ms", diskErrorFor: 400 * time.Millisecond}
+	if got := y.runDiskError(nil, rt, 1, second, origin); strings.Contains(got, "error=") {
+		t.Fatalf("second disk_error = %q", got)
+	}
+	y.finishDiskError(rt, 1, staleGen, origin)
+	time.Sleep(80 * time.Millisecond)
+	if got := mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x"); got == 0 {
+		t.Fatal("overlapping re-activation lost the newer disk_error")
+	}
+	if got := mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x"); got != syscall.EIO {
+		t.Fatalf("newer rule = %v, want EIO", got)
+	}
+	y.clearDiskErrors(rt)
+}
+
+func TestActionForReplayKeepsDistinctDiskErrorParams(t *testing.T) {
+	body := strings.Replace(diskErrorYAMLHead, "nodes: 3", "nodes: 5", 1) + `    - type: disk_error
+      target: "0"
+      duration: 1s
+      error: eio
+      ops: [write]
+      glob: "*.log"
+    - type: disk_error
+      target: "1"
+      duration: 4s
+      error: enospc
+      ops: [fsync]
+      glob: "*.wal"
+`
+	y, err := LoadYAMLTarget(writeYAML(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(y.cfg.Nemesis.Actions) != 2 {
+		t.Fatalf("actions = %d", len(y.cfg.Nemesis.Actions))
+	}
+	first, second := y.cfg.Nemesis.Actions[0], y.cfg.Nemesis.Actions[1]
+	ev := NemesisEvent{
+		Action:  "disk_error",
+		Targets: []string{"node_1"},
+		Details: actionDetails(second, "disk_error_node=1"),
+	}
+	got := y.actionForReplay(ev)
+	if got.Target != "node_1" {
+		t.Fatalf("target = %q, want node_1", got.Target)
+	}
+	if got.Error != "enospc" {
+		t.Fatalf("error = %q, want enospc (first action was %q)", got.Error, first.Error)
+	}
+	if strings.Join(got.Ops, ",") != "fsync" {
+		t.Fatalf("ops = %v, want [fsync]", got.Ops)
+	}
+	if got.diskErrorFor != 4*time.Second {
+		t.Fatalf("duration = %s, want 4s", got.diskErrorFor)
+	}
+	if got.Glob != "*.wal" {
+		t.Fatalf("glob = %q, want *.wal", got.Glob)
+	}
 }
 
 func TestRunDiskErrorClearsOnExpiryAndCancel(t *testing.T) {

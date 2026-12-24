@@ -646,6 +646,9 @@ func (f *cacheFile) syncWrite() syscall.Errno {
 	if f.flags&(syscall.O_SYNC|syscall.O_DSYNC) == 0 {
 		return 0
 	}
+	if errno := f.diskFault.Check(DiskOpFsync, f.relPath); errno != 0 {
+		return errno
+	}
 	return fs.ToErrno(f.sync())
 }
 

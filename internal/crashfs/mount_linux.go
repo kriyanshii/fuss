@@ -22,7 +22,7 @@ import (
 type FS struct {
 	cache     pageCache
 	journal   dirJournal
-	diskFault DiskFaultController
+	diskFault *DiskFaultController
 	mountDir  string
 	ioMode    IOMode
 	served    chan struct{}
@@ -36,7 +36,7 @@ func (m *FS) DiskFaults() *DiskFaultController {
 	if m == nil {
 		return nil
 	}
-	return &m.diskFault
+	return m.diskFault
 }
 
 func CheckSupport() error {
@@ -119,7 +119,11 @@ func mount(backingDir, mountDir string, frozen bool, mountOpts MountOptions) (*F
 		return nil, fmt.Errorf("crashfs mount directory must be empty and unmounted: %s", mountDir)
 	}
 
-	m := &FS{mountDir: mountDir, ioMode: ioMode}
+	ctrl := mountOpts.DiskFaults
+	if ctrl == nil {
+		ctrl = &DiskFaultController{}
+	}
+	m := &FS{mountDir: mountDir, ioMode: ioMode, diskFault: ctrl}
 	if frozen {
 		m.cache.cutFence.Store(true)
 		m.cache.freeze()

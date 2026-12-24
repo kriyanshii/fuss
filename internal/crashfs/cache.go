@@ -42,7 +42,8 @@ func ParseIOMode(raw string) (IOMode, error) {
 
 // MountOptions configures a crashfs mount.
 type MountOptions struct {
-	IOMode IOMode
+	IOMode     IOMode
+	DiskFaults *DiskFaultController // nil allocates a fresh controller
 }
 
 // ErrPowerCutUnsupported identifies hosts without the prerequisites for crashfs.

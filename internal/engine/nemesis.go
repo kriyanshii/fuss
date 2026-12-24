@@ -98,6 +98,7 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 	rt.mu.Unlock()
 	// origin is scheduleStart for both nemesis_events.json and history.jsonl.
 	origin := time.Now()
+	rt.nemesisOrigin = origin
 	t.Data()["schedule_start"] = origin
 	if watch := y.startLeaderWatch(t); watch != nil {
 		defer func() {
@@ -281,6 +282,7 @@ func (y *YAMLAdapter) runFixedNemesis(t *BaseTrial, rt *topologyRuntime, rng *ra
 	}
 	rt.mu.Unlock()
 	origin := time.Now()
+	rt.nemesisOrigin = origin
 	t.Data()["schedule_start"] = origin
 	if watch := y.startLeaderWatch(t); watch != nil {
 		defer func() {
@@ -681,6 +683,14 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 			ev.Targets[i] = rt.nodeID(idx)
 		}
 		ev.Details = actionDetails(action, y.pauseNodesFor(rt, indices, action.pauseFor))
+	case "disk_error":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = []string{rt.nodeID(idx)}
+		ev.Details = actionDetails(action, y.runDiskError(t, rt, idx, action, origin))
 	case "run_command":
 		y.fireRunCommand(t, rt, action, rng, origin)
 		return
@@ -1374,6 +1384,7 @@ func (y *YAMLAdapter) nemesisHealAll(rt *topologyRuntime) {
 		rt.mu.Unlock()
 	}
 	y.nemesisUnpauseAll(rt)
+	y.clearDiskErrors(rt)
 }
 
 func (y *YAMLAdapter) nemesisRecover(t *BaseTrial, rt *topologyRuntime, origin time.Time) {

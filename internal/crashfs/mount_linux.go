@@ -22,12 +22,21 @@ import (
 type FS struct {
 	cache     pageCache
 	journal   dirJournal
+	diskFault DiskFaultController
 	mountDir  string
 	ioMode    IOMode
 	served    chan struct{}
 	detached  bool
 	closeMu   sync.Mutex
 	unmounted bool
+}
+
+// DiskFaults returns the mount's Write/Fsync fault controller.
+func (m *FS) DiskFaults() *DiskFaultController {
+	if m == nil {
+		return nil
+	}
+	return &m.diskFault
 }
 
 func CheckSupport() error {

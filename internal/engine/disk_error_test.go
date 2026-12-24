@@ -1,0 +1,246 @@
+package engine
+
+import (
+	"context"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/kriyanshii/fuss/internal/crashfs"
+)
+
+const diskErrorYAMLHead = `name: fixture
+binary:
+  default: "true"
+topology:
+  nodes: 3
+  crash_fs: true
+  start: ["true"]
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+`
+
+func TestValidateDiskErrorGuards(t *testing.T) {
+	valid := diskErrorYAMLHead + `    - type: disk_error
+      target: "1"
+      duration: 4s
+      error: enospc
+      ops: [write, fsync]
+      glob: "*.wal"
+`
+	if _, err := LoadYAMLTarget(writeYAML(t, valid)); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"crashfs disabled", strings.Replace(valid, "crash_fs: true", "crash_fs: false", 1), "crash_fs"},
+		{"one node", strings.Replace(valid, "nodes: 3", "nodes: 1", 1), "at least 3 nodes"},
+		{"two nodes", strings.Replace(valid, "nodes: 3", "nodes: 2", 1), "at least 3 nodes"},
+		{"invalid error", strings.Replace(valid, "error: enospc", "error: efault", 1), "enospc or eio"},
+		{"read op", strings.Replace(valid, "ops: [write, fsync]", "ops: [read]", 1), "write or fsync"},
+		{"empty ops", strings.Replace(valid, "ops: [write, fsync]", "ops: []", 1), "non-empty"},
+		{"duplicate ops", strings.Replace(valid, "ops: [write, fsync]", "ops: [write, write]", 1), "duplicate"},
+		{"zero duration", strings.Replace(valid, "duration: 4s", "duration: 0s", 1), "must be > 0"},
+		{"absolute glob", strings.Replace(valid, `glob: "*.wal"`, `glob: "/tmp/*.wal"`, 1), "relative"},
+		{"dotdot glob", strings.Replace(valid, `glob: "*.wal"`, `glob: "../*.wal"`, 1), ".."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := LoadYAMLTarget(writeYAML(t, tc.body))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+
+	t.Run("two disk_error nodes", func(t *testing.T) {
+		body := diskErrorYAMLHead + `    - type: disk_error
+      target: "0"
+      duration: 1s
+      error: eio
+    - type: disk_error
+      target: "1"
+      duration: 1s
+      error: enospc
+`
+		_, err := LoadYAMLTarget(writeYAML(t, body))
+		if err == nil || !strings.Contains(err.Error(), "minority budget") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+	t.Run("corrupt plus disk_error", func(t *testing.T) {
+		body := diskErrorYAMLHead + `    - type: kill_node
+      target: "0"
+      corrupt:
+        mode: bitflip
+        glob: "*.db"
+    - type: disk_error
+      target: "1"
+      duration: 1s
+      error: eio
+`
+		_, err := LoadYAMLTarget(writeYAML(t, body))
+		if err == nil || !strings.Contains(err.Error(), "minority budget") {
+			t.Fatalf("error = %v", err)
+		}
+	})
+	t.Run("repeat same minority node", func(t *testing.T) {
+		body := diskErrorYAMLHead + `    - type: kill_node
+      target: "1"
+      corrupt:
+        mode: truncate
+        glob: "*.db"
+    - type: disk_error
+      target: "1"
+      duration: 1s
+      error: enospc
+`
+		if _, err := LoadYAMLTarget(writeYAML(t, body)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("five node two replicas", func(t *testing.T) {
+		body := strings.Replace(diskErrorYAMLHead, "nodes: 3", "nodes: 5", 1) + `    - type: disk_error
+      target: "0"
+      duration: 1s
+      error: eio
+    - type: disk_error
+      target: "1"
+      duration: 1s
+      error: enospc
+`
+		if _, err := LoadYAMLTarget(writeYAML(t, body)); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestSharedMinorityStorageGuardRuntime(t *testing.T) {
+	rt, mounts := newDiskErrorRuntime(3)
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{Nodes: 3, CrashFS: true}}}
+	guard := rt.ensureStorageGuard(3)
+	if err := guard.Allow(1); err != nil {
+		t.Fatal(err)
+	}
+	guard.Mark(1)
+
+	got := y.runDiskError(nil, rt, 2, yamlNemesisAction{Type: "disk_error", Error: "eio", Ops: []string{"write"}, Duration: "20ms", diskErrorFor: 20 * time.Millisecond}, time.Now())
+	if !strings.Contains(got, "disk_error refused: node 2 would exceed minority budget 1") {
+		t.Fatalf("refuse = %q", got)
+	}
+	if got := mounts[2].ctrl.Check(crashfs.DiskOpWrite, "x"); got != 0 {
+		t.Fatal("refused node controller was activated")
+	}
+
+	got = y.runDiskError(nil, rt, 1, yamlNemesisAction{Type: "disk_error", Error: "enospc", Ops: []string{"write", "fsync"}, Duration: "20ms", diskErrorFor: 20 * time.Millisecond}, time.Now())
+	if strings.Contains(got, "refused") || strings.Contains(got, "error=") {
+		t.Fatalf("same minority node refused: %q", got)
+	}
+	if got := mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x"); got == 0 {
+		t.Fatal("disk_error on node 1 did not activate")
+	}
+	y.clearDiskErrors(rt)
+}
+
+func TestRunDiskErrorClearsOnExpiryAndCancel(t *testing.T) {
+	rt, mounts := newDiskErrorRuntime(3)
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{Nodes: 3, CrashFS: true}}}
+	origin := time.Now()
+	rt.nemesisOrigin = origin
+	action := yamlNemesisAction{Type: "disk_error", Error: "enospc", Ops: []string{"write", "fsync"}, Duration: "30ms", diskErrorFor: 30 * time.Millisecond, Glob: "*.wal"}
+
+	detail := y.runDiskError(nil, rt, 1, action, origin)
+	if !strings.Contains(detail, "disk_error_node=1") || !strings.Contains(detail, "disk_error_code=enospc") {
+		t.Fatalf("start details = %q", detail)
+	}
+	if got := mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x.wal"); got == 0 {
+		t.Fatal("Activate was not called")
+	}
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x.wal") == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x.wal") != 0 {
+		t.Fatal("Clear did not run after duration")
+	}
+	events, _ := rt.nemesisEvents()
+	if !hasDiskErrorClear(events, 1) {
+		t.Fatalf("missing disk_error_clear: %+v", events)
+	}
+
+	rt2, mounts2 := newDiskErrorRuntime(3)
+	rt2.nemesisOrigin = origin
+	ctx, cancel := context.WithCancel(context.Background())
+	trial := &BaseTrial{ctx: ctx}
+	long := action
+	long.diskErrorFor = time.Second
+	long.Duration = "1s"
+	_ = y.runDiskError(trial, rt2, 0, long, origin)
+	if got := mounts2[0].ctrl.Check(crashfs.DiskOpWrite, "x.wal"); got == 0 {
+		t.Fatal("Activate was not called before cancel")
+	}
+	cancel()
+	deadline = time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if mounts2[0].ctrl.Check(crashfs.DiskOpWrite, "x.wal") == 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if mounts2[0].ctrl.Check(crashfs.DiskOpWrite, "x.wal") != 0 {
+		t.Fatal("Clear did not run after ctx cancellation")
+	}
+	events, _ = rt2.nemesisEvents()
+	if !hasDiskErrorClear(events, 0) {
+		t.Fatalf("missing cancel clear event: %+v", events)
+	}
+}
+
+type fakeDiskMount struct {
+	ctrl crashfs.DiskFaultController
+}
+
+func (f *fakeDiskMount) Unmount() error { return nil }
+func (f *fakeDiskMount) Remount() error { return nil }
+func (f *fakeDiskMount) Freeze()        {}
+func (f *fakeDiskMount) Unfreeze()      {}
+func (f *fakeDiskMount) Rollback(crashfs.CutOptions) crashfs.DropStats {
+	return crashfs.DropStats{}
+}
+func (f *fakeDiskMount) Close() error { return nil }
+func (f *fakeDiskMount) DiskFaults() *crashfs.DiskFaultController {
+	return &f.ctrl
+}
+
+func newDiskErrorRuntime(n int) (*topologyRuntime, []*fakeDiskMount) {
+	rt := &topologyRuntime{
+		Nodes:       make([]*topologyNode, n),
+		crashMounts: make([]nodeCrashFS, n),
+	}
+	mounts := make([]*fakeDiskMount, n)
+	for i := 0; i < n; i++ {
+		rt.Nodes[i] = &topologyNode{Index: i, ID: nodeName(i)}
+		mounts[i] = &fakeDiskMount{}
+		rt.crashMounts[i] = mounts[i]
+	}
+	return rt, mounts
+}
+
+func hasDiskErrorClear(events []NemesisEvent, idx int) bool {
+	wantNode := "disk_error_node=" + string(rune('0'+idx))
+	for _, ev := range events {
+		if ev.Action == "disk_error_clear" && strings.Contains(ev.Details, wantNode) && strings.Contains(ev.Details, "disk_error_hits=") {
+			return true
+		}
+	}
+	return false
+}

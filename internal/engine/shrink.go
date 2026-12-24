@@ -18,6 +18,9 @@ func shrinkableFaults(events []NemesisEvent) []NemesisEvent {
 		if ev.Action == "heal_all" && strings.Contains(ev.Details, "recovery") {
 			continue
 		}
+		if ev.Action == "disk_error_clear" {
+			continue
+		}
 		out = append(out, ev)
 	}
 	return out

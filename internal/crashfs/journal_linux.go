@@ -393,6 +393,9 @@ func (n *cacheNode) OpendirHandle(ctx context.Context, flags uint32) (fs.FileHan
 	return &cacheDir{dir, n, cache.generation}, opts, 0
 }
 func (dir *cacheDir) Fsyncdir(ctx context.Context, flags uint32) syscall.Errno {
+	if errno := dir.node.mount.DiskFaults().Check(DiskOpFsync, dir.node.relPath()); errno != 0 {
+		return errno
+	}
 	if dir.node.mount.cache.cutFence.Load() {
 		dir.node.mount.cache.recordFenced()
 		return syscall.EIO

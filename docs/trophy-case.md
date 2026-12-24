@@ -28,7 +28,7 @@ Missing parent-directory `fsync` on a newly created `metadata_dir` (`dropped_dir
 **No upload received confirmation during the five-second recovery window.**
 One `kill_node` restarted the master leader on `node_0` and reproduced `UNAVAILABLE` on 10/10 replays of each reduced schedule (seeds 2 and 4), with all three filers converging after the election.
 
-- Upstream — [SeaweedFS](https://github.com/seaweedfs/seaweedfs) `4.55`, [seaweedfs#14305](https://github.com/seaweedfs/seaweedfs/issues/14305) ([`examples/seaweedfs/seaweedfs-3filer.yaml`](../examples/seaweedfs/seaweedfs-3filer.yaml))
+- Upstream — [SeaweedFS](https://github.com/seaweedfs/seaweedfs) `4.55`, [seaweedfs#14305](https://github.com/seaweedfs/seaweedfs/issues/14305), fixed in [seaweedfs#14309](https://github.com/seaweedfs/seaweedfs/pull/14309) via [seaweedfs/raft#22](https://github.com/seaweedfs/raft/pull/22) ([`examples/seaweedfs/seaweedfs-3filer.yaml`](../examples/seaweedfs/seaweedfs-3filer.yaml))
 - [Setup](../examples/seaweedfs/) · [Scenario](../examples/seaweedfs/seaweedfs-3filer.yaml) · Repro `fuss -target-config examples/seaweedfs/seaweedfs-3filer.yaml -seed 2 -n 1 -strict-exit -save-bundle seed-2 -json`
 - Reduce and inspect with `fuss shrink seed-2` and `fuss explain seed-2-shrunk`. Verify with `fuss -replay-bundle seed-2-shrunk -repeat 10 -json`.
 
@@ -104,7 +104,7 @@ When a 3-node Raft leader running a `concurrency: forbid` job is `SIGSTOP`'d (`p
 **Two transactions can both commit a combination of changes that no serial execution permits.**
 Concurrent list appends under `SERIALIZABLE` produced write skew in 3/3 seeds (`ISOLATION VIOLATION`), while snapshot isolation passed 3/3.
 
-- Upstream — [Dolt v2.8.6](https://github.com/dolthub/dolt)
+- Upstream — [Dolt v2.8.6](https://github.com/dolthub/dolt), [dolt#13063](https://github.com/dolthub/dolt/issues/13063), [PR #13068](https://github.com/dolthub/dolt/pull/13068)
 - [Setup](../examples/dolt/) · [Scenario](../examples/dolt/scenario_dolt_serializable.yaml) · Repro `fuss -target-config examples/dolt/scenario_dolt_serializable.yaml -seed 1 -n 3 -json`
 
 <details>

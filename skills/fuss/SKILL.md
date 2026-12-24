@@ -97,7 +97,10 @@ promise the person picked onto these parts:
 - **workload**: what gets acknowledged, and the line recorded outside the
   target when that acknowledgement arrives.
 - **kill**: where the fault lands. `at: delay` is a seeded wait. `at: file`
-  waits for a line the target writes.
+  waits for a line the target writes. On a cluster of at least 3 replicas,
+  `kill_node` may set `corrupt.mode` (`bitflip` or `truncate`) and
+  `corrupt.glob`. Linux `disk_error` needs `topology.crash_fs: true`,
+  `error` (`enospc` or `eio`), `ops`, and `duration`.
 - **topology**: either homogeneous `topology.nodes` or heterogeneous
   `topology.roles` (named roles with per-role `binary`, `ports`, `start`,
   `ready`, `env`, and optional `sidecar: true` helpers that start before and
@@ -109,7 +112,10 @@ promise the person picked onto these parts:
   `miss_verdict` names the broken promise. A rules check names that promise
   with `rules[].verdict` instead. For custom domain invariants (such as
   workflow/queue durability), use `check.kind: invariants` with a command that
-  prints JSONL `always` / `sometimes` records.
+  prints JSONL `always` / `sometimes` records. `check.verify_acks: true`
+  re-reads every acknowledged KV write. `pipe_op` cannot use `verify_acks`;
+  a `check.convergence` probe reads acknowledged ops from `FUSS_HISTORY_PATH`.
+  Cap overlapping ops on one key with `workload.max_in_flight_per_key`.
 - **controls**: a planted record the check must catch. `expect_verdict` is
   the verdict that planted case must produce. A check is trusted only after
   this catches a broken state.
@@ -168,7 +174,10 @@ Compare the results with your prediction and say plainly if it was wrong.
   still the `-json` `verdict` field. Explain does not replace it. To shorten
   that bundle's nemesis schedule, run `fuss shrink <bundle-dir>`. To sweep
   templates, shrink the first failure, and replay it, run
-  `fuss explore <scenario.yaml>`.
+  `fuss explore <scenario.yaml>`. Explore templates include `disk_error_enospc`
+  when crashfs and 3+ replicas are present, and `kill_corrupt_bitflip` /
+  `kill_corrupt_truncate` when `--corrupt-glob` is set. Field names are in
+  `skills/fuss/CONFIG.md`.
 - Make only claims a log shows. Every number must point to a Fuss JSON line
   or a count the person can rerun (for example a `grep -c` over the log).
   Count from the log; do not round or remember.

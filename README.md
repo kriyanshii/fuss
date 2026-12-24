@@ -32,12 +32,12 @@ Paste this into a coding agent:
 | Target | What broke |
 | --- | --- |
 | [VaultS3](examples/vaults3/) | **Confirmed uploads disappear.** After `power_cut`, an HTTP 200 upload returned 404 (`LOST WRITE`). The fix passed 10/10 replays. [Issue #66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66) · [Fix](https://github.com/Kodiqa-Solutions/VaultS3/commit/043273d3) |
-| [SeaweedFS 4.55](examples/seaweedfs/) | **Writes stall during failover.** One `kill_node` on the master leader reproduced `UNAVAILABLE` in 10/10 replays. All three filers later converged. [Issue #14305](https://github.com/seaweedfs/seaweedfs/issues/14305) |
+| [SeaweedFS 4.55](examples/seaweedfs/) | **Writes stall during failover.** One `kill_node` on the master leader reproduced `UNAVAILABLE` in 10/10 replays. All three filers later converged. [Issue #14305](https://github.com/seaweedfs/seaweedfs/issues/14305) · [Fix](https://github.com/seaweedfs/seaweedfs/pull/14309) |
 | [IceFireDB](examples/icefiredb/) | **Confirmed keys disappear.** A single-node `power_cut` reset Raft storage (`NONLINEARIZABLE`). The fix passed 10/10 replays. [Issue #1082](https://github.com/IceFireDB/IceFireDB/issues/1082) · [Fix](https://github.com/IceFireDB/IceFireDB/pull/1083) |
 | [OpenBao](examples/openbao/) | **Clients reach different clusters.** After `power_cut`, declarative initialization split the cluster in 10/10 runs. [Issue #4690](https://github.com/openbao/openbao/issues/4690) |
 | [Dagu](examples/dagu/) | **Accepted workflows disappear.** A `power_cut` lost 27 of 55 acknowledged runs on seed 1 (`LOST_RUN`). [Issue #5168](https://github.com/dagucloud/dagu/issues/5168) · [Fix](https://github.com/dagucloud/dagu/pull/5172) |
 | [Dkron](examples/dkron/) | **A job marked successful blocks its next run for four hours.** A leader change during `pause_node` stranded the completion report. [Issue #2131](https://github.com/dkron-io/dkron/issues/2131) · [Fix](https://github.com/dkron-io/dkron/pull/2132) |
-| [Dolt v2.8.6](examples/dolt/) | **Transactions violate serializable isolation.** Concurrent list appends produced write skew on 3/3 seeds (`ISOLATION VIOLATION`). [Scenario](examples/dolt/scenario_dolt_serializable.yaml) |
+| [Dolt v2.8.6](examples/dolt/) | **Transactions violate serializable isolation.** Concurrent list appends produced write skew on 3/3 seeds (`ISOLATION VIOLATION`). [Issue #13063](https://github.com/dolthub/dolt/issues/13063) · [Fix](https://github.com/dolthub/dolt/pull/13068) |
 
 **Outside the 10/10 replay gate** — [t4 v1.7.0](https://github.com/t4db/t4/issues/484) lost confirmed writes after leader disk replacement in 6/10 replays. [PR #487](https://github.com/t4db/t4/pull/487) fixed both the Go implementation and the [TLA+ model](https://github.com/t4db/t4/blob/29641364c2ebf0fe8d93b42ca2acba798bfb9150/specs/tla/election/Election.tla).
 

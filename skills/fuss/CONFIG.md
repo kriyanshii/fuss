@@ -14,7 +14,7 @@ purpose they do not have: `workload.until` and `kill.signal`.
 `expandTemplates` replaces these names, once, in this order: `run_id`,
 `binary`, `home`, `addr`, `seed`, `dir`, `key`, `n`, `i`, `id`, `role`, `port`,
 `data_dir`, `peers`, `peers_via_proxy`, `name`, `client_port`, `client_proxy`,
-`client_addrs`, `object_store_addr`, `object_store_url`. Then any
+`client_addrs`, `object_store_addr`, `object_store_url`, `FUSS_HISTORY_PATH`. Then any
 `${peer_addr_<j>}`, `${peer_proxy_to_<id>}`, `${node_proxy_addr_<k>}`,
 `${client_addr_<j>}`, `${port_<name>}`, `${addr_<name>}`, `${addr_<id>}`,
 `${object_store_addr_<j>}`, or `${object_store_url_<j>}` present in `vars`.
@@ -54,6 +54,7 @@ name is still scanned for a later name. Any other `${...}` is left as written.
 | `${object_store_url}` | `http://` plus `${object_store_addr}` | Same expansion. |
 | `${object_store_addr_<j>}` | node `j`'s object-store proxy | Same expansion. |
 | `${object_store_url_<j>}` | `http://` plus that proxy | Same expansion. |
+| `${FUSS_HISTORY_PATH}` | temporary NDJSON path of `StatusOK` and `StatusInfo` ops | Set for `check.convergence` probes. Empty on every other expansion. The child also receives `FUSS_HISTORY_PATH` in `cmd.Env`. Fuss removes the file on every convergence exit path. |
 
 These strings are expanded: `data_dir`, `args`, `restart.args`, `env` values,
 `steps[].command`, `topology.data_dir`, `topology.start`,
@@ -159,6 +160,13 @@ workload flag is true, and `workload.http.url` is non-empty. A goroutine
 sends one request after another, with `${n}` equal to `0`, `1`, `2`, ... A
 transport error ends the loop. Any other status is ignored and the loop
 continues.
+
+**`workload.max_in_flight_per_key`** (int, default: `0`). Caps concurrent
+in-flight operations on one key. `0` leaves the cap off. A negative value is
+rejected at load. When the drawn key is at the cap, the worker spills to the
+next free key in `k0`…`k{keyspace-1}` order. If every key is saturated, the
+worker waits on the original key until a slot opens or the trial ends.
+Example: `max_in_flight_per_key: 1`
 
 **`workload.until`** (string, no default). Accepted and never read. The loop
 stops on a failed request, not on this value. Example: `until: kill`
@@ -676,7 +684,47 @@ proxy link to healthy, including sockets that discarded bytes under `blackhole`.
 
 Actions: `isolate_node`, `isolate_client`, `isolate_object_store`,
 `partition_halves`, `cut_link`, `kill_node`, `power_cut`, `pause_node`,
-`heal_all`. `weight` defaults to 1.
+`disk_error`, `heal_all`. `weight` defaults to 1.
+
+**`kill_node`** sends `SIGKILL` to one node and restarts it after
+`restart_delay`. `target` is `random`, `leader` (needs `node_file`), or a
+node index. Optional `corrupt` mutates one regular file under that node's
+`data_dir` after the process exits and before restart:
+
+```yaml
+- type: kill_node
+  target: "0"
+  restart_delay: 2s
+  corrupt:
+    mode: bitflip
+    glob: "*.db"
+```
+
+`corrupt.mode` is required (`bitflip` or `truncate`). `corrupt.glob` is
+required, relative to `data_dir`, must not contain whitespace or `..`, and
+matches regular files only. `corrupt` is valid only on `kill_node` and only
+when the cluster has at least 3 replicas. `disk_error` and `kill_node`
+`corrupt` share a minority storage-fault budget of `(N-1)/2` distinct replicas.
+
+**`disk_error`** requires `topology.crash_fs: true`, Linux, accessible
+`/dev/fuse`, and at least 3 replicas. It returns `ENOSPC` or `EIO` from
+matching `write` and `fsync` calls on one replica for `duration`. `Read` is
+unchanged.
+
+```yaml
+- type: disk_error
+  target: random
+  error: enospc
+  ops: [write, fsync]
+  duration: 4s
+```
+
+- `target`: required (`random`, `leader` with `node_file`, or a node index).
+- `error`: required, `enospc` or `eio`.
+- `ops`: default `[write, fsync]`; non-empty subset of those two names, no duplicates.
+- `duration`: required, greater than 0.
+- `glob`: optional, relative to the node data directory, must not contain `..`.
+  Empty `glob` faults every file.
 
 **`isolate_object_store`** blackholes, resets, or degrades one node's proxy
 in front of `topology.object_store.upstream`. Peer links and client links
@@ -811,6 +859,16 @@ non-empty, or `record_count.contains` is non-empty, or `command.command` is
 non-empty, `checkRules` runs and `for_each` is not used. Otherwise `checkAcks`
 runs.
 
+**`check.verify_acks`** (bool, default: `false`). After the primary checkers
+and `check.convergence`, Fuss reads every key that has a `StatusOK` write.
+A failed read-back is `LOST WRITE`. An indeterminate read-back is `UNKNOWN`.
+Zero successful writes is `FAIL` with reason `no_acknowledged_writes`.
+Requires a KV driver with get read-back: `http_kv` needs `workload.get`;
+`exec_op` needs `workload.exec.get` or `workload.exec.command` and rejects
+bank mode; `resp_kv` and `pipe_kv` are accepted. `pipe_op` is rejected
+(`check.verify_acks is not supported for pipe_op; verify acks via FUSS_HISTORY_PATH in check.convergence`).
+`list_append` is rejected. Example: `verify_acks: true`
+
 ### Invariants check (`check.kind: invariants`)
 
 Runs a command after recovery and parses newline-delimited JSON objects from
@@ -850,7 +908,10 @@ If `check.convergence` is present and `cmd` is empty, load fails with exit `2`.
 **`check.convergence.cmd`** (argv, required to enable). Expanded with the same
 `${id}`, `${addr}`, `${data_dir}`, and related topology placeholders as node
 start. The child also receives `FUSS_TARGET_*` for that node. Fuss execs argv
-directly.
+directly. `${FUSS_HISTORY_PATH}` and the `FUSS_HISTORY_PATH` environment
+variable name a temporary NDJSON file of every `StatusOK` and `StatusInfo` op
+from the trial history. Fuss removes that file on every convergence exit path.
+Use it when `check.verify_acks` cannot run, including `pipe_op`.
 
 **`check.convergence.timeout`** (duration, required). Maximum wait after heal.
 

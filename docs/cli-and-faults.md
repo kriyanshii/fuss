@@ -84,16 +84,35 @@ Network actions affect TCP traffic routed through Fuss proxies. Enable `topology
 
 | Action or trigger | Effect |
 | --- | --- |
-| `kill_node` | Sends `SIGKILL` to one node and restarts it after `restart_delay`. Omit the delay for an immediate restart. |
+| `kill_node` | Sends `SIGKILL` to one node and restarts it after `restart_delay`. Omit the delay for an immediate restart. Optional `corrupt` mutates one regular file under that node's `data_dir` after the process exits and before restart. |
 | `pause_node` | Sends `SIGSTOP` to the targeted node process group(s) (`-pgid`, `scope: single`, `majority`, or `all`) to simulate GC pauses or VM stalls, and schedules `SIGCONT` after `pause_duration` (default `2s`). `heal_all`, end-of-schedule recovery, and teardown resume paused nodes immediately. |
 | `fault.after.file` | Waits until a file matches the configured glob and contains the marker, then applies the one-shot `fault.isolate` or `fault.pause`. |
 | `kill.at: file` | Uses the matching file and marker to time the trial's `SIGKILL`. For a topology, this ends the runner's hold process so the trial can enter its check. Use `kill.at: delay` for a seeded delay. |
 
 For node-targeted nemesis actions, set `target` to an explicit index such as `"0"` or `node_0`, use `random` for a seeded draw, or use `leader` with a `node_file` on the action or nemesis. `cut_link` takes these selectors in `from` and `to`. A one-shot isolate can use a fixed `node` or read the target from `node_file` when its trigger fires.
 
+### `kill_node` minority-replica corruption
+
+Set `corrupt` on a `kill_node` action to flip one byte (`mode: bitflip`) or shorten one regular file (`mode: truncate`) under the killed node's `data_dir`:
+
+```yaml
+nemesis:
+  actions:
+    - type: kill_node
+      target: "0"
+      restart_delay: 2s
+      corrupt:
+        mode: bitflip
+        glob: "*.db"
+```
+
+`corrupt` is valid only on `kill_node` and only when the cluster has at least 3 replicas. `glob` is relative to `data_dir`, must not contain `..`, and matches regular files only. YAML load rejects `corrupt` on `cut_link`, `isolate_client`, `power_cut`, and other non-`kill_node` actions, and rejects an explicit schedule that names more than `(N-1)/2` distinct replicas. `random` and `leader` stay load-legal; at runtime Fuss refuses a newly resolved replica that would exceed that minority budget, records `corrupt refused: node N would exceed minority budget B`, skips the write, and still restarts the killed node. Re-corrupting a replica already inside the budget is allowed.
+
+The mutation runs after `SIGKILL` and process exit, then calls `Sync()` before restart. The nemesis event records `corrupt_path`, `corrupt_mode`, `corrupt_offset`, `corrupt_bytes`, and `corrupt_at`. The mutation RNG hashes the trial seed, scheduled fire offset, node index, mode, and glob, so shrinking the schedule does not change the chosen file or offset.
+
 ## Clock and process faults
 
-Process faults are `kill_node` (`SIGKILL` plus restart) and `pause_node` (`SIGSTOP` / `SIGCONT` on the node process group). `pause_node` is the stall used to simulate GC pauses or VM freezes. `heal_all`, end-of-schedule recovery, and teardown resume paused nodes immediately.
+Process faults are `kill_node` (`SIGKILL` plus restart, with optional minority-replica `corrupt`) and `pause_node` (`SIGSTOP` / `SIGCONT` on the node process group). `pause_node` is the stall used to simulate GC pauses or VM freezes. `heal_all`, end-of-schedule recovery, and teardown resume paused nodes immediately.
 
 Fuss does not inject clock skew or warp time. Go reads clocks via vDSO, so faking time on unmodified binaries would need VMs, `ptrace`, or root, which is a [roadmap non-goal](../ROADMAP.md). Target clocks stay non-deterministic. Histories and `nemesis_events.json` share one monotonic `scheduleStart` clock. Pick Workers IO or Antithesis when you need virtualized clock skew; see [architecture-and-comparison.md](architecture-and-comparison.md).
 
@@ -179,7 +198,9 @@ Three-run `ops/s`: `exec_op` workers=1 `209.3`, `208.7`, `203.7`; `pipe_kv` work
 
 ### Process and environment contract
 
-Fuss starts one persistent subprocess per worker slot with `Setpgid: true`. The host writes one JSON object per line to stdin and reads one JSON object per line from stdout. Stderr is diagnostics only and is kept in a 4 KiB ring buffer. The worker environment includes `FUSS_WORKER_ID`, `FUSS_CLIENT_ADDRS`, and `FUSS_NODE_COUNT`, plus any `workload.env` entries.
+Fuss starts one persistent subprocess per worker slot with `Setpgid: true`. Each slot owns one Jepsen history PID at a time; a timeout, bad frame, or crash retires that PID and respawns the slot. The host writes one JSON object per line to stdin and reads one JSON object per line from stdout. Stderr is diagnostics only and is kept in a 4 KiB ring buffer. The worker environment includes `FUSS_WORKER_ID`, `FUSS_CLIENT_ADDRS`, and `FUSS_NODE_COUNT`, plus any `workload.env` entries.
+
+Workers must write protocol frames only to stdout. Send incidental logs to stderr. In Go, keep the protocol writer, then set `os.Stdout = os.Stderr` before serving NDJSON so a stray print cannot corrupt the frame stream.
 
 ### v1 wire frames
 

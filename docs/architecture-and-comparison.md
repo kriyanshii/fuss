@@ -39,6 +39,12 @@ When to choose a deterministic hypervisor instead: pick Workers IO or Antithesis
 
 `pkg/elle` is the standalone zero-dependency Adya 8-model `list-append` checker. See [`pkg/elle/README.md`](../pkg/elle/README.md).
 
+## YAML target contract boundary
+
+Legacy YAML data-assertion matchers (`jsonPathEquals`, `countMatchingFiles`, `waitFileContains`, and `matchYAMLRule`) are frozen. Do not extend them. New target-specific checks belong in an external worker or a `check.convergence` probe.
+
+External convergence probes receive `FUSS_HISTORY_PATH` in both template variables and `cmd.Env`. The path points to a temporary NDJSON file of every `StatusOK` and `StatusInfo` op from the trial history. Fuss removes that file on every convergence exit path. Custom targets can use the file to verify durability without a sidecar ack log. Probe commands and `kill_node` `corrupt` are listed in [cli-and-faults.md](cli-and-faults.md).
+
 ## crashfs
 
 Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesystem (`/dev/fuse` + `fusermount3`/`fusermount`, no `sudo`) at each node's `${data_dir}`. See [internal/crashfs/README.md](../internal/crashfs/README.md) for full semantics.
@@ -52,7 +58,7 @@ The `power_cut` action, scopes, and torn-write option are listed in [cli-and-fau
 
 ## Limits
 
-Disk I/O errors (`EIO` injection), silent disk corruption, and writeback reordering are outside Fuss's fault model. Torn writes are opt-in on `power_cut` (`torn_writes: true`) for POSIX `write`/`fsync` WAL and block-file engines. Network faults are limited to the TCP traffic routed through its proxies.
+Disk I/O errors (`EIO` injection), storage-stack silent corruption, and writeback reordering are outside Fuss's fault model. Opt-in `kill_node` `corrupt` mutates one regular file on a minority replica after `SIGKILL`; it is not a FUSE or disk-firmware fault. Torn writes are opt-in on `power_cut` (`torn_writes: true`) for POSIX `write`/`fsync` WAL and block-file engines. Network faults are limited to the TCP traffic routed through its proxies.
 
 Target goroutines, clocks, and disk I/O stay non-deterministic. Fuss is a seeded fault schedule and a checker, which is the boundary with a full-stack deterministic hypervisor. Architecture notes and non-goals are in [roadmap.md](roadmap.md).
 

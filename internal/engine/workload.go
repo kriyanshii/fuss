@@ -1162,6 +1162,11 @@ func jsonErrorText(doc any, path string) string {
 	return string(b)
 }
 
+// Frozen YAML data-assertion matchers: jsonPathEquals, countMatchingFiles,
+// waitFileContains, and matchYAMLRule live in yaml_target.go. Do not extend
+// those matchers. New target-specific checks belong in an external worker
+// or a check.convergence probe that can read FUSS_HISTORY_PATH.
+//
 // jsonPathIsError reports whether path holds a value that means the call
 // was refused. null, "", false, an empty array, and an empty object do not.
 func jsonPathIsError(v any, path string) bool {

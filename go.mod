@@ -1,6 +1,6 @@
 module github.com/kriyanshii/fuss
 
-go 1.27.2
+go 1.26.0
 
 require (
 	github.com/anishathalye/porcupine v1.3.1

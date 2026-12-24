@@ -13,8 +13,9 @@ Fuss starts your server binaries locally, injects faults, and checks client hist
 The demo reads a saved trial and its reduced schedule, then runs `fuss explain`. One leader restart left writes unconfirmed throughout the five-second recovery check. All three filers later converged.
 
 * **Run locally or in CI.** Use a laptop or a GitHub Actions runner without recompiling your target or running Docker inside Docker.
-* **Replay real faults.** Partition TCP links, kill processes, or corrupt files on a minority of replicas. Simulate power loss with `crashfs` on Linux with FUSE.
-* **Trace a failure.** Save the trial with `fuss -save-bundle`, remove unrelated faults with `fuss shrink`, then use `fuss explain` to see the sequence of events.
+* **Speak the target's wire protocol.** Zero-dependency workers cover HTTP, Redis/RESP, PostgreSQL, MySQL, and NATS through stdlib-only `pipe_op` / `pipe_kv` processes.
+* **Replay real faults.** Partition TCP links, kill processes, or corrupt files on a minority of replicas. Simulate power loss with `crashfs` on Linux with FUSE, and inject `ENOSPC`/`EIO` with `disk_error`.
+* **Trace a failure.** Save the trial with `fuss -save-bundle`, remove unrelated faults with `fuss shrink`, then use `fuss explain` to see the sequence of events. `fuss explore scenario.yaml` sweeps capability-gated fault templates, shrinks the first failure, and replays it.
 
 > Jepsen-style fault injection for local development and CI.
 
@@ -44,7 +45,7 @@ The 10/10 `-replay-bundle` gate applies from IceFireDB #1082 onward. See the [fu
 
 ## 60-second quickstart
 
-Go 1.27.2+. Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
+Go 1.26.0+. Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
 
 Install from a release binary, or:
 
@@ -78,7 +79,10 @@ fuss -target ./my-server -target-config scenario.yaml -n 20 -strict-exit -json -
 fuss explain /tmp/failed/seed-1
 fuss -replay-bundle /tmp/failed/seed-1 -target ./my-server
 fuss shrink /tmp/failed/seed-1
+fuss explore --max-trials 20 --out /tmp/explore scenario.yaml
 ```
+
+`fuss explore` sweeps the templates the scenario can run, shrinks the first non-PASS trial, and replays that schedule.
 
 A 3-node starter:
 
@@ -120,7 +124,7 @@ A non-PASS trial exits `1`. `-strict-exit` exits `4` when every failure is incon
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
 | `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
 
-`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle. `fuss shrink <bundle-dir>` reduces that bundle's nemesis schedule while keeping the verdict. Every flag is in [`docs/cli-and-faults.md`](docs/cli-and-faults.md) and [`docs/cli.md`](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [`STABILITY.md`](STABILITY.md).
+`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle. `fuss shrink <bundle-dir>` reduces that bundle's nemesis schedule while keeping the verdict. `fuss explore scenario.yaml` runs the automated sweep → shrink → replay discovery loop. Every flag is in [`docs/cli-and-faults.md`](docs/cli-and-faults.md#fuss-explore) and [`docs/cli.md`](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [`STABILITY.md`](STABILITY.md).
 
 Do not write into the target's data dir. Fuss does not.
 
@@ -190,7 +194,7 @@ Each seed gets a verdict for its configured check. `UNKNOWN` means the trial cou
 
 A `PASS` means the configured checks passed for the faults exercised in that trial. See [Found in the wild](docs/benchmarks.md#found-in-the-wild) for upstream issues surfaced or reproduced with Fuss.
 
-Disk I/O errors (`EIO` injection), silent corruption on live nodes, and writeback reordering are outside Fuss's fault model. Torn writes are opt-in on `power_cut` (`torn_writes: true`). Clock skew is not a Fuss fault: process stalls use `pause_node`. Details: [`docs/cli-and-faults.md`](docs/cli-and-faults.md).
+Fuss injects `crashfs` `power_cut` (unsynced writes discarded, or opt-in torn writes with `torn_writes: true`), `disk_error` `ENOSPC`/`EIO` on a minority replica, minority `kill_node` `corrupt`, and TCP RST, partition, and degrade through the proxy. Intentionally out of scope: `clock_jump`, silent corruption on live nodes, and kernel writeback reordering. Process stalls use `pause_node`. Details: [`docs/cli-and-faults.md`](docs/cli-and-faults.md).
 
 ## How Verification Works
 

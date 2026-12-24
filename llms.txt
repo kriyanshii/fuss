@@ -101,6 +101,8 @@ fuss explain ./bundles/run/seed-1
 fuss -replay-bundle ./bundles/run/seed-1
 ```
 
+`fuss explore scenario.yaml` sweeps capability-gated templates, shrinks the first failure, and replays it.
+
 ## Guardrails
 
 - Never weaken invariants, stretch `nemesis.duration` into idle time, or add `known_bugs:` to force a pass.

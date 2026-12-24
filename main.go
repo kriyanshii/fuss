@@ -43,6 +43,9 @@ func main() {
 			return
 		case cliSubcommands[2]:
 			// shrink is dispatched inside engine.Main.
+		case "explore":
+			exitProcess(runExplore(os.Args[2:]))
+			return
 		default:
 			fmt.Fprintf(os.Stderr, "fuss: unexpected argument %q (subcommands: %s)\n", os.Args[1], strings.Join(cliSubcommands, ", "))
 			exitProcess(2)

@@ -2,6 +2,10 @@
 
 Release notes moved from the README. The v1.0.0 contract for exit codes, `-json` fields, failure bundles, and accepted YAML keys is [STABILITY.md](STABILITY.md).
 
+## Unreleased
+
+- **`FUSS_BOOTSTRAP_SYNC`:** Dolt and immudb `crashfs` ready probes can create the initial schema and recursively fsync the data directory before warmup, so a later `power_cut` does not treat an unsynced bootstrap as target durability.
+
 ## v1.4.0 (2026-12-22)
 
 - **Persistent NDJSON workers:** `workload.driver` `pipe_kv` and `pipe_op` keep one subprocess per worker slot and speak protocol 1 on stdin/stdout.

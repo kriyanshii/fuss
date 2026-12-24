@@ -10,6 +10,14 @@ import (
 	"github.com/kriyanshii/fuss/internal/engine"
 )
 
+func TestREADMEToykvQuickstartCommand(t *testing.T) {
+	body := readDoc(t, "README.md")
+	want := "./fuss -target-config=examples/toykv/toykv.yaml -seed=1 -n=10 -json"
+	if !strings.Contains(body, want) {
+		t.Fatalf("README.md missing exact Step 1 invocation %q", want)
+	}
+}
+
 func TestSubcommandsDocumented(t *testing.T) {
 	docs := []string{"README.md", "docs/cli.md", "docs/cli-and-faults.md", "skills/fuss/SKILL.md"}
 	bodies := make([]string, len(docs))

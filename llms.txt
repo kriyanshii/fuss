@@ -38,6 +38,8 @@ Fuss tests unmodified binaries against their documented guarantees using YAML sc
 
 Default to everyday faults before `crashfs`: `kill_node` (`SIGKILL`) and TCP-proxy `cut_link` (`mode: reset`, `blackhole`, or `degraded`) and `partition_halves`. Use Linux `crashfs` `power_cut` only when the target promises power-loss durability (`topology.crash_fs: true`). Give each service a named `topology.roles` entry and its own `binary:`. Set `sidecar: true` for helpers you do not partition. For non-KV systems, set `check.kind: invariants` with `always` safety checks and `sometimes` coverage checks. Search open and recently closed GitHub issues before filing.
 
+Storage and ack checks, schemas in [docs/cli-and-faults.md](docs/cli-and-faults.md): `disk_error` (`error: enospc|eio`) needs `topology.crash_fs: true` and at least 3 replicas; minority `kill_node` `corrupt` (`mode: bitflip|truncate`) needs at least 3 replicas; `check.verify_acks: true` re-reads acknowledged KV writes; `pipe_op` durability uses `FUSS_HISTORY_PATH` in `check.convergence`.
+
 ## Minimal Multi-Role + Invariants YAML
 
 `nemesis.duration` and `nemesis.interval` are required. Actions use `type`, and `cut_link` requires `mode` (`reset`, `blackhole`, or `degraded`). Two or more non-sidecar roles turn on peer proxies, which is what makes `${peer_proxy_to_server}` a real address.
@@ -100,6 +102,8 @@ fuss -target-config scenario.yaml -seed 1 -n 5 -strict-exit -json -save-failed-b
 fuss explain ./bundles/run/seed-1
 fuss -replay-bundle ./bundles/run/seed-1
 ```
+
+`fuss explore scenario.yaml` sweeps capability-gated templates, shrinks the first failure, and replays it.
 
 ## Guardrails
 

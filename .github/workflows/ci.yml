@@ -23,6 +23,49 @@ jobs:
     - name: Build
       run: go build -v -o fuss .
 
+    - name: README toykv quickstart
+      run: |
+        set -euo pipefail
+        go build -o toykv ./examples/toykv
+        set +e
+        ./fuss -target-config=examples/toykv/toykv.yaml -seed=1 -n=10 -json > toykv-quickstart.jsonl
+        rc=$?
+        set -e
+        if [ "$rc" -ne 1 ]; then
+          echo "fuss exited $rc, want 1"
+          cat toykv-quickstart.jsonl
+          exit 1
+        fi
+        python3 - <<'PY'
+        import json, sys
+        lost = 0
+        bad_label = 0
+        trials = 0
+        with open("toykv-quickstart.jsonl") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if rec.get("type") != "trial":
+                    continue
+                trials += 1
+                evidence = rec.get("evidence") or {}
+                acks = evidence.get("acks") or 0
+                if rec.get("verdict") == "LOST WRITE" and acks > 0:
+                    lost += 1
+                if acks > 0 and rec.get("label") == "before-start":
+                    bad_label += 1
+                    print("before-start with acks:", rec)
+        if trials == 0:
+            sys.exit("no trial lines in toykv quickstart JSONL")
+        if lost < 1:
+            sys.exit("no LOST WRITE trial with acks > 0")
+        if bad_label:
+            sys.exit("%d trial(s) labeled before-start with acks > 0" % bad_label)
+        print("quickstart guard: trials=%d lost_write_with_acks=%d" % (trials, lost))
+        PY
+
     - name: Run go vet
       run: go vet ./...
 

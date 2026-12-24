@@ -27,12 +27,12 @@ func TestExploreTemplateMarshalReload(t *testing.T) {
 			path:        fixture,
 			corruptGlob: "*.db",
 			want: []string{
-				"base", "kill_node", "pause_node", "power_cut", "cut_link",
+				"base", "kill_node", "pause_node", "power_cut", "disk_error_enospc", "cut_link",
 				"partition_and_kill", "kill_corrupt_bitflip", "kill_corrupt_truncate",
 			},
 		},
 	}
-	required := []string{"base", "kill_node", "pause_node", "cut_link", "power_cut", "kill_corrupt_bitflip", "kill_corrupt_truncate"}
+	required := []string{"base", "kill_node", "pause_node", "cut_link", "power_cut", "disk_error_enospc", "kill_corrupt_bitflip", "kill_corrupt_truncate"}
 	seen := map[string]bool{}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -49,6 +49,9 @@ func TestExploreTemplateMarshalReload(t *testing.T) {
 				cloned, err := cloneExploreConfig(cfg, template, tc.corruptGlob)
 				if err != nil {
 					t.Fatalf("%s clone: %v", template, err)
+				}
+				if template == "disk_error_enospc" {
+					assertDiskErrorEnospcAction(t, cloned)
 				}
 				path := filepath.Join(t.TempDir(), "scenario.yaml")
 				body, err := yaml.Marshal(cloned)
@@ -69,6 +72,23 @@ func TestExploreTemplateMarshalReload(t *testing.T) {
 		if !seen[name] {
 			t.Fatalf("round-trip never exercised template %s", name)
 		}
+	}
+}
+
+func assertDiskErrorEnospcAction(t *testing.T, cfg *YAMLScenarioConfig) {
+	t.Helper()
+	if len(cfg.Nemesis.Actions) != 1 {
+		t.Fatalf("disk_error_enospc actions = %+v, want 1", cfg.Nemesis.Actions)
+	}
+	a := cfg.Nemesis.Actions[0]
+	if a.Type != "disk_error" || a.Target != "random" || a.Error != "enospc" || a.Duration != "4s" {
+		t.Fatalf("disk_error_enospc action = %+v", a)
+	}
+	if strings.Join(a.Ops, ",") != "write,fsync" {
+		t.Fatalf("disk_error_enospc ops = %v, want [write fsync]", a.Ops)
+	}
+	if strings.TrimSpace(a.Glob) != "" {
+		t.Fatalf("disk_error_enospc glob = %q, want empty", a.Glob)
 	}
 }
 

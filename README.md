@@ -13,8 +13,9 @@ Fuss starts your server binaries locally, injects faults, and checks client hist
 The demo reads a saved trial and its reduced schedule, then runs `fuss explain`. One leader restart left writes unconfirmed throughout the five-second recovery check. All three filers later converged.
 
 * **Run locally or in CI.** Use a laptop or a GitHub Actions runner without recompiling your target or running Docker inside Docker.
-* **Replay real faults.** Partition TCP links, kill processes, or corrupt files on a minority of replicas. Simulate power loss with `crashfs` on Linux with FUSE.
-* **Trace a failure.** Save the trial with `fuss -save-bundle`, remove unrelated faults with `fuss shrink`, then use `fuss explain` to see the sequence of events.
+* **Speak the target's wire protocol.** Zero-dependency workers cover HTTP, Redis/RESP, PostgreSQL, MySQL, and NATS through stdlib-only `pipe_op` / `pipe_kv` processes.
+* **Replay real faults.** Partition TCP links, kill processes, or corrupt files on a minority of replicas. Simulate power loss with `crashfs` on Linux with FUSE, and inject `ENOSPC`/`EIO` with `disk_error`.
+* **Trace a failure.** Save the trial with `fuss -save-bundle`, remove unrelated faults with `fuss shrink`, then use `fuss explain` to see the sequence of events. `fuss explore scenario.yaml` sweeps capability-gated fault templates, shrinks the first failure, and replays it.
 
 > Jepsen-style fault injection for local development and CI.
 
@@ -31,12 +32,12 @@ Paste this into a coding agent:
 | Target | What broke |
 | --- | --- |
 | [VaultS3](examples/vaults3/) | **Confirmed uploads disappear.** After `power_cut`, an HTTP 200 upload returned 404 (`LOST WRITE`). The fix passed 10/10 replays. [Issue #66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66) · [Fix](https://github.com/Kodiqa-Solutions/VaultS3/commit/043273d3) |
-| [SeaweedFS 4.55](examples/seaweedfs/) | **Writes stall during failover.** One `kill_node` on the master leader reproduced `UNAVAILABLE` in 10/10 replays. All three filers later converged. [Issue #14305](https://github.com/seaweedfs/seaweedfs/issues/14305) |
+| [SeaweedFS 4.55](examples/seaweedfs/) | **Writes stall during failover.** One `kill_node` on the master leader reproduced `UNAVAILABLE` in 10/10 replays. All three filers later converged. [Issue #14305](https://github.com/seaweedfs/seaweedfs/issues/14305) · [Fix](https://github.com/seaweedfs/seaweedfs/pull/14309) |
 | [IceFireDB](examples/icefiredb/) | **Confirmed keys disappear.** A single-node `power_cut` reset Raft storage (`NONLINEARIZABLE`). The fix passed 10/10 replays. [Issue #1082](https://github.com/IceFireDB/IceFireDB/issues/1082) · [Fix](https://github.com/IceFireDB/IceFireDB/pull/1083) |
 | [OpenBao](examples/openbao/) | **Clients reach different clusters.** After `power_cut`, declarative initialization split the cluster in 10/10 runs. [Issue #4690](https://github.com/openbao/openbao/issues/4690) |
 | [Dagu](examples/dagu/) | **Accepted workflows disappear.** A `power_cut` lost 27 of 55 acknowledged runs on seed 1 (`LOST_RUN`). [Issue #5168](https://github.com/dagucloud/dagu/issues/5168) · [Fix](https://github.com/dagucloud/dagu/pull/5172) |
 | [Dkron](examples/dkron/) | **A job marked successful blocks its next run for four hours.** A leader change during `pause_node` stranded the completion report. [Issue #2131](https://github.com/dkron-io/dkron/issues/2131) · [Fix](https://github.com/dkron-io/dkron/pull/2132) |
-| [Dolt v2.8.6](examples/dolt/) | **Transactions violate serializable isolation.** Concurrent list appends produced write skew on 3/3 seeds (`ISOLATION VIOLATION`). [Scenario](examples/dolt/scenario_dolt_serializable.yaml) |
+| [Dolt v2.8.6](examples/dolt/) | **Transactions violate serializable isolation.** Concurrent list appends produced write skew on 3/3 seeds (`ISOLATION VIOLATION`). [Issue #13063](https://github.com/dolthub/dolt/issues/13063) · [Fix](https://github.com/dolthub/dolt/pull/13068) |
 
 **Outside the 10/10 replay gate** — [t4 v1.7.0](https://github.com/t4db/t4/issues/484) lost confirmed writes after leader disk replacement in 6/10 replays. [PR #487](https://github.com/t4db/t4/pull/487) fixed both the Go implementation and the [TLA+ model](https://github.com/t4db/t4/blob/29641364c2ebf0fe8d93b42ca2acba798bfb9150/specs/tla/election/Election.tla).
 
@@ -44,7 +45,7 @@ The 10/10 `-replay-bundle` gate applies from IceFireDB #1082 onward. See the [fu
 
 ## 60-second quickstart
 
-Go 1.27.2+. Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
+Go 1.26.0+. Prebuilt Linux and macOS binaries, plus `checksums.txt`, are on the [GitHub Releases](https://github.com/kriyanshii/fuss/releases) page.
 
 Install from a release binary, or:
 
@@ -78,7 +79,10 @@ fuss -target ./my-server -target-config scenario.yaml -n 20 -strict-exit -json -
 fuss explain /tmp/failed/seed-1
 fuss -replay-bundle /tmp/failed/seed-1 -target ./my-server
 fuss shrink /tmp/failed/seed-1
+fuss explore --max-trials 20 --out /tmp/explore scenario.yaml
 ```
+
+`fuss explore` sweeps the templates the scenario can run, shrinks the first non-PASS trial, and replays that schedule.
 
 A 3-node starter:
 
@@ -120,7 +124,7 @@ A non-PASS trial exits `1`. `-strict-exit` exits `4` when every failure is incon
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
 | `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
 
-`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle. `fuss shrink <bundle-dir>` reduces that bundle's nemesis schedule while keeping the verdict. Every flag is in [`docs/cli-and-faults.md`](docs/cli-and-faults.md) and [`docs/cli.md`](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [`STABILITY.md`](STABILITY.md).
+`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle. `fuss shrink <bundle-dir>` reduces that bundle's nemesis schedule while keeping the verdict. `fuss explore scenario.yaml` runs the automated sweep → shrink → replay discovery loop. Every flag is in [`docs/cli-and-faults.md`](docs/cli-and-faults.md#fuss-explore) and [`docs/cli.md`](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [`STABILITY.md`](STABILITY.md).
 
 Do not write into the target's data dir. Fuss does not.
 
@@ -190,7 +194,7 @@ Each seed gets a verdict for its configured check. `UNKNOWN` means the trial cou
 
 A `PASS` means the configured checks passed for the faults exercised in that trial. See [Found in the wild](docs/benchmarks.md#found-in-the-wild) for upstream issues surfaced or reproduced with Fuss.
 
-Disk I/O errors (`EIO` injection), silent corruption on live nodes, and writeback reordering are outside Fuss's fault model. Torn writes are opt-in on `power_cut` (`torn_writes: true`). Clock skew is not a Fuss fault: process stalls use `pause_node`. Details: [`docs/cli-and-faults.md`](docs/cli-and-faults.md).
+Fuss injects `crashfs` `power_cut` (unsynced writes discarded, or opt-in torn writes with `torn_writes: true`), `disk_error` `ENOSPC`/`EIO` on a minority replica, minority `kill_node` `corrupt`, and TCP RST, partition, and degrade through the proxy. Intentionally out of scope: `clock_jump`, silent corruption on live nodes, and kernel writeback reordering. Process stalls use `pause_node`. Details: [`docs/cli-and-faults.md`](docs/cli-and-faults.md).
 
 ## How Verification Works
 

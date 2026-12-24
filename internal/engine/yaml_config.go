@@ -54,8 +54,8 @@ type yamlKnownBug struct {
 // yamlTopology starts N peer processes (nodes:) or named heterogeneous roles
 // (roles:) for one trial. Empty Nodes and empty Roles means no topology.
 type yamlTopology struct {
-	Nodes          int             `yaml:"nodes"`
-	Roles          []yamlTopoRole  `yaml:"roles"`
+	Nodes          int             `yaml:"nodes,omitempty"`
+	Roles          []yamlTopoRole  `yaml:"roles,omitempty"`
 	CrashFS        bool            `yaml:"crash_fs"`
 	CrashFSIOMode  string          `yaml:"crash_fs_io_mode"` // "write_through" (default) or "direct"
 	DataDir        string          `yaml:"data_dir"`
@@ -69,6 +69,17 @@ type yamlTopology struct {
 	StopGrace      string          `yaml:"stop_grace"`
 
 	specs []topologyNodeSpec
+}
+
+// MarshalYAML omits the compiled topology.nodes value that role-based
+// scenarios fill in during load. Reload rejects nodes and roles together.
+func (t yamlTopology) MarshalYAML() (interface{}, error) {
+	type plain yamlTopology
+	p := plain(t)
+	if len(p.Roles) > 0 {
+		p.Nodes = 0
+	}
+	return p, nil
 }
 
 // yamlObjectStore fronts one shared upstream with a proxy.Link per node.
@@ -244,16 +255,16 @@ type yamlNemesisAction struct {
 	TornWrites    bool             `yaml:"torn_writes"`
 	SectorSize    int              `yaml:"sector_size"`
 	Name          string           `yaml:"name"`
-	Cmd           []string         `yaml:"cmd"`
-	HealCmd       []string         `yaml:"heal_cmd"`
+	Cmd           []string         `yaml:"cmd,omitempty"`
+	HealCmd       []string         `yaml:"heal_cmd,omitempty"`
 	Duration      string           `yaml:"duration"`
 	Timeout       string           `yaml:"timeout"`
 	OnError       string           `yaml:"on_error"`
-	ExpectExit    []int            `yaml:"expect_exit"`
+	ExpectExit    []int            `yaml:"expect_exit,omitempty"`
 	Corrupt       *yamlCorruptSpec `yaml:"corrupt,omitempty"`
-	Error         string           `yaml:"error"`
-	Ops           []string         `yaml:"ops"`
-	Glob          string           `yaml:"glob"`
+	Error         string           `yaml:"error,omitempty"`
+	Ops           []string         `yaml:"ops,omitempty"`
+	Glob          string           `yaml:"glob,omitempty"`
 
 	latency      time.Duration
 	jitter       time.Duration
@@ -424,13 +435,13 @@ func (s *stringOrSlice) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type yamlExecWorkload struct {
-	Mode        string   `yaml:"mode"`
-	Command     []string `yaml:"command"`
-	Put         []string `yaml:"put"`
-	Get         []string `yaml:"get"`
-	Cas         []string `yaml:"cas"`
-	TransferCmd []string `yaml:"transfer_cmd"`
-	ReadAllCmd  []string `yaml:"read_all_cmd"`
+	Mode        string   `yaml:"mode,omitempty"`
+	Command     []string `yaml:"command,omitempty"`
+	Put         []string `yaml:"put,omitempty"`
+	Get         []string `yaml:"get,omitempty"`
+	Cas         []string `yaml:"cas,omitempty"`
+	TransferCmd []string `yaml:"transfer_cmd,omitempty"`
+	ReadAllCmd  []string `yaml:"read_all_cmd,omitempty"`
 }
 
 type yamlAck struct {

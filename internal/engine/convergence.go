@@ -398,7 +398,7 @@ func (y *YAMLAdapter) probeConvergenceNode(ctx context.Context, t *BaseTrial, rt
 	if path := vars["FUSS_HISTORY_PATH"]; path != "" {
 		env = setEnvVar(env, "FUSS_HISTORY_PATH", path)
 	}
-	stdout, exit, started, overflow := runConvergenceProbe(ctx, argv, env, remain)
+	stdout, exit, started, overflow := runConvergenceProbe(ctx, y.anchorArgv(argv), env, remain)
 	if overflow {
 		return res
 	}

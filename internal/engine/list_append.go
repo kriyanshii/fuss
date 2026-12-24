@@ -44,7 +44,7 @@ const (
 type yamlListAppend struct {
 	Endpoint           string   `yaml:"endpoint"`
 	Models             []string `yaml:"models"`
-	Concurrency        int      `yaml:"concurrency"`
+	Concurrency        int      `yaml:"concurrency,omitempty"`
 	OpsPerTxn          int      `yaml:"ops_per_txn"`
 	KeyCount           int      `yaml:"key_count"`
 	MaxWritesPerKey    int      `yaml:"max_writes_per_key"`
@@ -88,6 +88,18 @@ func (c *yamlListAppend) UnmarshalYAML(n *yaml.Node) error {
 	*c = yamlListAppend(tmp)
 	c.present = true
 	return nil
+}
+
+// MarshalYAML omits the default concurrency filled in during load. An omitted
+// value reloads as the same default; emitting 8 would look explicit and then
+// fail the pipe_op workers match.
+func (c yamlListAppend) MarshalYAML() (interface{}, error) {
+	type plain yamlListAppend
+	p := plain(c)
+	if p.Concurrency == listAppendDefaultConcurrency && !c.concurrencyExplicit {
+		p.Concurrency = 0
+	}
+	return p, nil
 }
 
 func (c *yamlListAppend) enabled() bool {

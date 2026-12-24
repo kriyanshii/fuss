@@ -1064,7 +1064,7 @@ func (y *YAMLAdapter) startTopology(t *BaseTrial, log *os.File) (holdCmd *exec.C
 					}
 				}
 				vars := y.buildNodeVars(t, rt, i, dataDir, ports[i], ports, namedPorts, peerAddrs, nodeProxies, clientPorts, clientProxies, objectProxies)
-				args := anchorArgv(y.expandSlice(spec.Start, vars))
+				args := y.anchorArgv(y.expandSlice(spec.Start, vars))
 				if len(args) == 0 {
 					errs[pos] = fmt.Errorf("topology.start expanded empty for node %s", spec.ID)
 					return
@@ -1406,10 +1406,10 @@ func (y *YAMLAdapter) topologyReadyProbeFor(ctx context.Context, r yamlTopoReady
 		return false, fmt.Sprintf("ready file %s missing %q", p, want), false
 	}
 	if len(r.Command) > 0 {
-		args := anchorArgv(y.expandSlice(r.Command, vars))
+		args := y.anchorArgv(y.expandSlice(r.Command, vars))
 		cmdCtx, cancel := context.WithDeadline(ctx, deadline)
 		defer cancel()
-		cmd := trialCommand(cmdCtx, args[0], args[1:]...)
+		cmd := y.trialCommand(cmdCtx, args[0], args[1:]...)
 		y.applyEnvWithExtra(cmd, vars, roleEnv)
 		if y.allNodesReadyEnabled() || y.cfg.Topology.isRoleBased() {
 			nodeID := vars["id"]
@@ -1888,7 +1888,7 @@ func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []str
 		}
 		rt.mu.Unlock()
 	}
-	args = anchorArgv(args)
+	args = y.anchorArgv(args)
 	if len(args) == 0 {
 		clearRestarting()
 		return fmt.Errorf("node %d: no start args", idx)

@@ -518,7 +518,7 @@ func compileAndValidateTopology(path string, topo *yamlTopology) error {
 // resolveRoleBinary resolves one role's binary specification (expanding env
 // vars, anchoring repo-relative paths, or searching PATH). When raw is empty,
 // fallback is returned.
-func resolveRoleBinary(roleName, raw, fallback string) (string, error) {
+func resolveRoleBinary(roleName, raw, fallback, scenarioPath string) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return fallback, nil
@@ -528,7 +528,7 @@ func resolveRoleBinary(roleName, raw, fallback string) (string, error) {
 		return "", fmt.Errorf("role %q binary %q expanded to empty path", roleName, raw)
 	}
 	if strings.ContainsRune(expanded, filepath.Separator) || strings.ContainsRune(expanded, '/') {
-		p, err := filepath.Abs(anchorRepoRelative(expanded))
+		p, err := filepath.Abs(anchorYAMLRelative(expanded, scenarioPath))
 		if err != nil {
 			return "", fmt.Errorf("role %q binary %q: %w", roleName, expanded, err)
 		}
@@ -565,7 +565,7 @@ func (y *YAMLAdapter) resolveAllRoleBinaries(fallback string) (perNode []string,
 	byRole := make(map[string]string, len(topo.Roles))
 	checksums = make(map[string]string, len(topo.Roles))
 	for _, r := range topo.Roles {
-		resolved, rerr := resolveRoleBinary(r.Name, r.Binary, fallback)
+		resolved, rerr := resolveRoleBinary(r.Name, r.Binary, fallback, y.path)
 		if rerr != nil {
 			return nil, nil, rerr
 		}

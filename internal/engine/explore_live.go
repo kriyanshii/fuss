@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 )
@@ -22,6 +23,7 @@ func (r LiveExploreRunner) RunTrial(ctx context.Context, req TrialRequest) Trial
 		return TrialResult{Outcome: OutcomeInfraError, Err: err}
 	}
 	scenarioPath := filepath.Join(req.OutDir, "scenario.yaml")
+	canonicalizeExploreConfig(req.Config, req.ScenarioPath)
 	body, err := yaml.Marshal(req.Config)
 	if err != nil {
 		return TrialResult{Outcome: OutcomeInfraError, ArtifactDir: req.OutDir, Err: err}
@@ -187,6 +189,69 @@ func (r LiveExploreRunner) Replay(ctx context.Context, artifactDir string, repea
 		}
 	}
 	return ReplayResult{Runs: repeat, Reproduced: hits, Verdicts: verdicts}
+}
+
+// canonicalizeExploreConfig rewrites relative helper, binary, worker, and
+// script paths to absolute paths resolved from the original scenario file.
+func canonicalizeExploreConfig(cfg *YAMLScenarioConfig, scenarioPath string) {
+	if cfg == nil {
+		return
+	}
+	cfg.Binary.Default = canonicalizeHelperPath(cfg.Binary.Default, scenarioPath)
+	for i, extra := range cfg.Binary.Extra {
+		cfg.Binary.Extra[i] = canonicalizeHelperPath(extra, scenarioPath)
+	}
+	cfg.Topology.Start = canonicalizeHelperArgv(cfg.Topology.Start, scenarioPath)
+	cfg.Topology.Ready.Command = canonicalizeHelperArgv(cfg.Topology.Ready.Command, scenarioPath)
+	for i := range cfg.Topology.Roles {
+		cfg.Topology.Roles[i].Binary = canonicalizeHelperPath(cfg.Topology.Roles[i].Binary, scenarioPath)
+		cfg.Topology.Roles[i].Start = canonicalizeHelperArgv(cfg.Topology.Roles[i].Start, scenarioPath)
+		cfg.Topology.Roles[i].Ready.Command = canonicalizeHelperArgv(cfg.Topology.Roles[i].Ready.Command, scenarioPath)
+	}
+	cfg.Workload.Cmd = canonicalizeHelperArgv(cfg.Workload.Cmd, scenarioPath)
+	cfg.Workload.Exec.Command = canonicalizeHelperArgv(cfg.Workload.Exec.Command, scenarioPath)
+	cfg.Workload.Exec.Put = canonicalizeHelperArgv(cfg.Workload.Exec.Put, scenarioPath)
+	cfg.Workload.Exec.Get = canonicalizeHelperArgv(cfg.Workload.Exec.Get, scenarioPath)
+	cfg.Workload.Exec.Cas = canonicalizeHelperArgv(cfg.Workload.Exec.Cas, scenarioPath)
+	cfg.Workload.Exec.TransferCmd = canonicalizeHelperArgv(cfg.Workload.Exec.TransferCmd, scenarioPath)
+	cfg.Workload.Exec.ReadAllCmd = canonicalizeHelperArgv(cfg.Workload.Exec.ReadAllCmd, scenarioPath)
+	cfg.Check.Command.Command = canonicalizeHelperArgv(cfg.Check.Command.Command, scenarioPath)
+	if cfg.Check.Convergence != nil {
+		cfg.Check.Convergence.Cmd = canonicalizeHelperArgv(cfg.Check.Convergence.Cmd, scenarioPath)
+	}
+	for i := range cfg.Nemesis.Actions {
+		cfg.Nemesis.Actions[i].Cmd = canonicalizeHelperArgv(cfg.Nemesis.Actions[i].Cmd, scenarioPath)
+		cfg.Nemesis.Actions[i].HealCmd = canonicalizeHelperArgv(cfg.Nemesis.Actions[i].HealCmd, scenarioPath)
+	}
+	for i := range cfg.Steps {
+		cfg.Steps[i].Command = canonicalizeHelperArgv(cfg.Steps[i].Command, scenarioPath)
+	}
+	for name, ctl := range cfg.Controls {
+		ctl.PlantDir = canonicalizeHelperPath(ctl.PlantDir, scenarioPath)
+		cfg.Controls[name] = ctl
+	}
+}
+
+func canonicalizeHelperArgv(args []string, scenarioPath string) []string {
+	if len(args) == 0 {
+		return args
+	}
+	out := append([]string(nil), args...)
+	for i := range out {
+		out[i] = canonicalizeHelperPath(out[i], scenarioPath)
+	}
+	return out
+}
+
+func canonicalizeHelperPath(arg, scenarioPath string) string {
+	if arg == "" || strings.Contains(arg, "{{") || strings.Contains(arg, "${") {
+		return arg
+	}
+	resolved := anchorYAMLRelative(arg, scenarioPath)
+	if filepath.IsAbs(resolved) {
+		return resolved
+	}
+	return arg
 }
 
 // PrepareLiveExplore resolves the scenario binary and runs scenario controls.

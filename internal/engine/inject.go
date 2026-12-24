@@ -70,26 +70,105 @@ func anchorRepoRelative(arg string) string {
 	return anchorRelativeTo(arg, fussExeDir())
 }
 
+// anchorYAMLRelative resolves a relative helper path for a loaded YAML
+// scenario. Search order is CWD, ancestor directories of the scenario file
+// up to the filesystem root, then the fuss executable directory.
+func anchorYAMLRelative(arg, scenarioPath string) string {
+	if arg == "" || filepath.IsAbs(arg) || strings.ContainsAny(arg, " \t\n\r") || !strings.Contains(arg, "/") {
+		return arg
+	}
+	if resolved := existingFile(arg); resolved != "" {
+		return resolved
+	}
+	if scenarioPath != "" {
+		dir := filepath.Dir(scenarioPath)
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
+		for {
+			if resolved := existingFile(filepath.Join(dir, arg)); resolved != "" {
+				return resolved
+			}
+			parent := filepath.Dir(dir)
+			if parent == dir {
+				break
+			}
+			dir = parent
+		}
+	}
+	if resolved := existingFile(filepath.Join(fussExeDir(), arg)); resolved != "" {
+		return resolved
+	}
+	return arg
+}
+
+func existingFile(path string) string {
+	if path == "" {
+		return ""
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return ""
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return path
+	}
+	return abs
+}
+
 func anchorArgv(args []string) []string {
+	return anchorArgvFrom(args, "")
+}
+
+func anchorArgvFrom(args []string, scenarioPath string) []string {
 	if len(args) == 0 {
 		return args
 	}
 	out := append([]string(nil), args...)
 	for i := range out {
-		out[i] = anchorRepoRelative(out[i])
+		if scenarioPath == "" {
+			out[i] = anchorRepoRelative(out[i])
+			continue
+		}
+		out[i] = anchorYAMLRelative(out[i], scenarioPath)
 	}
 	return out
 }
 
 // trialCommand cancels a shell and any children in its process group.
 func trialCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
-	name = anchorRepoRelative(name)
-	args = anchorArgv(args)
+	return trialCommandFrom(ctx, "", name, args...)
+}
+
+func trialCommandFrom(ctx context.Context, scenarioPath, name string, args ...string) *exec.Cmd {
+	if scenarioPath == "" {
+		name = anchorRepoRelative(name)
+		args = anchorArgv(args)
+	} else {
+		name = anchorYAMLRelative(name, scenarioPath)
+		args = anchorArgvFrom(args, scenarioPath)
+	}
 	cmd := exec.CommandContext(ctx, name, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error { return kill(cmd) }
 	cmd.WaitDelay = 250 * time.Millisecond
 	return cmd
+}
+
+func (y *YAMLAdapter) scenarioPath() string {
+	if y == nil {
+		return ""
+	}
+	return y.path
+}
+
+func (y *YAMLAdapter) anchorArgv(args []string) []string {
+	return anchorArgvFrom(args, y.scenarioPath())
+}
+
+func (y *YAMLAdapter) trialCommand(ctx context.Context, name string, args ...string) *exec.Cmd {
+	return trialCommandFrom(ctx, y.scenarioPath(), name, args...)
 }
 
 func waitTrialCommand(cmd *exec.Cmd) error {

@@ -59,11 +59,12 @@ type ExploreOptions struct {
 
 // TrialRequest is one sweep trial after template cloning.
 type TrialRequest struct {
-	Index    int
-	Template string
-	Seed     int64
-	Config   *YAMLScenarioConfig // cloned config with synthesized nemesis.actions
-	OutDir   string
+	Index        int
+	Template     string
+	Seed         int64
+	Config       *YAMLScenarioConfig // cloned config with synthesized nemesis.actions
+	OutDir       string
+	ScenarioPath string // original scenario path used to resolve relative helpers
 }
 
 // TrialResult is the runner's report for one sweep trial.
@@ -212,11 +213,12 @@ func Explore(ctx context.Context, scenarioPath string, opts ExploreOptions, runn
 		}
 		trialDir := filepath.Join(outDir, fmt.Sprintf("trial-%d", i))
 		req := TrialRequest{
-			Index:    i,
-			Template: template,
-			Seed:     seed,
-			Config:   cloned,
-			OutDir:   trialDir,
+			Index:        i,
+			Template:     template,
+			Seed:         seed,
+			Config:       cloned,
+			OutDir:       trialDir,
+			ScenarioPath: scenarioPath,
 		}
 		result := runner.RunTrial(ctx, req)
 		if result.ArtifactDir == "" {
@@ -372,6 +374,17 @@ func loadExploreScenario(path string) (*YAMLScenarioConfig, error) {
 	return &cfg, nil
 }
 
+// CheckExploreTemplates loads the scenario and rejects illegal --templates
+// before any live control or trial starts.
+func CheckExploreTemplates(scenarioPath string, templates []string, corruptGlob string) error {
+	cfg, err := loadExploreScenario(scenarioPath)
+	if err != nil {
+		return err
+	}
+	_, err = BuildExploreTemplates(cfg, templates, corruptGlob)
+	return err
+}
+
 func cloneExploreConfig(base *YAMLScenarioConfig, template, corruptGlob string) (*YAMLScenarioConfig, error) {
 	cloned, err := deepCloneScenario(base)
 	if err != nil {
@@ -402,7 +415,22 @@ func deepCloneScenario(cfg *YAMLScenarioConfig) (*YAMLScenarioConfig, error) {
 	if err := yaml.Unmarshal(body, &cloned); err != nil {
 		return nil, err
 	}
+	if len(cloned.Topology.Roles) > 0 && cloned.Topology.Nodes == 0 {
+		cloned.Topology.Nodes = roleTopologyNodeCount(cloned.Topology.Roles)
+	}
 	return &cloned, nil
+}
+
+func roleTopologyNodeCount(roles []yamlTopoRole) int {
+	n := 0
+	for _, role := range roles {
+		count := 1
+		if role.Count != nil && *role.Count > 0 {
+			count = *role.Count
+		}
+		n += count
+	}
+	return n
 }
 
 // BuildExploreTemplates returns the applicable templates in fixed order.

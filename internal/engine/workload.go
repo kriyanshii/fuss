@@ -281,6 +281,12 @@ func (w yamlWorkload) pipeConfig() PipeConfig {
 	}.withDefaults()
 }
 
+func (y *YAMLAdapter) pipeConfig() PipeConfig {
+	cfg := y.cfg.Workload.pipeConfig()
+	cfg.Cmd = y.anchorArgv(cfg.Cmd)
+	return cfg
+}
+
 func clientTrialVars(rt *topologyRuntime) map[string]string {
 	if rt == nil {
 		return map[string]string{}
@@ -419,7 +425,7 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 	}
 	var pool *pipePool
 	if isPipeDriver(spec.Driver) {
-		cfg := spec.pipeConfig()
+		cfg := y.pipeConfig()
 		cfg.Cmd = expandPipeCmd(cfg.Cmd, base)
 		cfg.Env = expandPipeEnv(cfg.Env, base)
 		var err error
@@ -511,7 +517,7 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 			if spec.isBank() {
 				w.bankAccounts = spec.bankAccounts
 				w.invokeBank = func(ctx context.Context, op history.OpRecord) history.OpRecord {
-					return spec.runBankOp(ctx, base, log, op)
+					return y.runBankOp(ctx, base, log, op)
 				}
 			}
 			w.loop(ctx, tokens)
@@ -692,7 +698,8 @@ func (w *opRunner) bankOnce(ctx context.Context) {
 	w.log.Append(w.invokeBank(ctx, op))
 }
 
-func (w yamlWorkload) runBankOp(ctx context.Context, base map[string]string, log *history.Log, op history.OpRecord) history.OpRecord {
+func (y *YAMLAdapter) runBankOp(ctx context.Context, base map[string]string, log *history.Log, op history.OpRecord) history.OpRecord {
+	w := y.cfg.Workload
 	vars := maps.Clone(base)
 	vars["target"] = op.Target
 	vars["op"] = op.Op
@@ -701,7 +708,7 @@ func (w yamlWorkload) runBankOp(ctx context.Context, base map[string]string, log
 	if op.Op == history.OpTransfer {
 		args = w.Exec.TransferCmd
 	}
-	args = expandStringList(args, vars)
+	args = y.anchorArgv(expandStringList(args, vars))
 	if op.Op == history.OpTransfer {
 		replace := strings.NewReplacer("${from}", op.From, "${to}", op.To, "${amount}", strconv.FormatInt(op.Amount, 10))
 		for i, arg := range args {
@@ -840,7 +847,7 @@ func (y *YAMLAdapter) execArgs(op string, vars map[string]string) []string {
 	for i, a := range argv {
 		out[i] = expandWorkload(a, vars)
 	}
-	return out
+	return y.anchorArgv(out)
 }
 
 // workloadExecArgv0 lists configured exec_op command argv[0] values with their
@@ -871,11 +878,12 @@ func (y *YAMLAdapter) workloadExecArgv0() [][2]string {
 }
 
 // preflightWorkloadExecs fails before cluster start when an exec_op argv[0]
-// cannot be resolved the same way applyExecOp will (cwd, PATH, or next to fuss).
-// argv[0] values containing "{{" are skipped (runtime templates).
+// cannot be resolved the same way applyExecOp will (cwd, scenario ancestors,
+// PATH, or next to fuss). argv[0] values containing "{{" are skipped
+// (runtime templates).
 func (y *YAMLAdapter) preflightWorkloadExecs() error {
 	for _, item := range y.workloadExecArgv0() {
-		if err := preflightWorkloadExecutable(item[0], item[1]); err != nil {
+		if err := y.preflightWorkloadExecutable(item[0], item[1]); err != nil {
 			return err
 		}
 	}
@@ -883,12 +891,12 @@ func (y *YAMLAdapter) preflightWorkloadExecs() error {
 }
 
 // preflightWorkloadExecutable validates one workload argv[0] with the same
-// anchorRelativeTo fallback used at execution time, then exec.LookPath.
-func preflightWorkloadExecutable(field, argv0 string) error {
+// scenario-relative fallback used at execution time, then exec.LookPath.
+func (y *YAMLAdapter) preflightWorkloadExecutable(field, argv0 string) error {
 	if argv0 == "" || strings.Contains(argv0, "{{") {
 		return nil
 	}
-	resolved := anchorRepoRelative(argv0)
+	resolved := anchorYAMLRelative(argv0, y.scenarioPath())
 	if _, err := exec.LookPath(resolved); err != nil {
 		cwd, cwdErr := os.Getwd()
 		if cwdErr != nil {
@@ -1429,7 +1437,7 @@ func (y *YAMLAdapter) finalBankReads(t *BaseTrial) {
 	base := y.workloadVars(t, rt)
 	reads := make([]history.OpRecord, 0, len(targets))
 	for _, target := range targets {
-		op := y.cfg.Workload.runBankOp(t.Context(), base, log, history.OpRecord{
+		op := y.runBankOp(t.Context(), base, log, history.OpRecord{
 			Op: history.OpReadAll, Target: target,
 		})
 		reads = append(reads, op)

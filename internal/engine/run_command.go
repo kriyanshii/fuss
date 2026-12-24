@@ -478,7 +478,7 @@ func (y *YAMLAdapter) execRunPhase(t *BaseTrial, rt *topologyRuntime, action yam
 	if t != nil && t.Context() != nil {
 		ctx = t.Context()
 	}
-	res := runFussCommand(ctx, argv, env, action.cmdTimeout)
+	res := runFussCommand(ctx, y.anchorArgv(argv), env, action.cmdTimeout)
 	if rt != nil {
 		y.recordRunEvent(rt, origin, action, target, phase, pair, res)
 	}

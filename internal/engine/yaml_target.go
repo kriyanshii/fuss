@@ -50,7 +50,7 @@ func (y *YAMLAdapter) resolvePrimaryBinary(targetFlag string) (string, string, e
 		return abs, "-target", nil
 	}
 	for _, extra := range y.cfg.Binary.Extra {
-		p, err := filepath.Abs(anchorRepoRelative(extra))
+		p, err := filepath.Abs(anchorYAMLRelative(extra, y.path))
 		if err != nil {
 			continue
 		}
@@ -68,7 +68,7 @@ func (y *YAMLAdapter) resolvePrimaryBinary(targetFlag string) (string, string, e
 				if r.Sidecar != pass || strings.TrimSpace(r.Binary) == "" {
 					continue
 				}
-				p, err := resolveRoleBinary(r.Name, r.Binary, "")
+				p, err := resolveRoleBinary(r.Name, r.Binary, "", y.path)
 				if err != nil {
 					return "", "", err
 				}
@@ -142,7 +142,7 @@ func (y *YAMLAdapter) Start(at AdapterTrial, log *os.File) (*exec.Cmd, error) {
 	}
 	vars := y.vars(t, "")
 	args := y.startArgs(t)
-	cmd := trialCommand(t.Context(), t.BinaryPath(), args...)
+	cmd := y.trialCommand(t.Context(), t.BinaryPath(), args...)
 	cmd.Stdout = log
 	cmd.Stderr = log
 	y.applyEnv(cmd, vars)
@@ -209,7 +209,7 @@ func (y *YAMLAdapter) startSteps(t *BaseTrial, log *os.File) (*exec.Cmd, error) 
 			}
 			return nil, fmt.Errorf("step %q: empty command", st.Name)
 		}
-		cmd := trialCommand(t.Context(), args[0], args[1:]...)
+		cmd := y.trialCommand(t.Context(), args[0], args[1:]...)
 		cmd.Stdout = log
 		cmd.Stderr = log
 		y.applyEnv(cmd, vars)
@@ -976,7 +976,7 @@ func (y *YAMLAdapter) runAfterSteps(t *BaseTrial, steps []yamlStep) error {
 			}
 			return fmt.Errorf("step %q: empty command", st.Name)
 		}
-		cmd := trialCommand(t.Context(), args[0], args[1:]...)
+		cmd := y.trialCommand(t.Context(), args[0], args[1:]...)
 		cmd.Stdout = log
 		cmd.Stderr = log
 		y.applyEnv(cmd, vars)
@@ -1032,7 +1032,7 @@ func (y *YAMLAdapter) evalRules(t *BaseTrial, c yamlCheck, publish bool) CheckRe
 	}
 	if len(c.Command.Command) > 0 {
 		args := y.expandSlice(c.Command.Command, vars)
-		cmd := trialCommand(t.Context(), args[0], args[1:]...)
+		cmd := y.trialCommand(t.Context(), args[0], args[1:]...)
 		y.applyEnv(cmd, vars)
 		var output strings.Builder
 		cmd.Stdout, cmd.Stderr = &output, &output

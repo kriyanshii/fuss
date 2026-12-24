@@ -209,7 +209,7 @@ func (y *YAMLAdapter) checkInvariants(t *BaseTrial, phase string) CheckResult {
 	cmdCtx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 
-	cmd := trialCommand(cmdCtx, args[0], args[1:]...)
+	cmd := y.trialCommand(cmdCtx, args[0], args[1:]...)
 	cmd.Env = y.invariantsEnv(t, rt, vars, phase, faultEventsPath)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout

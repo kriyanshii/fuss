@@ -86,7 +86,11 @@ func runExploreWith(args []string, runner engine.ExploreRunner) int {
 	}()
 	scenario := fs.Arg(0)
 	code := 0
-	if runner == nil {
+	templateList := splitExploreTemplates(*templates)
+	if err := engine.CheckExploreTemplates(scenario, templateList, *corruptGlob); err != nil {
+		fmt.Fprintf(os.Stderr, "fuss explore: %v\n", err)
+		code = 3
+	} else if runner == nil {
 		if err := engine.PrepareLiveExplore(ctx, scenario, ""); err != nil {
 			fmt.Fprintf(os.Stderr, "fuss explore: %v\n", err)
 			code = 3
@@ -99,7 +103,7 @@ func runExploreWith(args []string, runner engine.ExploreRunner) int {
 			Budget:      budgetDur,
 			MaxTrials:   *maxTrials,
 			BaseSeed:    *seed,
-			Templates:   splitExploreTemplates(*templates),
+			Templates:   templateList,
 			CorruptGlob: *corruptGlob,
 			Repeat:      *repeat,
 			NoShrink:    *noShrink,

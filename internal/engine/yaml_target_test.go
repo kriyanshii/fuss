@@ -1387,7 +1387,7 @@ func stopCancelsRestart(t *testing.T, delay time.Duration) {
 			}
 		}
 	})
-	if got := y.killNodeLater(nil, rt, 0, delay); strings.HasPrefix(got, "error=") {
+	if got := y.killNodeLater(nil, rt, 0, delay, nil, 0); strings.HasPrefix(got, "error=") {
 		t.Fatal(got)
 	}
 	y.stopTopology(rt)

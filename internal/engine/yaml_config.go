@@ -226,30 +226,31 @@ func (n yamlNemesis) active() bool { return len(n.Actions) > 0 }
 // yamlNemesisAction is one weighted step. target is leader, random, or a node index.
 // cut_link uses from and to (each leader, random, or a node index) instead of target.
 type yamlNemesisAction struct {
-	Type          string   `yaml:"type"`
-	Target        string   `yaml:"target"`
-	Scope         string   `yaml:"scope"`
-	From          string   `yaml:"from"`
-	To            string   `yaml:"to"`
-	NodeFile      string   `yaml:"node_file"`
-	Mode          string   `yaml:"mode"`
-	Direction     string   `yaml:"direction"`
-	Flow          string   `yaml:"flow"`
-	Latency       string   `yaml:"latency"`
-	Jitter        string   `yaml:"jitter"`
-	DropRate      float64  `yaml:"drop_rate"`
-	Weight        int      `yaml:"weight"`
-	RestartDelay  string   `yaml:"restart_delay"`
-	PauseDuration string   `yaml:"pause_duration"`
-	TornWrites    bool     `yaml:"torn_writes"`
-	SectorSize    int      `yaml:"sector_size"`
-	Name          string   `yaml:"name"`
-	Cmd           []string `yaml:"cmd"`
-	HealCmd       []string `yaml:"heal_cmd"`
-	Duration      string   `yaml:"duration"`
-	Timeout       string   `yaml:"timeout"`
-	OnError       string   `yaml:"on_error"`
-	ExpectExit    []int    `yaml:"expect_exit"`
+	Type          string           `yaml:"type"`
+	Target        string           `yaml:"target"`
+	Scope         string           `yaml:"scope"`
+	From          string           `yaml:"from"`
+	To            string           `yaml:"to"`
+	NodeFile      string           `yaml:"node_file"`
+	Mode          string           `yaml:"mode"`
+	Direction     string           `yaml:"direction"`
+	Flow          string           `yaml:"flow"`
+	Latency       string           `yaml:"latency"`
+	Jitter        string           `yaml:"jitter"`
+	DropRate      float64          `yaml:"drop_rate"`
+	Weight        int              `yaml:"weight"`
+	RestartDelay  string           `yaml:"restart_delay"`
+	PauseDuration string           `yaml:"pause_duration"`
+	TornWrites    bool             `yaml:"torn_writes"`
+	SectorSize    int              `yaml:"sector_size"`
+	Name          string           `yaml:"name"`
+	Cmd           []string         `yaml:"cmd"`
+	HealCmd       []string         `yaml:"heal_cmd"`
+	Duration      string           `yaml:"duration"`
+	Timeout       string           `yaml:"timeout"`
+	OnError       string           `yaml:"on_error"`
+	ExpectExit    []int            `yaml:"expect_exit"`
+	Corrupt       *yamlCorruptSpec `yaml:"corrupt,omitempty"`
 
 	latency      time.Duration
 	jitter       time.Duration
@@ -1132,7 +1133,7 @@ func validateNemesis(path string, cfg *yamlTarget) error {
 			return err
 		}
 	}
-	return nil
+	return validateCorruptActions(path, cfg)
 }
 
 func validateProperties(path string, cfg *yamlTarget) error {
@@ -1400,6 +1401,9 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.Type == "power_cut" && !cfg.Topology.CrashFS {
 		return fmt.Errorf("target-config %s: power_cut requires topology.crash_fs: true", path)
 	}
+	if a.Corrupt != nil && a.Type != "kill_node" {
+		return fmt.Errorf("target-config %s: corrupt is only valid on kill_node", path)
+	}
 	if a.TornWrites && a.Type != "power_cut" {
 		return fmt.Errorf("target-config %s: torn_writes is only valid on power_cut", path)
 	}
@@ -1484,6 +1488,11 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.Type == "kill_node" || a.Type == "power_cut" {
 		if a.restartDelay, err = optionalNemesisDuration(path, "restart_delay", a.RestartDelay); err != nil {
 			return err
+		}
+	}
+	if a.Type == "kill_node" && a.Corrupt != nil {
+		if err := a.Corrupt.validate(); err != nil {
+			return fmt.Errorf("target-config %s: %w", path, err)
 		}
 	}
 	if a.Type == "pause_node" {

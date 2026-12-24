@@ -131,6 +131,8 @@ func (y *YAMLAdapter) runNemesis(t *BaseTrial, rng *rand.Rand) error {
 		if i < 0 || i >= len(picks) {
 			return
 		}
+		at := spec.warmup + time.Duration(i)*spec.interval
+		rt.setCorruptAt(at.Nanoseconds())
 		y.fireNemesis(t, rt, spec.Actions[picks[i]], rng, origin)
 	}, func() {
 		if stopList != nil {
@@ -405,6 +407,15 @@ func (y *YAMLAdapter) replayNemesisEvent(t *BaseTrial, rt *topologyRuntime, ev N
 		rt.recordNemesis(origin, replayEv)
 		return
 	}
+	if ev.Action == "kill_node" {
+		at := ev.TimestampNS
+		if raw := nemesisDetail(ev.Details, "corrupt_at"); raw != "" {
+			if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				at = parsed
+			}
+		}
+		rt.setCorruptAt(at)
+	}
 	y.fireNemesis(t, rt, action, rng, origin)
 }
 
@@ -478,6 +489,11 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 		} else if slices.Contains(strings.Fields(ev.Details), "restarted") {
 			match.RestartDelay = ""
 			match.restartDelay = 0
+		}
+		if mode := nemesisDetail(ev.Details, "corrupt_mode"); mode != "" {
+			match.Corrupt = &yamlCorruptSpec{Mode: mode, Glob: nemesisDetail(ev.Details, "corrupt_glob")}
+		} else {
+			match.Corrupt = nil
 		}
 	}
 	if ev.Action == "power_cut" {
@@ -641,7 +657,7 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 			break
 		}
 		ev.Targets = []string{rt.nodeID(idx)}
-		ev.Details = actionDetails(action, y.killNodeLater(t, rt, idx, action.restartDelay))
+		ev.Details = actionDetails(action, y.killNodeLater(t, rt, idx, action.restartDelay, action.Corrupt, rt.corruptAt()))
 	case "power_cut":
 		indices, err := y.powerCutTargetIndices(t, rt, action, rng)
 		if err != nil {
@@ -698,6 +714,9 @@ func actionDetails(a yamlNemesisAction, extra string) string {
 	}
 	if a.Type == "kill_node" && a.RestartDelay != "" {
 		parts = append(parts, "restart_delay="+a.RestartDelay)
+	}
+	if a.Type == "kill_node" && a.Corrupt != nil {
+		parts = append(parts, "corrupt_mode="+a.Corrupt.Mode, "corrupt_glob="+a.Corrupt.Glob)
 	}
 	if a.Type == "pause_node" {
 		if a.Scope != "" && a.Scope != "single" {
@@ -1422,12 +1441,25 @@ func (y *YAMLAdapter) nemesisRestartDead(t *BaseTrial, rt *topologyRuntime) stri
 	}
 	return strings.Join(notes, " ")
 }
-func (y *YAMLAdapter) killNodeLater(t *BaseTrial, rt *topologyRuntime, idx int, delay time.Duration) string {
+func (y *YAMLAdapter) killNodeLater(t *BaseTrial, rt *topologyRuntime, idx int, delay time.Duration, corrupt *yamlCorruptSpec, atNS int64) string {
 	gen, err := y.killNode(rt, idx, false)
 	if err != nil {
 		return "error=" + err.Error()
 	}
-	return y.scheduleNodeRestart(rt, idx, gen, delay)
+	var extra []string
+	if corrupt != nil {
+		details, cerr := y.corruptKilledNode(t, rt, idx, corrupt, atNS)
+		if cerr != nil {
+			extra = append(extra, "error="+cerr.Error())
+			if atNS != 0 || corrupt.Mode != "" {
+				extra = append(extra, formatCorruptDetails(atNS, corrupt, corruptResult{}))
+			}
+		} else if details != "" {
+			extra = append(extra, details)
+		}
+	}
+	extra = append(extra, y.scheduleNodeRestart(rt, idx, gen, delay))
+	return strings.Join(extra, " ")
 }
 
 func (y *YAMLAdapter) powerCutTargetIndices(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand) ([]int, error) {

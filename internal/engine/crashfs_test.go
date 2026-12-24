@@ -751,7 +751,7 @@ func TestKillNodeAlreadyExitedAndExpectedSIGKILL(t *testing.T) {
 		go y.watchCmd(rt, n, cmd, done, n.PID)
 		<-done
 
-		detail := y.killNodeLater(nil, rt, 0, 0)
+		detail := y.killNodeLater(nil, rt, 0, 0, nil, 0)
 		if strings.Contains(detail, "error=") {
 			t.Fatalf("killNodeLater on already-exited process returned spurious error: %q", detail)
 		}

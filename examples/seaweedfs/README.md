@@ -122,4 +122,4 @@ At 16:55:54.182, `node_1` logs `leader change event: 127.0.0.1:23565.23566 =>`. 
 
 `/tmp/seaweedfs-3filer-failed/seed-4-shrunk` shows the same post-`SIGKILL` sequence: `node_0` master restart at 17:50:29.401, filer `WaitUntilConnected` on `node_1` and `node_2`, and `127.0.0.1:20766.20767 becomes leader` at 17:50:39.935.
 
-No GitHub issue was filed. Quote Fuss's `-json` verdict.
+Filed as [seaweedfs#14305](https://github.com/seaweedfs/seaweedfs/issues/14305). Quote Fuss's `-json` verdict.

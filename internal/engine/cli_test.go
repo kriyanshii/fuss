@@ -51,7 +51,7 @@ func TestCLIRejectsInvalidFlags(t *testing.T) {
 		{"export multiple seeds", []string{"-export-edn", "out", "-n", "2"}, "-n must be 1"},
 		{"adapter with config", []string{"-adapter", "fake", "-target-config", "scenario.yaml"}, "cannot be set together"},
 		{"missing scenario", []string{"-target-config", missing}, "target-config " + missing},
-		{"unknown adapter", []string{"-adapter", "unregistered-adapter"}, "unknown adapter"},
+		{"unknown adapter", []string{"-adapter", "unregistered-adapter"}, "pass -target-config=examples/<name>/<name>.yaml"},
 		{"bundle without YAML", []string{"-adapter", "fake", "-save-bundle", "out"}, "-save-bundle needs a YAML target"},
 		{"failed bundle without YAML", []string{"-adapter", "fake", "-save-failed-bundle", "out"}, "-save-failed-bundle needs a YAML target"},
 		{"removed Dagu flags", []string{"-kill-at", "file"}, "built-in Dagu adapter was removed"},

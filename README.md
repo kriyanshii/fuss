@@ -54,11 +54,11 @@ go install github.com/kriyanshii/fuss@latest
 
 ### Step 1: See a real `LOST WRITE` catch in 10 seconds
 
-Default toykv returns 200 before the write is on disk. `-adapter=toykv` loads `examples/toykv/toykv.yaml`.
+Default toykv returns 200 before the write is on disk. `-target-config=examples/toykv/toykv.yaml` loads that scenario.
 
 ```bash
 go build -o toykv ./examples/toykv
-./fuss -adapter=toykv -seed=1 -n=10 -json
+./fuss -target-config=examples/toykv/toykv.yaml -seed=1 -n=10 -json
 ```
 
 Each trial prints `"verdict":"LOST WRITE"` (exit 1). The `lost-write` control must show `"ok":true` first. Same binary with fsync on (`examples/toykv/toykv-fsync.yaml` passes `-fsync`):

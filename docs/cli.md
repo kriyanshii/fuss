@@ -8,7 +8,7 @@ The eight flags most trials need are on the [README](../README.md#cli). `fuss -h
 | --- | --- | --- |
 | `-target-config` | | Path to a YAML scenario. |
 | `-target` | | Target binary. Overrides `binary.default`. |
-| `-adapter` | | `fake`, or `examples/<name>/<name>.yaml` when that file exists. |
+| `-adapter` | | `fake`. YAML targets use `-target-config`. |
 | `-seed` | `1` | First seed. The same seed replays the same run. |
 | `-n` | `1` | Number of seeds, starting at `-seed`. |
 | `-jobs` | `1` | Concurrent seeds. Ephemeral ports are reserved per trial. |

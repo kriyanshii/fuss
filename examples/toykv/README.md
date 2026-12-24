@@ -7,7 +7,7 @@ From the repo root:
 
 ```bash
 go build -o fuss . && go build -o toykv ./examples/toykv
-./fuss -adapter=toykv -seed=1 -n=10 -json
+./fuss -target-config=examples/toykv/toykv.yaml -seed=1 -n=10 -json
 ./fuss -target-config=examples/toykv/toykv-fsync.yaml -seed=1 -n=10 -json
 ```
 

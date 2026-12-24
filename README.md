@@ -17,8 +17,6 @@ The demo reads a saved trial and its reduced schedule, then runs `fuss explain`.
 * **Replay real faults.** Partition TCP links, kill processes, or corrupt files on a minority of replicas. Simulate power loss with `crashfs` on Linux with FUSE, and inject `ENOSPC`/`EIO` with `disk_error`.
 * **Trace a failure.** Save the trial with `fuss -save-bundle`, remove unrelated faults with `fuss shrink`, then use `fuss explain` to see the sequence of events. `fuss explore scenario.yaml` sweeps capability-gated fault templates, shrinks the first failure, and replays it.
 
-> Jepsen-style fault injection for local development and CI.
-
 People pick the promise and approve the check. Verdicts come only from Fuss.
 
 > **Why this exists:** A checker can report a pass that the history does not support. [Three ways chaos tests lie](https://kriyanshii.github.io/blog/three-ways-chaos-tests-lie/).
@@ -39,7 +37,7 @@ Paste this into a coding agent:
 | [Dkron](examples/dkron/) | **A job marked successful blocks its next run for four hours.** A leader change during `pause_node` stranded the completion report. [Issue #2131](https://github.com/dkron-io/dkron/issues/2131) · [Fix](https://github.com/dkron-io/dkron/pull/2132) |
 | [Dolt v2.8.6](examples/dolt/) | **Transactions violate serializable isolation.** Concurrent list appends produced write skew on 3/3 seeds (`ISOLATION VIOLATION`). [Issue #13063](https://github.com/dolthub/dolt/issues/13063) · [Fix](https://github.com/dolthub/dolt/pull/13068) |
 
-**Outside the 10/10 replay gate** — [t4 v1.7.0](https://github.com/t4db/t4/issues/484) lost confirmed writes after leader disk replacement in 6/10 replays. [PR #487](https://github.com/t4db/t4/pull/487) fixed both the Go implementation and the [TLA+ model](https://github.com/t4db/t4/blob/29641364c2ebf0fe8d93b42ca2acba798bfb9150/specs/tla/election/Election.tla).
+**Outside the 10/10 replay gate**: [t4 v1.7.0](https://github.com/t4db/t4/issues/484) lost confirmed writes after leader disk replacement in 6/10 replays. [PR #487](https://github.com/t4db/t4/pull/487) fixed both the Go implementation and the [TLA+ model](https://github.com/t4db/t4/blob/29641364c2ebf0fe8d93b42ca2acba798bfb9150/specs/tla/election/Election.tla).
 
 The 10/10 `-replay-bundle` gate applies from IceFireDB #1082 onward. See the [full trophy case](docs/trophy-case.md) for repro commands, controls, and fix verification, and [benchmarks](docs/benchmarks.md) for seeds and acknowledgement counts.
 
@@ -54,6 +52,8 @@ go install github.com/kriyanshii/fuss@latest
 ```
 
 ### Step 1: See a real `LOST WRITE` catch in 10 seconds
+
+From a clone of this repo (`go build -o fuss .`):
 
 Default toykv returns 200 before the write is on disk. `-target-config=examples/toykv/toykv.yaml` loads that scenario.
 
@@ -96,8 +96,8 @@ From a clone:
 git clone https://github.com/kriyanshii/fuss.git
 cd fuss
 go build -o fuss .
-fuss init --binary ./my-server > scenario.yaml
-fuss -target-config scenario.yaml -target ./my-server -seed 1 -n 20 -strict-exit -json
+./fuss init --binary ./my-server > scenario.yaml
+./fuss -target-config scenario.yaml -target ./my-server -seed 1 -n 20 -strict-exit -json
 ```
 
 Docker, without a local Go toolchain:
@@ -109,7 +109,7 @@ docker run --rm ghcr.io/kriyanshii/fuss:v1.4.0 init --template raft --binary ./m
 docker run --rm --device /dev/fuse --cap-add SYS_ADMIN -v "$PWD:/work" ghcr.io/kriyanshii/fuss:v1.4.0 -target-config /work/scenario.yaml -n 5 -junit-xml /work/report.xml
 ```
 
-The image is multi-arch (`linux/amd64`, `linux/arm64`) and bundles `fuss` with `fuse3`/`fusermount3` and `bash`, `curl`, `jq`, and `procps`. `--device /dev/fuse --cap-add SYS_ADMIN` is required only for `crashfs` `power_cut` scenarios, and lets macOS users run Linux `crashfs` power-cut tests inside Docker without native Linux FUSE.
+The image is multi-arch (`linux/amd64`, `linux/arm64`) and bundles `fuss` with `fuse3`/`fusermount3` and `bash`, `curl`, `jq`, and `procps`. `--device /dev/fuse --cap-add SYS_ADMIN` is required for `crashfs` `power_cut` and `disk_error` scenarios, and lets macOS users run Linux `crashfs` power-cut and `disk_error` tests inside Docker without native Linux FUSE.
 
 A non-PASS trial exits `1`. `-strict-exit` exits `4` when every failure is inconclusive. `-replay-bundle` exits `0` only when the replay matches the saved verdict. Longer layout: [docs/quickstart.md](docs/quickstart.md). Your own binary: [Test Your Own Distributed Binary in 5 Minutes](docs/quickstart.md). CLI, faults, and CI: [`docs/cli-and-faults.md`](docs/cli-and-faults.md).
 
@@ -124,7 +124,7 @@ A non-PASS trial exits `1`. `-strict-exit` exits `4` when every failure is incon
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
 | `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
 
-`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle. `fuss shrink <bundle-dir>` reduces that bundle's nemesis schedule while keeping the verdict. `fuss explore scenario.yaml` runs the automated sweep → shrink → replay discovery loop. Every flag is in [`docs/cli-and-faults.md`](docs/cli-and-faults.md#fuss-explore) and [`docs/cli.md`](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [`STABILITY.md`](STABILITY.md).
+`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle. `fuss shrink <bundle-dir>` reduces that bundle's nemesis schedule while keeping the verdict. `fuss explore scenario.yaml` runs the automated sweep → shrink → replay discovery loop. Every flag is in [`docs/cli-and-faults.md`](docs/cli-and-faults.md) and [`docs/cli.md`](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [`STABILITY.md`](STABILITY.md).
 
 Do not write into the target's data dir. Fuss does not.
 

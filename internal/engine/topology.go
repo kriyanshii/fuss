@@ -1826,6 +1826,9 @@ func waitProcessGroupGone(pid int, timeout time.Duration) error {
 		if err != nil && !errors.Is(err, syscall.EPERM) {
 			return err
 		}
+		if gone, inspected := processGroupOnlyZombies(pid); inspected && gone {
+			return nil
+		}
 		_ = syscall.Kill(-pid, syscall.SIGKILL)
 		if time.Now().After(deadline) {
 			return fmt.Errorf("process group %d still alive after SIGKILL", pid)

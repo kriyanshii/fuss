@@ -1165,3 +1165,89 @@ func TestPowerCutFencedOpsReporting(t *testing.T) {
 		t.Fatalf("summary missing fenced_ops_dropped:\n%s", summary.String())
 	}
 }
+
+func TestAbortedPowerCutOnTimeoutFailStaysUnknown(t *testing.T) {
+	origDrain := waitProcessGroupGoneFn
+	t.Cleanup(func() { waitProcessGroupGoneFn = origDrain })
+	waitProcessGroupGoneFn = func(pid int, _ time.Duration) error {
+		return fmt.Errorf("process group %d still alive after SIGKILL", pid)
+	}
+
+	y, err := LoadYAMLTarget(writeYAML(t, `
+name: aborted-power-cut
+topology:
+  nodes: 2
+  crash_fs: true
+  start: ["/bin/sleep", "60"]
+  stop_grace: 20ms
+nemesis:
+  duration: 1s
+  interval: 1s
+  actions:
+    - { type: power_cut, target: "0" }
+check:
+  rules:
+    - else: PASS
+  convergence:
+    cmd: ["/bin/sh", "-c", "exit 1"]
+    timeout: 200ms
+    poll_interval: 50ms
+    settle_reads: 1
+    on_timeout: fail
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	spawn := func(rt *topologyRuntime, idx int) *topologyNode {
+		t.Helper()
+		cmd := exec.Command("/bin/sleep", "60")
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan struct{})
+		n := &topologyNode{
+			Index:    idx,
+			ID:       fmt.Sprintf("node_%d", idx),
+			PID:      cmd.Process.Pid,
+			DataDir:  t.TempDir(),
+			cmd:      cmd,
+			waitDone: done,
+			args:     []string{"/bin/sleep", "60"},
+		}
+		go y.watchCmd(rt, n, cmd, done, n.PID)
+		return n
+	}
+
+	rt := &topologyRuntime{
+		Nodes:       make([]*topologyNode, 2),
+		crashMounts: []nodeCrashFS{&fakeCrashFS{}, &fakeCrashFS{}},
+		AllReady:    true,
+	}
+	rt.Nodes[0] = spawn(rt, 0)
+	rt.Nodes[1] = spawn(rt, 1)
+	t.Cleanup(func() {
+		if err := y.stopTopology(rt); err != nil {
+			t.Error(err)
+		}
+	})
+
+	detail := y.powerCutNodes(rt, []int{0}, 0, crashfs.CutOptions{})
+	if !strings.Contains(detail, "cut_incomplete=true") {
+		t.Fatalf("detail = %q; want cut_incomplete", detail)
+	}
+	if rt.Nemesis == nil || rt.Nemesis.AbortReason == "" {
+		t.Fatal("aborted power_cut left AbortReason empty")
+	}
+
+	trial := NewBaseTrial(1, t.TempDir(), "", "")
+	trial.Data()["topology"] = rt
+	got := y.CheckNamed(trial, true, "")
+	if got.Verdict != "UNKNOWN" {
+		t.Fatalf("aborted power_cut verdict = %s reason %s; want UNKNOWN", got.Verdict, got.Reason)
+	}
+	if !strings.Contains(got.Reason, "incomplete power cut") {
+		t.Fatalf("aborted power_cut reason = %q; want incomplete power cut", got.Reason)
+	}
+}

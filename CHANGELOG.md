@@ -4,6 +4,12 @@ Release notes moved from the README. The v1.0.0 contract for exit codes, `-json`
 
 ## Unreleased
 
+## v1.5.1 (2026-12-25)
+
+- **`disk_error` clear events:** `finishDiskError` keeps the active fault live until `disk_error_clear` is recorded. `clearDiskErrors` waits for an in-flight finish so heal, teardown, and expiry no longer snapshot events before the clear is visible.
+- **Release test hardening:** `TestModesAgainstElle/lost_update` accepts `incompatible-order` when concurrent appends fork a prefix. `TestNemesisScheduleDeterministic` ignores only the timing-dependent `error=node already paused` detail.
+- **Release workflow:** The release job times out after 20 minutes, and `go test -race` uses `-timeout 10m`.
+
 ## v1.5.0 (2026-12-24)
 
 - **`fuss explore`:** Black-box sweep of capability-gated templates (`base`, `kill_node`, `pause_node`, `power_cut`, `disk_error_enospc`, `cut_link`, `partition_and_kill`, and `--corrupt-glob` `kill_corrupt_*`). Explore reloads generated YAML, resolves scenario-relative paths, and rejects illegal `--templates` before controls start. The first non-PASS trial is shrunk and optionally replayed.

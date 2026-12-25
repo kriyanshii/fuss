@@ -30,7 +30,7 @@ The rest of the flag list, including `-no-known-bugs`, `-export-edn`, and shrink
 
 `fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle (what broke, which fault was active, a short timeline, a few log clues, and the replay command). `--format` is `text` (default), `md`, or `json`. Exit 0 means the bundle was read. A failed verdict still exits 0. Exit 2 means the bundle could not be loaded. Read that before the target's source. The verdict stays the `-json` field.
 
-`fuss init` writes a starter scenario. The default template is `kv` (one node). `--template raft` is a 3-node cluster. `--binary` fills `topology.start` (default `./my-server`). With no `-o` / `--out`, the YAML goes to stdout.
+`fuss init` writes a starter scenario. The default template is `kv` (one node). `--template raft` is a 3-node cluster. `--from-compose <path>` scaffolds from `docker-compose.yml` or `compose.yaml`; `--service` selects a service or replica prefix. `--template` and `--from-compose` cannot be combined. `--binary` fills `topology.start` (default `./my-server`, or `./<service>` with `--from-compose`). With no `-o` / `--out`, the YAML goes to stdout.
 
 Without `-target`, a YAML scenario uses `binary.default` or `binary.extra` and stops with an error if that binary is not found. It prints the binary it resolved to stderr at startup (`fuss: <target> = … (from …)`).
 

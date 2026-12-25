@@ -15,11 +15,13 @@ func runInit(args []string) int {
 	fs.SetOutput(os.Stderr)
 	template := fs.String("template", "kv", "starter template: kv (single node) or raft (3 nodes)")
 	binary := fs.String("binary", "./my-server", "server binary path written into topology.start")
+	fromCompose := fs.String("from-compose", "", "path to docker-compose.yml or compose.yaml")
+	service := fs.String("service", "", "compose service or replica prefix to scaffold")
 	outShort := fs.String("o", "", "write the scenario to this path instead of stdout")
 	outLong := fs.String("out", "", "write the scenario to this path instead of stdout")
 	force := fs.Bool("force", false, "overwrite an existing -o/--out file")
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: fuss init [--template kv|raft] [--binary path] [-o path|--out path] [--force]\n")
+		fmt.Fprintf(fs.Output(), "usage: fuss init [--template kv|raft] [--from-compose path] [--service name] [--binary path] [-o path|--out path] [--force]\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
@@ -32,16 +34,8 @@ func runInit(args []string) int {
 		fmt.Fprintf(os.Stderr, "fuss init: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
-	name := strings.TrimSpace(*template)
-	if name != "kv" && name != "raft" {
-		fmt.Fprintf(os.Stderr, "fuss init: unknown template %q (kv or raft)\n", *template)
-		return 2
-	}
-	bin := *binary
-	if strings.TrimSpace(bin) == "" {
-		fmt.Fprintln(os.Stderr, "fuss init: --binary must not be empty")
-		return 2
-	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	dest := ""
 	switch {
 	case *outShort != "" && *outLong != "" && *outShort != *outLong:
@@ -52,7 +46,48 @@ func runInit(args []string) int {
 	case *outShort != "":
 		dest = *outShort
 	}
-	body := []byte(renderInit(name, bin))
+	composePath := strings.TrimSpace(*fromCompose)
+	if visited["service"] && composePath == "" {
+		fmt.Fprintln(os.Stderr, "fuss init: --service requires --from-compose")
+		return 2
+	}
+	var body []byte
+	if composePath != "" {
+		if visited["template"] {
+			fmt.Fprintln(os.Stderr, "fuss init: --template and --from-compose cannot be combined")
+			return 2
+		}
+		bin := ""
+		if visited["binary"] {
+			bin = strings.TrimSpace(*binary)
+			if bin == "" {
+				fmt.Fprintln(os.Stderr, "fuss init: --binary must not be empty")
+				return 2
+			}
+		}
+		outName := dest
+		if outName == "" {
+			outName = "scenario.yaml"
+		}
+		rendered, err := renderFromCompose(composePath, strings.TrimSpace(*service), bin, outName)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "fuss init: %v\n", err)
+			return 2
+		}
+		body = []byte(rendered)
+	} else {
+		name := strings.TrimSpace(*template)
+		if name != "kv" && name != "raft" {
+			fmt.Fprintf(os.Stderr, "fuss init: unknown template %q (kv or raft)\n", *template)
+			return 2
+		}
+		bin := *binary
+		if strings.TrimSpace(bin) == "" {
+			fmt.Fprintln(os.Stderr, "fuss init: --binary must not be empty")
+			return 2
+		}
+		body = []byte(renderInit(name, bin))
+	}
 	if dest == "" {
 		if _, err := os.Stdout.Write(body); err != nil {
 			fmt.Fprintf(os.Stderr, "fuss init: %v\n", err)

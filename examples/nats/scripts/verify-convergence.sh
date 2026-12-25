@@ -3,6 +3,8 @@
 # Reads Raft leaders from the three monitor ports and every acknowledged key
 # from all three NATS client endpoints. Exits non-zero on an empty ack log,
 # disagreeing leaders, lagging replicas, a missing key, or a payload mismatch.
+# nats-server 2.12.1 followers omit meta_cluster.replicas; the worker still
+# requires meta_cluster.leader and cluster_size on every monitor.
 #
 # Convergence (Fuss expands ${dir}):
 #   $1 ack log path

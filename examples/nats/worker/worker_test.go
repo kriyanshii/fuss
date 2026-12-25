@@ -268,6 +268,27 @@ func TestVerifyConvergenceAcceptsFollowerJSZView(t *testing.T) {
 	}
 }
 
+func TestMetaClusterHealthy2121FollowerOmitsReplicas(t *testing.T) {
+	if err := metaClusterHealthy(&jszCluster{Leader: "node2", ClusterSize: 3}, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := metaClusterHealthy(&jszCluster{Leader: "node0", ClusterSize: 3, Replicas: []jszReplica{{Name: "node1", Current: true}, {Name: "node2", Current: true}}}, 3); err != nil {
+		t.Fatal(err)
+	}
+	if err := metaClusterHealthy(&jszCluster{ClusterSize: 3}, 3); err == nil {
+		t.Fatal("expected missing meta leader to fail")
+	}
+	if err := metaClusterHealthy(&jszCluster{Leader: "node0", ClusterSize: 2}, 3); err == nil {
+		t.Fatal("expected wrong cluster_size to fail")
+	}
+	if err := metaClusterHealthy(&jszCluster{Leader: "node0", ClusterSize: 3, Replicas: []jszReplica{{Name: "node1", Current: false}}}, 3); err == nil {
+		t.Fatal("expected present meta replica current=false to fail")
+	}
+	if err := metaClusterHealthy(nil, 3); err == nil {
+		t.Fatal("expected missing meta_cluster to fail")
+	}
+}
+
 func TestGetJetStreamUnavailableIsInfo(t *testing.T) {
 	srv, err := startMockNATS("fuss_kv")
 	if err != nil {

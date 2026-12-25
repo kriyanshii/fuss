@@ -40,10 +40,18 @@ type composeHealth struct {
 }
 
 type composeArgv []string
-type composeEnv map[string]string
-type composePorts []int
 type composeExpose []int
 type composeHealthTest []string
+
+type composeEnv struct {
+	values      map[string]string
+	passthrough []string
+}
+
+type composePorts struct {
+	ports   []int
+	skipped []string
+}
 
 func renderFromCompose(path, service, binary, outName string) (string, error) {
 	raw, err := os.ReadFile(path)
@@ -72,19 +80,51 @@ func selectComposeServices(services map[string]composeService, want string) ([]s
 		}
 		var matched []string
 		for name := range services {
-			if name == want || strings.HasPrefix(name, want) && prefixBoundary(name[len(want):]) {
+			if replicaPrefixMatch(name, want) {
 				matched = append(matched, name)
 			}
 		}
 		if len(matched) == 0 {
 			return nil, fmt.Errorf("compose service %q not found", want)
 		}
-		sort.Strings(matched)
-		return matched, nil
+		return largestImageGroup(services, matched), nil
 	}
+	var names []string
+	for name := range services {
+		names = append(names, name)
+	}
+	return largestImageGroup(services, names), nil
+}
+
+func replicaPrefixMatch(name, prefix string) bool {
+	if name == prefix {
+		return true
+	}
+	if !strings.HasPrefix(name, prefix) {
+		return false
+	}
+	rest := name[len(prefix):]
+	if rest == "" {
+		return true
+	}
+	if rest[0] == '-' || rest[0] == '_' {
+		rest = rest[1:]
+	}
+	if rest == "" {
+		return false
+	}
+	for _, r := range rest {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func largestImageGroup(services map[string]composeService, names []string) []string {
 	groups := map[string][]string{}
-	for name, svc := range services {
-		key := normalizeImage(svc.Image)
+	for _, name := range names {
+		key := normalizeImage(services[name].Image)
 		if key == "" {
 			key = "service:" + name
 		}
@@ -92,16 +132,16 @@ func selectComposeServices(services map[string]composeService, want string) ([]s
 	}
 	var best []string
 	var bestKey string
-	for key, names := range groups {
-		sort.Strings(names)
+	for key, group := range groups {
+		sort.Strings(group)
 		switch {
-		case len(names) > len(best):
-			best, bestKey = names, key
-		case len(names) == len(best) && (bestKey == "" || names[0] < best[0] || (names[0] == best[0] && key < bestKey)):
-			best, bestKey = names, key
+		case len(group) > len(best):
+			best, bestKey = group, key
+		case len(group) == len(best) && (bestKey == "" || group[0] < best[0] || (group[0] == best[0] && key < bestKey)):
+			best, bestKey = group, key
 		}
 	}
-	return best, nil
+	return best
 }
 
 func imageGroup(services map[string]composeService, name string) []string {
@@ -119,14 +159,6 @@ func imageGroup(services map[string]composeService, name string) []string {
 	return names
 }
 
-func prefixBoundary(rest string) bool {
-	if rest == "" {
-		return true
-	}
-	r := rune(rest[0])
-	return r == '-' || r == '_' || unicode.IsDigit(r)
-}
-
 func normalizeImage(image string) string {
 	return strings.Join(strings.Fields(image), "")
 }
@@ -140,7 +172,11 @@ type composePlan struct {
 	ports                    composePortPlan
 	readyCmd                 []string
 	readyTODO                bool
+	readyNote                string
 	peerTODO                 bool
+	shellTODO                string
+	skippedPorts             []string
+	passthrough              []string
 	multi                    bool
 }
 
@@ -156,6 +192,7 @@ type composePortPlan struct {
 func buildComposePlan(services map[string]composeService, names []string, binary string) composePlan {
 	primary := services[names[0]]
 	nodes := len(names)
+	var skipped, passthrough []string
 	for _, name := range names {
 		svc := services[name]
 		if svc.Deploy != nil && svc.Deploy.Replicas != nil && *svc.Deploy.Replicas > nodes {
@@ -164,7 +201,11 @@ func buildComposePlan(services map[string]composeService, names []string, binary
 		if svc.Scale != nil && *svc.Scale > nodes {
 			nodes = *svc.Scale
 		}
+		skipped = append(skipped, svc.Ports.skipped...)
 	}
+	passthrough = append(passthrough, primary.Environment.passthrough...)
+	sort.Strings(skipped)
+	sort.Strings(passthrough)
 	svcName := names[0]
 	todo := ""
 	if strings.TrimSpace(binary) == "" {
@@ -173,23 +214,44 @@ func buildComposePlan(services map[string]composeService, names []string, binary
 	}
 	ports := planComposePorts(services, names, primary, detectPeerPort(services, names))
 	rw := composeRewriter{ports: ports, peers: peerIndex(names), viaProxy: nodes >= 2}
-	start := composeStart(primary, binary, rw.rewrite)
+	start, shellTODO := composeStart(primary, binary, rw.rewrite)
 	env := composeEnvList(primary.Environment, rw.rewrite)
-	ready, readyTODO := composeReady(primary.Healthcheck, rw.rewrite)
+	ready, readyTODO, readyNote := composeReady(primary.Healthcheck, rw.rewrite)
 	return composePlan{
-		name:       sanitizeName(svcName),
-		binary:     binary,
-		todoBinary: todo,
-		nodes:      nodes,
-		services:   names,
-		start:      start,
-		env:        env,
-		ports:      ports,
-		readyCmd:   ready,
-		readyTODO:  readyTODO,
-		peerTODO:   rw.peerTODO,
-		multi:      nodes >= 2,
+		name:         sanitizeName(svcName),
+		binary:       binary,
+		todoBinary:   todo,
+		nodes:        nodes,
+		services:     names,
+		start:        start,
+		env:          env,
+		ports:        ports,
+		readyCmd:     ready,
+		readyTODO:    readyTODO,
+		readyNote:    readyNote,
+		peerTODO:     rw.peerTODO,
+		shellTODO:    shellTODO,
+		skippedPorts: uniqueStrings(skipped),
+		passthrough:  uniqueStrings(passthrough),
+		multi:        nodes >= 2,
 	}
+}
+
+func uniqueStrings(in []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, s := range in {
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
 }
 
 func peerIndex(names []string) map[string]int {
@@ -219,7 +281,7 @@ func detectPeerPort(services map[string]composeService, names []string) int {
 		for _, arg := range append(append([]string{}, svc.Entrypoint...), svc.Command...) {
 			scan(arg)
 		}
-		for _, v := range svc.Environment {
+		for _, v := range svc.Environment.values {
 			scan(v)
 		}
 	}
@@ -237,7 +299,7 @@ func planComposePorts(services map[string]composeService, names []string, primar
 	published := map[int]struct{}{}
 	for _, name := range names {
 		svc := services[name]
-		for _, p := range svc.Ports {
+		for _, p := range svc.Ports.ports {
 			seen[p] = struct{}{}
 			published[p] = struct{}{}
 		}
@@ -319,7 +381,7 @@ func pickClientPort(primary composeService, ports []int, published map[int]struc
 
 func healthcheckPort(h *composeHealth) int {
 	u := healthcheckURL(h)
-	if u == "" {
+	if u == "" || !safeHealthURL(u) {
 		return 0
 	}
 	parsed, err := url.Parse(u)
@@ -334,29 +396,70 @@ func healthcheckPort(h *composeHealth) int {
 	return n
 }
 
-func composeStart(svc composeService, binary string, rewrite func(string) string) []string {
+func composeStart(svc composeService, binary string, rewrite func(string) string) ([]string, string) {
 	entry, cmd := []string(svc.Entrypoint), []string(svc.Command)
 	var argv []string
 	switch {
+	case len(entry) == 2 && isShell(entry[0]) && entry[1] == "-c" && len(cmd) > 0:
+		script := cmd[0]
+		if len(cmd) > 1 {
+			script = strings.Join(cmd, " ")
+		}
+		argv = []string{entry[0], entry[1], script}
 	case len(entry) > 0:
 		argv = append(append([]string{}, entry...), cmd...)
 	default:
 		argv = append([]string{}, cmd...)
 	}
+	shellTODO := ""
+	if inner, ok := unwrapShell(argv); ok {
+		argv = inner
+	} else if isShellWrapper(argv) {
+		shellTODO = "# TODO: unwrap the shell entrypoint and exec the local binary so per_node_owned can see the node process"
+	}
 	if len(argv) == 0 {
-		return []string{binary}
+		return []string{binary}, shellTODO
 	}
 	if strings.HasPrefix(argv[0], "-") {
 		argv = append([]string{binary}, argv...)
 	} else if isShell(argv[0]) {
-		// Keep the wrapper; --binary still names the local executable in binary.default.
+		// Keep an un-unwrappable wrapper; --binary still names binary.default.
 	} else {
 		argv[0] = binary
 	}
 	for i := range argv {
 		argv[i] = rewrite(argv[i])
 	}
-	return argv
+	return argv, shellTODO
+}
+
+func unwrapShell(argv []string) ([]string, bool) {
+	if !isShellWrapper(argv) {
+		return nil, false
+	}
+	script := argv[2]
+	if len(argv) > 3 || hasShellOps(script) {
+		return nil, false
+	}
+	inner := splitShell(script)
+	if len(inner) > 0 && inner[0] == "exec" {
+		inner = inner[1:]
+	}
+	if len(inner) == 0 || isShell(inner[0]) {
+		return nil, false
+	}
+	return inner, true
+}
+
+func isShellWrapper(argv []string) bool {
+	return len(argv) >= 3 && isShell(argv[0]) && argv[1] == "-c"
+}
+
+func hasShellOps(s string) bool {
+	if strings.ContainsAny(s, "|&;<>()`$\n") {
+		return true
+	}
+	return strings.Contains(s, "&&") || strings.Contains(s, "||")
 }
 
 func isShell(bin string) bool {
@@ -372,25 +475,61 @@ func isShell(bin string) bool {
 }
 
 func composeEnvList(env composeEnv, rewrite func(string) string) [][2]string {
-	keys := make([]string, 0, len(env))
-	for k := range env {
+	keys := make([]string, 0, len(env.values))
+	for k := range env.values {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	out := make([][2]string, 0, len(keys))
 	for _, k := range keys {
-		out = append(out, [2]string{k, rewrite(env[k])})
+		out = append(out, [2]string{k, rewrite(env.values[k])})
 	}
 	return out
 }
 
-func composeReady(h *composeHealth, rewrite func(string) string) ([]string, bool) {
+func composeReady(h *composeHealth, rewrite func(string) string) ([]string, bool, string) {
 	raw := healthcheckURL(h)
 	if raw == "" {
-		return nil, true
+		return nil, true, ""
+	}
+	if !safeHealthURL(raw) {
+		return nil, true, "# TODO: healthcheck URL was rejected; replace this ready probe"
 	}
 	rewritten := rewrite(normalizeHealthHost(raw))
-	return []string{"/bin/sh", "-c", "curl -fsS " + rewritten + " >/dev/null && echo OK"}, false
+	if !safeRewrittenHealthURL(rewritten) {
+		return nil, true, "# TODO: rewritten healthcheck URL was rejected; replace this ready probe"
+	}
+	return []string{"curl", "-fsS", "-o", "/dev/null", rewritten}, false, ""
+}
+
+func safeHealthURL(raw string) bool {
+	if strings.ContainsAny(raw, ";|&$`\n\r\"' \t") {
+		return false
+	}
+	return parseHealthURL(raw)
+}
+
+func safeRewrittenHealthURL(raw string) bool {
+	stripped := raw
+	for _, ph := range []string{"${port}", "${client_port}", "${data_dir}"} {
+		stripped = strings.ReplaceAll(stripped, ph, "1")
+	}
+	stripped = portNameRE.ReplaceAllString(stripped, "1")
+	if strings.ContainsAny(stripped, ";|&$`\n\r\"' \t") {
+		return false
+	}
+	return parseHealthURL(stripped)
+}
+
+func parseHealthURL(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return false
+	}
+	return parsed.Host != ""
 }
 
 func normalizeHealthHost(raw string) string {
@@ -402,7 +541,10 @@ func normalizeHealthHost(raw string) string {
 	if err != nil {
 		hostname, port = parsed.Host, ""
 	}
-	if hostname == "0.0.0.0" || hostname == "localhost" || hostname == "" {
+	if hostname == "0.0.0.0" || hostname == "localhost" || hostname == "" || hostname == "::" || hostname == "[::]" {
+		hostname = "127.0.0.1"
+	}
+	if hostname == "::1" || hostname == "[::1]" {
 		hostname = "127.0.0.1"
 	}
 	parsed.Host = hostname
@@ -453,24 +595,24 @@ type composeRewriter struct {
 }
 
 var (
-	bindRE = regexp.MustCompile(`(?i)(?:0\.0\.0\.0|localhost|127\.0\.0\.1):(\d+)`)
-	dataRE = regexp.MustCompile(`(?:/data|/var/lib/[^/\s"'=]+)`)
-	peerRE = regexp.MustCompile(`\b([A-Za-z0-9][A-Za-z0-9_.-]*):(\d+)\b`)
+	bindRE     = regexp.MustCompile(`(?i)(?:0\.0\.0\.0|localhost|127\.0\.0\.1|\[::1?\]):(\d+)`)
+	peerRE     = regexp.MustCompile(`\b([A-Za-z0-9][A-Za-z0-9_.-]*):(\d+)\b`)
+	portNameRE = regexp.MustCompile(`\$\{port_[A-Za-z0-9_]+\}`)
 )
 
 func (r *composeRewriter) rewrite(s string) string {
 	s = bindRE.ReplaceAllStringFunc(s, func(m string) string {
-		_, port, err := net.SplitHostPort(m)
+		port := m[strings.LastIndex(m, ":")+1:]
+		n, err := strconv.Atoi(port)
 		if err != nil {
 			return m
 		}
-		n, _ := strconv.Atoi(port)
 		if v, ok := r.ports.byPort[n]; ok {
 			return "127.0.0.1:" + v
 		}
 		return "127.0.0.1:" + port
 	})
-	s = dataRE.ReplaceAllStringFunc(s, func(string) string { return "${data_dir}" })
+	s = rewriteDataPaths(s)
 	s = peerRE.ReplaceAllStringFunc(s, func(m string) string {
 		host, port, ok := strings.Cut(m, ":")
 		if !ok {
@@ -491,6 +633,60 @@ func (r *composeRewriter) rewrite(s string) string {
 		return "127.0.0.1:" + port
 	})
 	return s
+}
+
+func rewriteDataPaths(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s); {
+		if _, n := dataPrefixAt(s, i); n > 0 {
+			b.WriteString("${data_dir}")
+			i += n
+			for i < len(s) && (s[i] == '/' || isPathChar(rune(s[i]))) {
+				b.WriteByte(s[i])
+				i++
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func dataPrefixAt(s string, i int) (string, int) {
+	if i > 0 && isPathChar(rune(s[i-1])) {
+		return "", 0
+	}
+	rest := s[i:]
+	switch {
+	case strings.HasPrefix(rest, "/data") && pathBoundary(rest, len("/data")):
+		return "/data", len("/data")
+	case strings.HasPrefix(rest, "/var/lib/"):
+		name := rest[len("/var/lib/"):]
+		n := 0
+		for n < len(name) && isPathChar(rune(name[n])) {
+			n++
+		}
+		if n == 0 {
+			return "", 0
+		}
+		end := len("/var/lib/") + n
+		if pathBoundary(rest, end) {
+			return rest[:end], end
+		}
+	}
+	return "", 0
+}
+
+func pathBoundary(s string, end int) bool {
+	if end >= len(s) {
+		return true
+	}
+	return !isPathChar(rune(s[end]))
+}
+
+func isPathChar(r rune) bool {
+	return r == '_' || r == '-' || r == '.' || unicode.IsLetter(r) || unicode.IsDigit(r)
 }
 
 func envHasPeerRewrite(env [][2]string) bool {
@@ -523,15 +719,21 @@ func renderComposeYAML(p composePlan, outName string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "# Generated by fuss init --from-compose.\n")
 	fmt.Fprintf(&b, "# Review any # TODO comments, then run: fuss explore %s\n", outName)
-	fmt.Fprintf(&b, "name: %s\n", p.name)
+	for _, skipped := range p.skippedPorts {
+		fmt.Fprintf(&b, "# TODO: skipped port range %s\n", skipped)
+	}
+	fmt.Fprintf(&b, "name: %s\n", yamlQuote(p.name))
 	fmt.Fprintf(&b, "binary:\n  default: %s%s\n", yamlQuote(p.binary), p.todoBinary)
-	if len(p.env) > 0 {
+	if len(p.env) > 0 || len(p.passthrough) > 0 {
 		b.WriteString("env:\n")
 		for _, kv := range p.env {
-			fmt.Fprintf(&b, "  %s: %s\n", kv[0], yamlQuote(kv[1]))
+			fmt.Fprintf(&b, "  %s: %s\n", yamlQuote(kv[0]), yamlQuote(kv[1]))
 		}
 		if envHasPeerRewrite(p.env) {
 			b.WriteString("  # TODO: verify rewritten peer addr\n")
+		}
+		for _, key := range p.passthrough {
+			fmt.Fprintf(&b, "  # TODO: host-passthrough env %s omitted; set it explicitly if the process needs it\n", key)
 		}
 	}
 	fmt.Fprintf(&b, "topology:\n  nodes: %d\n  client_via_proxy: %t\n  data_dir: \"${dir}/node${i}\"\n  ports:\n    base: 0\n", p.nodes, p.ports.client)
@@ -554,14 +756,20 @@ func renderComposeYAML(p composePlan, outName string) string {
 	if p.peerTODO {
 		b.WriteString("    # TODO: verify rewritten peer addr\n")
 	}
+	if p.shellTODO != "" {
+		fmt.Fprintf(&b, "    %s\n", p.shellTODO)
+	}
 	if p.readyTODO {
-		b.WriteString("  ready:\n    # Replace this with your server's readiness file or command.\n    file: \"${data_dir}/ready\"\n    timeout: 10s\n")
-	} else {
-		b.WriteString("  ready:\n    command:\n")
-		for _, arg := range p.readyCmd {
-			fmt.Fprintf(&b, "      - %s\n", yamlQuote(arg))
+		b.WriteString("  ready:\n    # Replace this with your server's readiness file or command.\n")
+		if p.readyNote != "" {
+			fmt.Fprintf(&b, "    %s\n", p.readyNote)
 		}
-		b.WriteString("    contains: OK\n    timeout: 10s\n")
+		b.WriteString("    file: \"${data_dir}/ready\"\n    timeout: 10s\n")
+	} else {
+		b.WriteString("  ready:\n")
+		for _, arg := range p.readyCmd {
+			fmt.Fprintf(&b, "    - %s\n", yamlQuote(arg))
+		}
 	}
 	b.WriteString("nemesis:\n  duration: 8s\n  interval: 2s\n  quiet_period: 2s\n  actions:\n")
 	if p.multi {
@@ -602,7 +810,7 @@ func (a *composeArgv) UnmarshalYAML(n *yaml.Node) error {
 }
 
 func (e *composeEnv) UnmarshalYAML(n *yaml.Node) error {
-	out := composeEnv{}
+	out := composeEnv{values: map[string]string{}}
 	switch n.Kind {
 	case yaml.ScalarNode:
 		if n.Tag == "!!null" {
@@ -612,15 +820,23 @@ func (e *composeEnv) UnmarshalYAML(n *yaml.Node) error {
 		return fmt.Errorf("line %d: environment must be a map or list", n.Line)
 	case yaml.MappingNode:
 		for i := 0; i < len(n.Content); i += 2 {
-			out[n.Content[i].Value] = scalarString(n.Content[i+1])
+			key := n.Content[i].Value
+			val := n.Content[i+1]
+			if val.Tag == "!!null" {
+				out.passthrough = append(out.passthrough, key)
+				continue
+			}
+			out.values[key] = scalarString(val)
 		}
 	case yaml.SequenceNode:
 		for _, c := range n.Content {
-			k, v, ok := strings.Cut(scalarString(c), "=")
+			raw := scalarString(c)
+			k, v, ok := strings.Cut(raw, "=")
 			if !ok {
-				k, v = scalarString(c), ""
+				out.passthrough = append(out.passthrough, raw)
+				continue
 			}
-			out[k] = v
+			out.values[k] = v
 		}
 	case yaml.AliasNode:
 		return e.UnmarshalYAML(n.Alias)
@@ -633,20 +849,24 @@ func (e *composeEnv) UnmarshalYAML(n *yaml.Node) error {
 
 func (p *composePorts) UnmarshalYAML(n *yaml.Node) error {
 	if n.Kind == yaml.ScalarNode && n.Tag == "!!null" {
-		*p = nil
+		*p = composePorts{}
 		return nil
 	}
 	if n.Kind != yaml.SequenceNode {
 		return fmt.Errorf("line %d: ports must be a list", n.Line)
 	}
-	var out []int
+	var out composePorts
 	for _, c := range n.Content {
-		port, err := parseComposePort(c)
+		port, skipped, err := parseComposePort(c)
 		if err != nil {
 			return err
 		}
+		if skipped != "" {
+			out.skipped = append(out.skipped, skipped)
+			continue
+		}
 		if port > 0 {
-			out = append(out, port)
+			out.ports = append(out.ports, port)
 		}
 	}
 	*p = out
@@ -664,6 +884,9 @@ func (e *composeExpose) UnmarshalYAML(n *yaml.Node) error {
 	var out []int
 	for _, c := range n.Content {
 		s := strings.Split(scalarString(c), "/")[0]
+		if strings.Contains(s, "-") {
+			continue
+		}
 		port, err := strconv.Atoi(s)
 		if err != nil {
 			return fmt.Errorf("line %d: invalid expose %q", c.Line, scalarString(c))
@@ -697,26 +920,38 @@ func (t *composeHealthTest) UnmarshalYAML(n *yaml.Node) error {
 	}
 }
 
-func parseComposePort(n *yaml.Node) (int, error) {
+func parseComposePort(n *yaml.Node) (int, string, error) {
 	if n.Kind == yaml.MappingNode {
 		var obj struct {
-			Target    int `yaml:"target"`
+			Target    any `yaml:"target"`
 			Published any `yaml:"published"`
 		}
 		if err := n.Decode(&obj); err != nil {
-			return 0, err
+			return 0, "", err
 		}
-		return obj.Target, nil
+		target := strings.TrimSpace(fmt.Sprint(obj.Target))
+		if strings.Contains(target, "-") {
+			return 0, target, nil
+		}
+		port, err := strconv.Atoi(target)
+		if err != nil {
+			return 0, "", fmt.Errorf("line %d: invalid port %q", n.Line, target)
+		}
+		return port, "", nil
 	}
 	s := scalarString(n)
+	raw := s
 	s = strings.Split(s, "/")[0]
 	parts := strings.Split(s, ":")
 	target := parts[len(parts)-1]
+	if strings.Contains(target, "-") || (len(parts) >= 2 && strings.Contains(parts[len(parts)-2], "-") && !strings.HasPrefix(parts[0], "[")) {
+		return 0, raw, nil
+	}
 	port, err := strconv.Atoi(target)
 	if err != nil {
-		return 0, fmt.Errorf("line %d: invalid port %q", n.Line, scalarString(n))
+		return 0, "", fmt.Errorf("line %d: invalid port %q", n.Line, scalarString(n))
 	}
-	return port, nil
+	return port, "", nil
 }
 
 func scalarString(n *yaml.Node) string {
@@ -733,15 +968,18 @@ func splitShell(s string) []string {
 	var out []string
 	var b strings.Builder
 	quote := rune(0)
+	inToken := false
 	flush := func() {
-		if b.Len() > 0 {
+		if inToken {
 			out = append(out, b.String())
 			b.Reset()
+			inToken = false
 		}
 	}
 	for _, r := range s {
 		switch {
 		case quote != 0:
+			inToken = true
 			if r == quote {
 				quote = 0
 			} else {
@@ -749,9 +987,11 @@ func splitShell(s string) []string {
 			}
 		case r == '\'' || r == '"':
 			quote = r
+			inToken = true
 		case unicode.IsSpace(r):
 			flush()
 		default:
+			inToken = true
 			b.WriteRune(r)
 		}
 	}

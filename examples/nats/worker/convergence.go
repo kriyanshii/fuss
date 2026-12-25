@@ -150,12 +150,34 @@ func checkMonitor(addr, stream string) (string, bool, error) {
 	if err != nil {
 		return "", false, err
 	}
-	if report.MetaCluster != nil {
-		if _, err := replicasHealthy(report.MetaCluster.Leader, report.MetaCluster.Replicas); err != nil {
-			return "", false, fmt.Errorf("meta raft: %w", err)
-		}
+	if err := metaClusterHealthy(report.MetaCluster, 3); err != nil {
+		return "", false, err
 	}
 	return found.Cluster.Leader, allCurrent, nil
+}
+
+// metaClusterHealthy requires a meta leader and the expected cluster size on
+// every node. nats-server 2.12.1 omits meta_cluster.replicas on followers, so
+// replica currency is checked only when that array is present.
+func metaClusterHealthy(meta *jszCluster, expectedSize int) error {
+	if meta == nil {
+		return fmt.Errorf("meta raft: meta_cluster missing from jsz")
+	}
+	if strings.TrimSpace(meta.Leader) == "" {
+		return fmt.Errorf("meta raft: meta_cluster has no leader")
+	}
+	if meta.ClusterSize != expectedSize {
+		return fmt.Errorf("meta raft: cluster_size %d != %d", meta.ClusterSize, expectedSize)
+	}
+	if len(meta.Replicas) == 0 {
+		return nil
+	}
+	for _, r := range meta.Replicas {
+		if !r.Current {
+			return fmt.Errorf("meta raft: replica %s not current", r.Name)
+		}
+	}
+	return nil
 }
 
 // replicasHealthy accepts nats-server's observer-dependent JSZ view:

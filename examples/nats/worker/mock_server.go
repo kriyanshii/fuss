@@ -340,10 +340,10 @@ func startMockMonitorView(leader string, leaderView bool) *mockMonitor {
 	m := &mockMonitor{leader: leader, stale: !leaderView}
 	m.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if leaderView {
-			fmt.Fprintf(w, `{"account_details":[{"stream_detail":[{"name":"KV_fuss_kv","cluster":{"leader":%q,"replicas":[{"name":"node1","current":true,"offline":false},{"name":"node2","current":true,"offline":false}]}}]}],"meta_cluster":{"leader":%q,"replicas":[{"name":"node1","current":true},{"name":"node2","current":true}]}}`, m.leader, m.leader)
+			fmt.Fprintf(w, `{"account_details":[{"stream_detail":[{"name":"KV_fuss_kv","cluster":{"leader":%q,"replicas":[{"name":"node1","current":true,"offline":false},{"name":"node2","current":true,"offline":false}]}}]}],"meta_cluster":{"leader":%q,"cluster_size":3,"replicas":[{"name":"node1","current":true},{"name":"node2","current":true}]}}`, m.leader, m.leader)
 			return
 		}
-		fmt.Fprintf(w, `{"account_details":[{"stream_detail":[{"name":"KV_fuss_kv","cluster":{"leader":%q,"replicas":[{"name":"node0","current":true,"offline":false},{"name":"node2","current":false,"offline":false}]}}]}],"meta_cluster":{"leader":%q,"replicas":[{"name":"node0","current":true},{"name":"node2","current":false}]}}`, m.leader, m.leader)
+		fmt.Fprintf(w, `{"account_details":[{"stream_detail":[{"name":"KV_fuss_kv","cluster":{"leader":%q,"replicas":[{"name":"node0","current":true,"offline":false},{"name":"node2","current":false,"offline":false}]}}]}],"meta_cluster":{"leader":%q,"cluster_size":3}}`, m.leader, m.leader)
 	}))
 	return m
 }

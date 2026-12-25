@@ -23,6 +23,7 @@ PROJECT_CONTEXT.md
 /examples/versitygw/bin/
 /examples/immudb/bin/
 /examples/woodpecker/bin/
+/examples/lavinmq/bin/
 /examples/oxia/oxia
 /examples/dgraph/dgraph
 /examples/uhaha/uhaha-kvdb

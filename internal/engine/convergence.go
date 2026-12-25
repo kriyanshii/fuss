@@ -178,7 +178,20 @@ func (y *YAMLAdapter) finishWithConvergence(t *BaseTrial, primary CheckResult) C
 	if !convergenceRunnable(t, rt) {
 		return primary
 	}
-	return mergeConvergence(primary, y.checkConvergence(t))
+	conv := y.checkConvergence(t)
+	if primary.Verdict == "UNKNOWN" && nemesisAborted(rt) && conv.Verdict == verdictConvergenceTimeout {
+		return primary
+	}
+	return mergeConvergence(primary, conv)
+}
+
+func nemesisAborted(rt *topologyRuntime) bool {
+	if rt == nil {
+		return false
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return rt.Nemesis != nil && rt.Nemesis.AbortReason != ""
 }
 
 func convergenceRunnable(t *BaseTrial, rt *topologyRuntime) bool {

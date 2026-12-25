@@ -281,7 +281,17 @@ func TestRunDiskErrorClearsOnExpiryAndCancel(t *testing.T) {
 	if mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x.wal") != 0 {
 		t.Fatal("Clear did not run after duration")
 	}
-	events, _ := rt.nemesisEvents()
+	// ClearGen must return hits before recordNemesis runs, so poll briefly
+	// after the controller is clear.
+	deadline = time.Now().Add(time.Second)
+	var events []NemesisEvent
+	for time.Now().Before(deadline) {
+		events, _ = rt.nemesisEvents()
+		if hasDiskErrorClear(events, 1) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !hasDiskErrorClear(events, 1) {
 		t.Fatalf("missing disk_error_clear: %+v", events)
 	}
@@ -311,6 +321,24 @@ func TestRunDiskErrorClearsOnExpiryAndCancel(t *testing.T) {
 	events, _ = rt2.nemesisEvents()
 	if !hasDiskErrorClear(events, 0) {
 		t.Fatalf("missing cancel clear event: %+v", events)
+	}
+
+	rt3, mounts3 := newDiskErrorRuntime(3)
+	rt3.nemesisOrigin = origin
+	hold := action
+	hold.diskErrorFor = time.Second
+	hold.Duration = "1s"
+	_ = y.runDiskError(nil, rt3, 2, hold, origin)
+	if got := mounts3[2].ctrl.Check(crashfs.DiskOpWrite, "x.wal"); got == 0 {
+		t.Fatal("Activate was not called before clearDiskErrors")
+	}
+	y.clearDiskErrors(rt3)
+	if mounts3[2].ctrl.Check(crashfs.DiskOpWrite, "x.wal") != 0 {
+		t.Fatal("clearDiskErrors did not clear the controller")
+	}
+	events, _ = rt3.nemesisEvents()
+	if !hasDiskErrorClear(events, 2) {
+		t.Fatalf("clearDiskErrors returned before disk_error_clear: %+v", events)
 	}
 }
 

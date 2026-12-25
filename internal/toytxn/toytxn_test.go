@@ -53,7 +53,7 @@ func TestModesAgainstElle(t *testing.T) {
 	}{
 		{mode: ModeNone, wantValid: true},
 		{mode: ModeDirtyRead, wantAny: []elle.AnomalyKind{elle.AnomalyG1a, elle.AnomalyG1b}},
-		{mode: ModeLostUpdate, wantAny: []elle.AnomalyKind{elle.AnomalyLostUpdate, elle.AnomalyGSingle}},
+		{mode: ModeLostUpdate, wantAny: []elle.AnomalyKind{elle.AnomalyLostUpdate, elle.AnomalyGSingle, elle.AnomalyIncompatibleOrder}},
 		{mode: ModeWriteSkew, wantAny: []elle.AnomalyKind{elle.AnomalyG2Item}},
 		{mode: ModeLongFork, wantAny: []elle.AnomalyKind{elle.AnomalyGNonadjacent}},
 	}

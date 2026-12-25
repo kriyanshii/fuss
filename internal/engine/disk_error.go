@@ -136,21 +136,38 @@ func (y *YAMLAdapter) runDiskError(t *BaseTrial, rt *topologyRuntime, idx int, a
 		duration = 1 * time.Millisecond
 	}
 
-	rt.mu.Lock()
-	for i := range rt.diskErrors {
-		if rt.diskErrors[i].idx == idx {
-			if rt.diskErrors[i].timer != nil {
-				rt.diskErrors[i].timer.Stop()
+	for {
+		rt.mu.Lock()
+		var wait <-chan struct{}
+		var oldGen uint64
+		haveOld := false
+		for i := range rt.diskErrors {
+			if rt.diskErrors[i].idx != idx {
+				continue
 			}
-			if rt.diskErrors[i].cancel != nil {
-				rt.diskErrors[i].cancel()
+			if rt.diskErrors[i].finishing {
+				wait = rt.diskErrors[i].done
+			} else {
+				haveOld = true
+				oldGen = rt.diskErrors[i].gen
 			}
-			rt.diskErrors = append(rt.diskErrors[:i], rt.diskErrors[i+1:]...)
 			break
 		}
+		rt.mu.Unlock()
+		if wait != nil {
+			<-wait
+			continue
+		}
+		if haveOld {
+			y.finishDiskError(rt, idx, oldGen, origin)
+			continue
+		}
+		break
 	}
+
+	rt.mu.Lock()
 	gen := ctrl.Activate(rule)
-	state := activeDiskError{idx: idx, gen: gen, cancel: cancel}
+	state := activeDiskError{idx: idx, gen: gen, cancel: cancel, done: make(chan struct{})}
 	rt.diskErrors = append(rt.diskErrors, state)
 	timer := time.AfterFunc(duration, func() {
 		y.finishDiskError(rt, idx, gen, origin)
@@ -181,24 +198,35 @@ func (y *YAMLAdapter) finishDiskError(rt *topologyRuntime, idx int, gen uint64, 
 		return
 	}
 	rt.mu.Lock()
-	found := false
+	found := -1
 	for i := range rt.diskErrors {
 		if rt.diskErrors[i].idx == idx && rt.diskErrors[i].gen == gen {
-			if rt.diskErrors[i].timer != nil {
-				rt.diskErrors[i].timer.Stop()
-			}
-			if rt.diskErrors[i].cancel != nil {
-				rt.diskErrors[i].cancel()
-			}
-			rt.diskErrors = append(rt.diskErrors[:i], rt.diskErrors[i+1:]...)
-			found = true
+			found = i
 			break
 		}
 	}
-	rt.mu.Unlock()
-	if !found {
+	if found < 0 {
+		rt.mu.Unlock()
 		return
 	}
+	if rt.diskErrors[found].finishing {
+		done := rt.diskErrors[found].done
+		rt.mu.Unlock()
+		if done != nil {
+			<-done
+		}
+		return
+	}
+	rt.diskErrors[found].finishing = true
+	if rt.diskErrors[found].timer != nil {
+		rt.diskErrors[found].timer.Stop()
+	}
+	if rt.diskErrors[found].cancel != nil {
+		rt.diskErrors[found].cancel()
+	}
+	done := rt.diskErrors[found].done
+	rt.mu.Unlock()
+
 	hits := int64(0)
 	if ctrl := rt.diskFaultController(idx); ctrl != nil {
 		if n, ok := ctrl.ClearGen(gen); ok {
@@ -216,6 +244,18 @@ func (y *YAMLAdapter) finishDiskError(rt *topologyRuntime, idx int, gen uint64, 
 		Targets: []string{rt.nodeID(idx)},
 		Details: fmt.Sprintf("disk_error_node=%d disk_error_hits=%d", idx, hits),
 	})
+
+	rt.mu.Lock()
+	for i := range rt.diskErrors {
+		if rt.diskErrors[i].idx == idx && rt.diskErrors[i].gen == gen {
+			rt.diskErrors = append(rt.diskErrors[:i], rt.diskErrors[i+1:]...)
+			break
+		}
+	}
+	rt.mu.Unlock()
+	if done != nil {
+		close(done)
+	}
 }
 
 func (y *YAMLAdapter) clearDiskErrors(rt *topologyRuntime) {

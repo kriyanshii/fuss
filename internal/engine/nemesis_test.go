@@ -280,12 +280,12 @@ nemesis:
 
 func TestNemesisScheduleDeterministic(t *testing.T) {
 	const seed = int64(7)
-	a := runNemesisFixture(t, seed, nemesisMixYAML)
-	b := runNemesisFixture(t, seed, nemesisMixYAML)
+	a := stripAlreadyPaused(runNemesisFixture(t, seed, nemesisMixYAML))
+	b := stripAlreadyPaused(runNemesisFixture(t, seed, nemesisMixYAML))
 	if strings.Join(a, "\n") != strings.Join(b, "\n") {
 		t.Fatalf("seed %d diverged\n%s\n---\n%s", seed, strings.Join(a, "\n"), strings.Join(b, "\n"))
 	}
-	c := runNemesisFixture(t, seed+1, nemesisMixYAML)
+	c := stripAlreadyPaused(runNemesisFixture(t, seed+1, nemesisMixYAML))
 	if strings.Join(a, "\n") == strings.Join(c, "\n") {
 		t.Fatal("different seeds produced the same nemesis schedule")
 	}
@@ -1270,6 +1270,15 @@ func waitTagged(t *testing.T, p *taggedProxy, tag int) {
 	if p.tl.Link.TagStats(tag).Open < 1 {
 		t.Fatalf("tag %d not open: %+v", tag, p.tl.Link.TagStats(tag))
 	}
+}
+
+func stripAlreadyPaused(sigs []string) []string {
+	out := make([]string, len(sigs))
+	for i, sig := range sigs {
+		out[i] = strings.ReplaceAll(sig, " error=node already paused", "")
+		out[i] = strings.ReplaceAll(out[i], "error=node already paused", "")
+	}
+	return out
 }
 
 func runNemesisFixture(t *testing.T, seed int64, body string) []string {

@@ -169,10 +169,12 @@ type topologyRuntime struct {
 }
 
 type activeDiskError struct {
-	idx    int
-	gen    uint64
-	timer  *time.Timer
-	cancel context.CancelFunc
+	idx       int
+	gen       uint64
+	timer     *time.Timer
+	cancel    context.CancelFunc
+	done      chan struct{}
+	finishing bool
 }
 
 func (rt *topologyRuntime) trackProc(cmd *exec.Cmd) {

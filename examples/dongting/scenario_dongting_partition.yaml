@@ -1,0 +1,122 @@
+# 3-node Dongting 962b866 cluster. Everyday faults: cut_link, pause_node, kill_node.
+# Replication is ${port} through peer proxies. KvClient uses ${port_service}.
+# pipe_kv gets return the actual lease-read value so Porcupine can catch stale reads.
+# Not run in CI.
+name: dongting-partition
+binary:
+  default: java
+  extra: ["./examples/dongting/bin/lib/dongting-dist-0.8-SNAPSHOT.jar"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [service]
+  proxy_mode: per_node_owned
+  peers:
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/dongting/scripts/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${port}"
+    - "${port_service}"
+    - "${client_port}"
+    - "${node_proxy_addr_0}"
+    - "${node_proxy_addr_1}"
+    - "${node_proxy_addr_2}"
+    - "${port_service_0}"
+    - "${port_service_1}"
+    - "${port_service_2}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/dongting/scripts/ready.sh
+      - "${i}"
+      - "${dir}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 5s
+  actions:
+    - type: cut_link
+      from: random
+      to: random
+      mode: blackhole
+      direction: outbound
+      weight: 3
+    - type: cut_link
+      from: random
+      to: random
+      mode: blackhole
+      direction: both
+      weight: 2
+    - type: pause_node
+      target: random
+      pause_duration: 2s
+      weight: 2
+    - type: kill_node
+      target: random
+      restart_delay: 2s
+      weight: 2
+    - type: heal_all
+      weight: 2
+workload:
+  driver: pipe_kv
+  cmd:
+    - /bin/sh
+    - examples/dongting/scripts/worker.sh
+    - -endpoints-dir
+    - "${dir}"
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 2000ms
+  start_timeout: 15s
+  targets: "${client_addrs}"
+  get:
+    method: GET
+    url: "http://${target}/kv/${key}"
+check:
+  convergence:
+    cmd:
+      - /bin/sh
+      - examples/dongting/scripts/verify-convergence.sh
+      - "${dir}"
+      - "${i}"
+    timeout: 30s
+    poll_interval: 500ms
+    settle_reads: 2
+    normalize: sha256
+    on_timeout: fail
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+    - all_nodes_ready: true
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - info_ops_observed: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: cut_link
+      min_hits: 1
+    - fault_action_fired:
+        action: pause_node
+      min_hits: 1
+    - fault_action_fired:
+        action: kill_node
+      min_hits: 1

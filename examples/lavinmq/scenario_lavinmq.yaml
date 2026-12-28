@@ -1,0 +1,87 @@
+# Zero-fault 3-node LavinMQ builtin Raft cluster for macOS and Linux.
+# Clustering traffic uses per_node_owned proxies. crash_fs stays off.
+# Not run in CI.
+name: lavinmq
+binary:
+  default: lavinmq
+  extra: ["./examples/lavinmq/bin/lavinmq"]
+topology:
+  nodes: 3
+  crash_fs: false
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [cluster, mgmt, metrics]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: cluster
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/lavinmq/scripts/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_cluster}"
+    - "${port_mgmt}"
+    - "${port_metrics}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "${peer_addr_0}"
+    - "${peer_addr_1}"
+    - "${peer_addr_2}"
+    - "${dir}"
+    - "${node_proxy_addr_0}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/lavinmq/scripts/ready.sh
+      - "${i}"
+      - "${client_port}"
+      - "${port_metrics}"
+      - examples/lavinmq/bin/lavinmqworker
+    contains: READY
+    timeout: 60s
+  stop_grace: 3s
+nemesis:
+  warmup: 3s
+  duration: 8s
+  interval: 4s
+  quiet_period: 5s
+  actions:
+    - type: heal_all
+      weight: 1
+workload:
+  driver: pipe_kv
+  cmd:
+    - examples/lavinmq/bin/lavinmqworker
+    - -queue
+    - fuss-durable
+    - -endpoints-dir
+    - "${dir}"
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 2000ms
+  start_timeout: 15s
+  max_in_flight_per_key: 1
+  targets: "${client_addrs}"
+check:
+  convergence:
+    cmd:
+      - /bin/sh
+      - examples/lavinmq/scripts/verify-confirmed-messages.sh
+      - "${dir}"
+    timeout: 30s
+    poll_interval: 500ms
+    settle_reads: 2
+    normalize: trim
+    on_timeout: fail
+properties:
+  eventually:
+    - eventually_available:
+        n: 5
+    - all_nodes_ready: true

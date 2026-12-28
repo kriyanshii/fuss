@@ -1,0 +1,105 @@
+# Linux /dev/fuse crashfs scenario for a 3-node LavinMQ builtin Raft cluster.
+# Requires Linux with /dev/fuse and fusermount3. Not run in CI.
+name: lavinmq-crashfs
+binary:
+  default: lavinmq
+  extra: ["./examples/lavinmq/bin/lavinmq"]
+topology:
+  nodes: 3
+  crash_fs: true
+  crash_fs_io_mode: write_through
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [cluster, mgmt, metrics]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: cluster
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/lavinmq/scripts/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_cluster}"
+    - "${port_mgmt}"
+    - "${port_metrics}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "${peer_addr_0}"
+    - "${peer_addr_1}"
+    - "${peer_addr_2}"
+    - "${dir}"
+    - "${node_proxy_addr_0}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/lavinmq/scripts/ready.sh
+      - "${i}"
+      - "${client_port}"
+      - "${port_metrics}"
+      - examples/lavinmq/bin/lavinmqworker
+    contains: READY
+    timeout: 60s
+  stop_grace: 3s
+nemesis:
+  warmup: 4s
+  duration: 24s
+  interval: 6s
+  quiet_period: 8s
+  actions:
+    - type: power_cut
+      scope: single
+      target: random
+      restart_delay: 2s
+      weight: 2
+    - type: kill_node
+      target: "0"
+      restart_delay: 2s
+      weight: 2
+    - type: kill_node
+      target: random
+      restart_delay: 2s
+      weight: 1
+workload:
+  driver: pipe_kv
+  cmd:
+    - examples/lavinmq/bin/lavinmqworker
+    - -queue
+    - fuss-durable
+    - -endpoints-dir
+    - "${dir}"
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 2000ms
+  start_timeout: 15s
+  max_in_flight_per_key: 1
+  targets: "${client_addrs}"
+check:
+  convergence:
+    cmd:
+      - /bin/sh
+      - examples/lavinmq/scripts/verify-confirmed-messages.sh
+      - "${dir}"
+    timeout: 30s
+    poll_interval: 500ms
+    settle_reads: 2
+    normalize: trim
+    on_timeout: fail
+properties:
+  eventually:
+    - eventually_available:
+        n: 5
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired:
+        action: power_cut
+      min_hits: 1
+    - fault_action_fired:
+        action: kill_node
+      min_hits: 1

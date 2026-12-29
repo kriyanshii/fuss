@@ -81,6 +81,7 @@ check:
     settle_reads: 2
     normalize: sha256
     on_timeout: fail
+  verify_acks: true
 properties:
   always:
     - porcupine:

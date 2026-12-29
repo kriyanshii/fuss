@@ -828,6 +828,66 @@ func TestRemovedInodesFUSEPowerCut(t *testing.T) {
 	})
 }
 
+func TestCrashFSBlockedRenameKeepsParentRmdir(t *testing.T) {
+	if _, err := os.Stat("/dev/fuse"); os.IsNotExist(err) {
+		t.Skip("no FUSE device")
+	}
+	root := t.TempDir()
+	backing, mounted := filepath.Join(root, "backing"), filepath.Join(root, "mounted")
+	if err := os.Mkdir(backing, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(mounted, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mount, err := Mount(backing, mounted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := mount.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+
+	sys := filepath.Join(mounted, ".rustfs.sys")
+	scanner := filepath.Join(sys, "scanner")
+	dir := filepath.Join(scanner, "durable-dirty-producer-replay")
+	obj := filepath.Join(dir, "owner.json")
+	trash := filepath.Join(mounted, ".trash")
+	moved := filepath.Join(trash, "moved")
+	for _, path := range []string{sys, scanner, dir, obj, trash} {
+		if err := os.Mkdir(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeSyncedFile(t, filepath.Join(obj, "xl.meta"), "meta")
+	if err := os.Rename(obj, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(scanner); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(scanner, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	syncDir(t, sys)
+
+	if err := mount.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	stats := mount.Rollback(CutOptions{})
+	if stats.Err != nil {
+		t.Fatalf("rollback after parent fsync with blocked child rename: %v", stats.Err)
+	}
+	if names, _ := filepath.Glob(filepath.Join(root, ".crashfs-undo-*")); len(names) != 0 {
+		t.Fatalf("remaining backups: %v", names)
+	}
+}
+
 func TestRemovedInodesConcurrentPowerCut(t *testing.T) {
 	mount, _, mounted := mountTestDirSync(t)
 	var stop atomic.Bool

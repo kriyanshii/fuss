@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -23,12 +24,14 @@ type FS struct {
 	cache     pageCache
 	journal   dirJournal
 	diskFault *DiskFaultController
+	slowDisk  *SlowDiskController
 	mountDir  string
 	ioMode    IOMode
 	served    chan struct{}
 	detached  bool
 	closeMu   sync.Mutex
 	unmounted bool
+	lastDev   uint64
 }
 
 // DiskFaults returns the mount's Write/Fsync fault controller.
@@ -37,6 +40,30 @@ func (m *FS) DiskFaults() *DiskFaultController {
 		return nil
 	}
 	return m.diskFault
+}
+
+// SlowDisks returns the mount's latency controller.
+func (m *FS) SlowDisks() *SlowDiskController {
+	if m == nil {
+		return nil
+	}
+	return m.slowDisk
+}
+
+// ClearSlowDisk deactivates latency injection and wakes in-flight sleeps.
+func (m *FS) ClearSlowDisk() (int64, int64) {
+	if m == nil || m.slowDisk == nil {
+		return 0, 0
+	}
+	return m.slowDisk.Clear()
+}
+
+// WakeSlowDisk cancels in-flight slow_disk sleeps and leaves the rule active.
+func (m *FS) WakeSlowDisk() {
+	if m == nil || m.slowDisk == nil {
+		return
+	}
+	m.slowDisk.WakeWaiters()
 }
 
 func CheckSupport() error {
@@ -123,7 +150,11 @@ func mount(backingDir, mountDir string, frozen bool, mountOpts MountOptions) (*F
 	if ctrl == nil {
 		ctrl = &DiskFaultController{}
 	}
-	m := &FS{mountDir: mountDir, ioMode: ioMode, diskFault: ctrl}
+	slow := mountOpts.SlowDisks
+	if slow == nil {
+		slow = &SlowDiskController{}
+	}
+	m := &FS{mountDir: mountDir, ioMode: ioMode, diskFault: ctrl, slowDisk: slow}
 	if frozen {
 		m.cache.cutFence.Store(true)
 		m.cache.freeze()
@@ -281,10 +312,32 @@ func (m *FS) Unmount() error {
 	return m.unmountLocked()
 }
 
+func (m *FS) recordMountDev() {
+	if m == nil || m.mountDir == "" {
+		return
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(m.mountDir, &st); err == nil {
+		m.lastDev = uint64(st.Dev)
+	}
+}
+
+// MountDev returns the st_dev recorded for the last live mount of this FS.
+func (m *FS) MountDev() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.lastDev
+}
+
 func (m *FS) unmountLocked() error {
 	if m.unmounted {
 		return nil
 	}
+	if m.slowDisk != nil {
+		m.slowDisk.WakeWaiters()
+	}
+	m.recordMountDev()
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	if !m.detached {

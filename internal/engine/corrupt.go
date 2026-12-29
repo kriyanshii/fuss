@@ -47,11 +47,22 @@ func newMinorityCorruptGuard(replicas int) *minorityCorruptGuard {
 	return newMinorityStorageGuard(replicas)
 }
 
-func (g *minorityStorageGuard) budget() int {
-	if g == nil || g.replicas < 3 {
+func storageFaultBudget(n int) int {
+	if n < 1 {
 		return 0
 	}
-	return (g.replicas - 1) / 2
+	budget := (n - 1) / 2
+	if budget < 1 {
+		return 1
+	}
+	return budget
+}
+
+func (g *minorityStorageGuard) budget() int {
+	if g == nil {
+		return 0
+	}
+	return storageFaultBudget(g.replicas)
 }
 
 func (g *minorityStorageGuard) Allow(nodeIdx int) error {
@@ -374,16 +385,13 @@ func validateStorageFaultActions(path string, cfg *yamlTarget) error {
 	if !sawCorrupt && !sawDisk {
 		return nil
 	}
-	if n < 3 {
-		if sawDisk && !sawCorrupt {
-			return fmt.Errorf("target-config %s: disk_error requires a cluster of at least 3 nodes", path)
+	if n < 3 && sawCorrupt {
+		if sawDisk {
+			return fmt.Errorf("target-config %s: storage faults require a cluster of at least 3 nodes", path)
 		}
-		if sawCorrupt && !sawDisk {
-			return fmt.Errorf("target-config %s: corrupt requires a cluster of at least 3 nodes", path)
-		}
-		return fmt.Errorf("target-config %s: storage faults require a cluster of at least 3 nodes", path)
+		return fmt.Errorf("target-config %s: corrupt requires a cluster of at least 3 nodes", path)
 	}
-	budget := (n - 1) / 2
+	budget := storageFaultBudget(n)
 	if len(explicit) > budget {
 		if sawDisk {
 			return fmt.Errorf("target-config %s: disk_error and kill_node corrupt target %d distinct replicas, minority budget is %d", path, len(explicit), budget)

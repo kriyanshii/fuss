@@ -16,8 +16,8 @@ type diskFaultMount interface {
 }
 
 func validateDiskErrorAction(path string, cfg *yamlTarget, a *yamlNemesisAction) error {
-	if len(cfg.Topology.clusterIndices()) < 3 {
-		return fmt.Errorf("target-config %s: disk_error requires a cluster of at least 3 nodes", path)
+	if len(cfg.Topology.clusterIndices()) < 1 {
+		return fmt.Errorf("target-config %s: disk_error requires at least 1 node", path)
 	}
 	switch strings.TrimSpace(a.Error) {
 	case "enospc", "eio":
@@ -31,20 +31,26 @@ func validateDiskErrorAction(path string, cfg *yamlTarget, a *yamlNemesisAction)
 		a.Ops = []string{"write", "fsync"}
 	}
 	if len(a.Ops) == 0 {
-		return fmt.Errorf("target-config %s: disk_error.ops must be a non-empty subset of write,fsync", path)
+		return fmt.Errorf("target-config %s: disk_error.ops must be a non-empty subset of read,write,fsync", path)
 	}
 	seen := map[string]bool{}
 	for _, op := range a.Ops {
 		op = strings.TrimSpace(op)
 		switch op {
-		case "write", "fsync":
+		case "read", "write", "fsync":
 		default:
-			return fmt.Errorf("target-config %s: disk_error.ops %q is not supported (write or fsync)", path, op)
+			return fmt.Errorf("target-config %s: disk_error.ops %q is not supported (read, write, or fsync)", path, op)
+		}
+		if op == "read" && a.Error == "enospc" {
+			return fmt.Errorf("target-config %s: disk_error.ops read requires error eio", path)
 		}
 		if seen[op] {
 			return fmt.Errorf("target-config %s: disk_error.ops contains duplicate %q", path, op)
 		}
 		seen[op] = true
+	}
+	if err := requireDirectIOForReadOps(path, cfg, a.Ops, "disk_error"); err != nil {
+		return err
 	}
 	if strings.TrimSpace(a.Duration) == "" {
 		return fmt.Errorf("target-config %s: disk_error.duration is required", path)
@@ -91,6 +97,8 @@ func diskErrorRule(a yamlNemesisAction) crashfs.DiskFaultRule {
 	}
 	for _, op := range ops {
 		switch strings.TrimSpace(op) {
+		case "read":
+			rule.OnRead = true
 		case "write":
 			rule.OnWrite = true
 		case "fsync":
@@ -228,9 +236,16 @@ func (y *YAMLAdapter) finishDiskError(rt *topologyRuntime, idx int, gen uint64, 
 	rt.mu.Unlock()
 
 	hits := int64(0)
+	cleared := false
 	if ctrl := rt.diskFaultController(idx); ctrl != nil {
 		if n, ok := ctrl.ClearGen(gen); ok {
 			hits = n
+			cleared = true
+		}
+	}
+	if cleared && idx >= 0 && idx < len(rt.crashMounts) {
+		if d, ok := rt.crashMounts[idx].(interface{ DrainDiskError() }); ok {
+			d.DrainDiskError()
 		}
 	}
 	if origin.IsZero() {

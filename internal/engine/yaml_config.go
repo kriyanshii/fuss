@@ -272,6 +272,7 @@ type yamlNemesisAction struct {
 	pauseFor     time.Duration
 	holdFor      time.Duration
 	diskErrorFor time.Duration
+	slowDiskFor  time.Duration
 	cmdTimeout   time.Duration
 	expectExit   []int
 	tornSeed     int64
@@ -1293,7 +1294,7 @@ func validSectorSize(n int) bool {
 
 func knownNemesisAction(action string) bool {
 	switch action {
-	case "isolate_node", "isolate_client", "isolate_object_store", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "disk_error", "heal_all", "run_command":
+	case "isolate_node", "isolate_client", "isolate_object_store", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "disk_error", "slow_disk", "heal_all", "run_command":
 		return true
 	default:
 		return false
@@ -1419,8 +1420,14 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.Type == "disk_error" && !cfg.Topology.CrashFS {
 		return fmt.Errorf("target-config %s: disk_error requires topology.crash_fs: true", path)
 	}
-	if a.Type != "disk_error" && (strings.TrimSpace(a.Error) != "" || a.Ops != nil || strings.TrimSpace(a.Glob) != "") {
-		return fmt.Errorf("target-config %s: error, ops, and glob are only valid on disk_error", path)
+	if a.Type == "slow_disk" && !cfg.Topology.CrashFS {
+		return fmt.Errorf("target-config %s: slow_disk requires topology.crash_fs: true", path)
+	}
+	if a.Type != "disk_error" && strings.TrimSpace(a.Error) != "" {
+		return fmt.Errorf("target-config %s: error is only valid on disk_error", path)
+	}
+	if a.Type != "disk_error" && a.Type != "slow_disk" && (a.Ops != nil || strings.TrimSpace(a.Glob) != "") {
+		return fmt.Errorf("target-config %s: ops and glob are only valid on disk_error or slow_disk", path)
 	}
 	if a.Corrupt != nil && a.Type != "kill_node" {
 		return fmt.Errorf("target-config %s: corrupt is only valid on kill_node", path)
@@ -1534,8 +1541,13 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 			return err
 		}
 	}
+	if a.Type == "slow_disk" {
+		if err := validateSlowDiskAction(path, cfg, a); err != nil {
+			return err
+		}
+	}
 	switch a.Type {
-	case "isolate_node", "isolate_client", "isolate_object_store", "kill_node", "disk_error":
+	case "isolate_node", "isolate_client", "isolate_object_store", "kill_node", "disk_error", "slow_disk":
 		if err := validateNemesisTarget(path, cfg, a); err != nil {
 			return err
 		}

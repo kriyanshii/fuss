@@ -397,6 +397,7 @@ func (dir *cacheDir) Fsyncdir(ctx context.Context, flags uint32) syscall.Errno {
 		if errno := dir.node.mount.DiskFaults().Check(DiskOpFsync, dir.node.relPath()); errno != 0 {
 			return errno
 		}
+		dir.node.mount.SlowDisks().Wait(DiskOpFsync, dir.node.relPath())
 	}
 	if dir.node.mount.cache.cutFence.Load() {
 		dir.node.mount.cache.recordFenced()

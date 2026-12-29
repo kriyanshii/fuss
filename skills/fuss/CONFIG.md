@@ -509,7 +509,10 @@ Selects the FUSE I/O mode for `crash_fs`: `"write_through"` (default; cached rea
 `MAP_SHARED` `mmap` with synchronous write-through `FUSE_WRITE` and `CAP_WRITEBACK_CACHE`
 disabled) or `"direct"` (opt-in v1.0.0 `FOPEN_DIRECT_IO` mode; uncached reads/writes,
 incompatible with `MAP_SHARED`). Rejected if set when `topology.crash_fs` is `false` or
-given any other value. Example: `crash_fs_io_mode: direct`
+given any other value. Example: `crash_fs_io_mode: direct`.
+`disk_error.ops` or `slow_disk.ops` that include `read` require
+`crash_fs_io_mode: direct`, because `write_through` serves hot reads from
+the kernel page cache and bypasses FUSE `Read`.
 
 **`topology.ports.base`** (int, default: `0`). When `0`, each node gets a
 free `127.0.0.1` port. When greater than zero, node `i` uses `base + i`.
@@ -684,7 +687,7 @@ proxy link to healthy, including sockets that discarded bytes under `blackhole`.
 
 Actions: `isolate_node`, `isolate_client`, `isolate_object_store`,
 `partition_halves`, `cut_link`, `kill_node`, `power_cut`, `pause_node`,
-`disk_error`, `heal_all`. `weight` defaults to 1.
+`disk_error`, `slow_disk`, `heal_all`. `weight` defaults to 1.
 
 **`kill_node`** sends `SIGKILL` to one node and restarts it after
 `restart_delay`. `target` is `random`, `leader` (needs `node_file`), or a
@@ -703,13 +706,18 @@ node index. Optional `corrupt` mutates one regular file under that node's
 `corrupt.mode` is required (`bitflip` or `truncate`). `corrupt.glob` is
 required, relative to `data_dir`, must not contain whitespace or `..`, and
 matches regular files only. `corrupt` is valid only on `kill_node` and only
-when the cluster has at least 3 replicas. `disk_error` and `kill_node`
-`corrupt` share a minority storage-fault budget of `(N-1)/2` distinct replicas.
+when the cluster has at least 3 replicas. `disk_error` uses a storage-fault
+budget of `max(1, (N-1)/2)` distinct replicas, so a 2-node schedule cannot
+fault both replicas. On clusters of 3 or more replicas, `disk_error` and
+`kill_node` `corrupt` share that budget.
 
-**`disk_error`** requires `topology.crash_fs: true`, Linux, accessible
-`/dev/fuse`, and at least 3 replicas. It returns `ENOSPC` or `EIO` from
-matching `write` and `fsync` calls on one replica for `duration`. `Read` is
-unchanged.
+**`disk_error`** requires `topology.crash_fs: true`, Linux, and accessible
+`/dev/fuse`. A 1-node or 2-node cluster may use it. The budget is
+`max(1, (N-1)/2)` distinct replicas, so a 2-node schedule cannot fault both
+replicas. It returns `ENOSPC` or `EIO` from matching `write` and `fsync`
+calls, or `EIO` from matching `read` calls, on one replica for `duration`.
+Default `ops` stay `[write, fsync]`. `ops` that include `read` require
+`topology.crash_fs_io_mode: direct`.
 
 ```yaml
 - type: disk_error
@@ -721,10 +729,36 @@ unchanged.
 
 - `target`: required (`random`, `leader` with `node_file`, or a node index).
 - `error`: required, `enospc` or `eio`.
-- `ops`: default `[write, fsync]`; non-empty subset of those two names, no duplicates.
+- `ops`: default `[write, fsync]`; non-empty subset of `read`, `write`, and
+  `fsync`, no duplicates. `read` requires `error: eio` and
+  `topology.crash_fs_io_mode: direct`.
 - `duration`: required, greater than 0.
 - `glob`: optional, relative to the node data directory, must not contain `..`.
   Empty `glob` faults every file.
+
+**`slow_disk`** requires `topology.crash_fs: true`, Linux, and accessible
+`/dev/fuse`. It delays matching `write` and `fsync` calls on one replica for
+`duration`. Default `ops` are `[write, fsync]`. `ops` that include `read`
+require `topology.crash_fs_io_mode: direct`. Sleeps hold no crashfs lock and
+cancel on clear. Unmount wakes in-flight sleeps and keeps the rule active
+across a `power_cut` remount.
+
+```yaml
+- type: slow_disk
+  target: random
+  ops: [write, fsync]
+  latency: 50ms
+  jitter: 10ms
+  duration: 4s
+```
+
+- `target`: required (`random`, `leader` with `node_file`, or a node index).
+- `latency`: required, greater than 0.
+- `jitter`: optional, `>= 0`; adds a seeded extra delay in `[0, jitter]`.
+- `ops`: default `[write, fsync]`; non-empty subset of `read`, `write`, and
+  `fsync`. `read` requires `topology.crash_fs_io_mode: direct`.
+- `duration`: required, greater than 0.
+- `glob`: optional, same rules as `disk_error`.
 
 **`isolate_object_store`** blackholes, resets, or degrades one node's proxy
 in front of `topology.object_store.upstream`. Peer links and client links

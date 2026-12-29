@@ -145,7 +145,7 @@ func (n *cacheNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint
 	if errno != 0 {
 		return nil, 0, errno
 	}
-	f, errno := c.wrap(ctx, handle, flags, n.mount.DiskFaults(), n.relPath())
+	f, errno := c.wrap(ctx, handle, flags, n.mount.DiskFaults(), n.mount.SlowDisks(), n.relPath())
 	if errno != 0 {
 		return nil, 0, errno
 	}
@@ -192,7 +192,7 @@ func (n *cacheNode) Create(ctx context.Context, name string, flags, mode uint32,
 	if parent := n.relPath(); parent != "" {
 		childPath = parent + "/" + name
 	}
-	f, errno := c.wrap(ctx, handle, flags, n.mount.DiskFaults(), childPath)
+	f, errno := c.wrap(ctx, handle, flags, n.mount.DiskFaults(), n.mount.SlowDisks(), childPath)
 	if errno != 0 {
 		_ = n.LoopbackNode.Unlink(ctx, name)
 		j.release(key)
@@ -457,7 +457,7 @@ func (n *cacheNode) Setattr(ctx context.Context, handle fs.FileHandle, in *fuse.
 			if errno != 0 {
 				return errno
 			}
-			f, errno = c.wrap(ctx, file, syscall.O_WRONLY, n.mount.DiskFaults(), n.relPath())
+			f, errno = c.wrap(ctx, file, syscall.O_WRONLY, n.mount.DiskFaults(), n.mount.SlowDisks(), n.relPath())
 			if errno != 0 {
 				return errno
 			}
@@ -477,6 +477,7 @@ func (n *cacheNode) Setattr(ctx context.Context, handle fs.FileHandle, in *fuse.
 type cacheFile struct {
 	cache      *pageCache
 	diskFault  *DiskFaultController
+	slowDisk   *SlowDiskController
 	relPath    string
 	loop       *fs.LoopbackFile
 	fd         int
@@ -485,7 +486,7 @@ type cacheFile struct {
 	generation uint64
 }
 
-func (c *pageCache) wrap(ctx context.Context, handle fs.FileHandle, flags uint32, diskFault *DiskFaultController, relPath string) (*cacheFile, syscall.Errno) {
+func (c *pageCache) wrap(ctx context.Context, handle fs.FileHandle, flags uint32, diskFault *DiskFaultController, slowDisk *SlowDiskController, relPath string) (*cacheFile, syscall.Errno) {
 	loop := handle.(*fs.LoopbackFile)
 	fd, _ := loop.PassthroughFd()
 	var st unix.Stat_t
@@ -497,7 +498,7 @@ func (c *pageCache) wrap(ctx context.Context, handle fs.FileHandle, flags uint32
 		_ = loop.Release(ctx)
 		return nil, fs.ToErrno(err)
 	}
-	f := &cacheFile{cache: c, diskFault: diskFault, relPath: relPath, loop: loop, fd: fd, id: fileID{uint64(st.Dev), st.Ino}, flags: flags, generation: c.generation}
+	f := &cacheFile{cache: c, diskFault: diskFault, slowDisk: slowDisk, relPath: relPath, loop: loop, fd: fd, id: fileID{uint64(st.Dev), st.Ino}, flags: flags, generation: c.generation}
 	c.addHandle(f.id)
 	return f, 0
 }
@@ -549,6 +550,10 @@ func (f *cacheFile) truncate(size int64) syscall.Errno {
 }
 
 func (f *cacheFile) Read(_ context.Context, buf []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	if errno := f.diskFault.Check(DiskOpRead, f.relPath); errno != 0 {
+		return nil, errno
+	}
+	f.slowDisk.Wait(DiskOpRead, f.relPath)
 	f.cache.mu.Lock()
 	defer f.cache.mu.Unlock()
 	if f.cache.closed || off < 0 {
@@ -578,6 +583,13 @@ func (f *cacheFile) Read(_ context.Context, buf []byte, off int64) (fuse.ReadRes
 func (f *cacheFile) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
 	if errno := f.diskFault.Check(DiskOpWrite, f.relPath); errno != 0 {
 		return 0, errno
+	}
+	f.slowDisk.Wait(DiskOpWrite, f.relPath)
+	if f.flags&(syscall.O_SYNC|syscall.O_DSYNC) != 0 {
+		if errno := f.diskFault.Check(DiskOpFsync, f.relPath); errno != 0 {
+			return 0, errno
+		}
+		f.slowDisk.Wait(DiskOpFsync, f.relPath)
 	}
 	if f.cache.cutFence.Load() {
 		f.cache.recordFenced()
@@ -649,9 +661,6 @@ func (f *cacheFile) syncWrite() syscall.Errno {
 	if f.flags&(syscall.O_SYNC|syscall.O_DSYNC) == 0 {
 		return 0
 	}
-	if errno := f.diskFault.Check(DiskOpFsync, f.relPath); errno != 0 {
-		return errno
-	}
 	return fs.ToErrno(f.sync())
 }
 
@@ -663,6 +672,7 @@ func (f *cacheFile) Fsync(ctx context.Context, _ uint32) syscall.Errno {
 	if errno := f.diskFault.Check(DiskOpFsync, f.relPath); errno != 0 {
 		return errno
 	}
+	f.slowDisk.Wait(DiskOpFsync, f.relPath)
 	if f.cache.cutFence.Load() {
 		f.cache.recordFenced()
 		return syscall.EIO

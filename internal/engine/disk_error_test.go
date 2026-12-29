@@ -34,6 +34,21 @@ func TestValidateDiskErrorGuards(t *testing.T) {
 	if _, err := LoadYAMLTarget(writeYAML(t, valid)); err != nil {
 		t.Fatal(err)
 	}
+	oneNode := strings.Replace(strings.Replace(valid, "nodes: 3", "nodes: 1", 1), `target: "1"`, `target: "0"`, 1)
+	if _, err := LoadYAMLTarget(writeYAML(t, oneNode)); err != nil {
+		t.Fatalf("1-node disk_error: %v", err)
+	}
+	if _, err := LoadYAMLTarget(writeYAML(t, strings.Replace(valid, "nodes: 3", "nodes: 2", 1))); err != nil {
+		t.Fatalf("2-node disk_error: %v", err)
+	}
+	readEIO := strings.Replace(strings.Replace(strings.Replace(valid, "error: enospc", "error: eio", 1), "ops: [write, fsync]", "ops: [read]", 1), "crash_fs: true", "crash_fs: true\n  crash_fs_io_mode: direct", 1)
+	if _, err := LoadYAMLTarget(writeYAML(t, readEIO)); err != nil {
+		t.Fatalf("read eio: %v", err)
+	}
+	readWriteThrough := strings.Replace(strings.Replace(valid, "error: enospc", "error: eio", 1), "ops: [write, fsync]", "ops: [read]", 1)
+	if _, err := LoadYAMLTarget(writeYAML(t, readWriteThrough)); err == nil || !strings.Contains(err.Error(), "crash_fs_io_mode: direct") {
+		t.Fatalf("read with write_through: %v", err)
+	}
 
 	cases := []struct {
 		name string
@@ -41,10 +56,9 @@ func TestValidateDiskErrorGuards(t *testing.T) {
 		want string
 	}{
 		{"crashfs disabled", strings.Replace(valid, "crash_fs: true", "crash_fs: false", 1), "crash_fs"},
-		{"one node", strings.Replace(valid, "nodes: 3", "nodes: 1", 1), "at least 3 nodes"},
-		{"two nodes", strings.Replace(valid, "nodes: 3", "nodes: 2", 1), "at least 3 nodes"},
 		{"invalid error", strings.Replace(valid, "error: enospc", "error: efault", 1), "enospc or eio"},
-		{"read op", strings.Replace(valid, "ops: [write, fsync]", "ops: [read]", 1), "write or fsync"},
+		{"read plus enospc", strings.Replace(valid, "ops: [write, fsync]", "ops: [read]", 1), "read requires error eio"},
+		{"unknown op", strings.Replace(valid, "ops: [write, fsync]", "ops: [open]", 1), "read, write, or fsync"},
 		{"empty ops", strings.Replace(valid, "ops: [write, fsync]", "ops: []", 1), "non-empty"},
 		{"duplicate ops", strings.Replace(valid, "ops: [write, fsync]", "ops: [write, write]", 1), "duplicate"},
 		{"zero duration", strings.Replace(valid, "duration: 4s", "duration: 0s", 1), "must be > 0"},
@@ -60,6 +74,21 @@ func TestValidateDiskErrorGuards(t *testing.T) {
 		})
 	}
 
+	t.Run("two node both replicas", func(t *testing.T) {
+		body := strings.Replace(diskErrorYAMLHead, "nodes: 3", "nodes: 2", 1) + `    - type: disk_error
+      target: "0"
+      duration: 1s
+      error: eio
+    - type: disk_error
+      target: "1"
+      duration: 1s
+      error: enospc
+`
+		_, err := LoadYAMLTarget(writeYAML(t, body))
+		if err == nil || !strings.Contains(err.Error(), "minority budget") {
+			t.Fatalf("error = %v", err)
+		}
+	})
 	t.Run("two disk_error nodes", func(t *testing.T) {
 		body := diskErrorYAMLHead + `    - type: disk_error
       target: "0"
@@ -120,6 +149,39 @@ func TestValidateDiskErrorGuards(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestTwoNodeDiskErrorBudget(t *testing.T) {
+	rt, mounts := newDiskErrorRuntime(2)
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{Nodes: 2, CrashFS: true}}}
+	got := y.runDiskError(nil, rt, 0, yamlNemesisAction{Type: "disk_error", Error: "eio", Ops: []string{"write"}, Duration: "20ms", diskErrorFor: 20 * time.Millisecond}, time.Now())
+	if strings.Contains(got, "refused") || strings.Contains(got, "error=") {
+		t.Fatalf("2-node single replica disk_error = %q", got)
+	}
+	if got := mounts[0].ctrl.Check(crashfs.DiskOpWrite, "x"); got == 0 {
+		t.Fatal("disk_error on node 0 did not activate")
+	}
+	got = y.runDiskError(nil, rt, 1, yamlNemesisAction{Type: "disk_error", Error: "enospc", Ops: []string{"write"}, Duration: "20ms", diskErrorFor: 20 * time.Millisecond}, time.Now())
+	if !strings.Contains(got, "disk_error refused: node 1 would exceed minority budget 1") {
+		t.Fatalf("refuse = %q", got)
+	}
+	if got := mounts[1].ctrl.Check(crashfs.DiskOpWrite, "x"); got != 0 {
+		t.Fatal("refused node controller was activated")
+	}
+	y.clearDiskErrors(rt)
+}
+
+func TestOneNodeDiskErrorSkipsMinorityBudget(t *testing.T) {
+	rt, mounts := newDiskErrorRuntime(1)
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{Nodes: 1, CrashFS: true}}}
+	got := y.runDiskError(nil, rt, 0, yamlNemesisAction{Type: "disk_error", Error: "eio", Ops: []string{"read"}, Duration: "20ms", diskErrorFor: 20 * time.Millisecond}, time.Now())
+	if strings.Contains(got, "refused") || strings.Contains(got, "error=") {
+		t.Fatalf("1-node disk_error = %q", got)
+	}
+	if err := mounts[0].ctrl.Check(crashfs.DiskOpRead, "x"); err != syscall.EIO {
+		t.Fatalf("read fault = %v, want EIO", err)
+	}
+	y.clearDiskErrors(rt)
 }
 
 func TestSharedMinorityStorageGuardRuntime(t *testing.T) {

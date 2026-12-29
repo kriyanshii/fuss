@@ -24,7 +24,7 @@ func TestBuildExploreTemplatesByClusterCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertTemplateSet(t, got, []string{"kill_node", "pause_node", "power_cut"})
+	assertTemplateSet(t, got, []string{"kill_node", "pause_node", "power_cut", "disk_error_enospc"})
 
 	three := loadExploreFixture(t, "name: three\ntopology: {nodes: 3}\nnemesis: {duration: 1s, interval: 1s, actions: [{type: heal_all}]}\n")
 	got, err = BuildExploreTemplates(three, nil, "")
@@ -71,9 +71,9 @@ func TestBuildExploreTemplatesByClusterCapabilities(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertTemplateSet(t, got, []string{"kill_node", "pause_node", "power_cut", "cut_link", "partition_and_kill"})
+	assertTemplateSet(t, got, []string{"kill_node", "pause_node", "power_cut", "disk_error_enospc", "cut_link", "partition_and_kill"})
 
-	for _, cfg := range []*YAMLScenarioConfig{one, crash, two, twoCrash, three} {
+	for _, cfg := range []*YAMLScenarioConfig{one, two, three} {
 		got, err = BuildExploreTemplates(cfg, nil, "")
 		if err != nil {
 			t.Fatal(err)
@@ -90,9 +90,7 @@ func TestBuildExploreTemplatesByClusterCapabilities(t *testing.T) {
 		cfg  *YAMLScenarioConfig
 	}{
 		{"1-node", one},
-		{"1-node crashfs", crash},
 		{"2-node", two},
-		{"2-node crashfs", twoCrash},
 		{"3-node without crashfs", three},
 	}
 	for _, tc := range unsupported {
@@ -109,9 +107,7 @@ func TestBuildExploreTemplatesByClusterCapabilities(t *testing.T) {
 func TestCheckExploreTemplatesDiskErrorEnospcFailsBeforeControls(t *testing.T) {
 	unsupported := []string{
 		writeExploreScenario(t, "name: one\ntopology: {nodes: 1}\n"),
-		writeExploreScenario(t, "name: one-crash\ntopology: {nodes: 1, crash_fs: true}\n"),
 		writeExploreScenario(t, "name: two\ntopology: {nodes: 2}\n"),
-		writeExploreScenario(t, "name: two-crash\ntopology: {nodes: 2, crash_fs: true}\n"),
 		writeExploreScenario(t, "name: three\ntopology: {nodes: 3}\n"),
 	}
 	for _, path := range unsupported {
@@ -126,6 +122,22 @@ func TestCheckExploreTemplatesDiskErrorEnospcFailsBeforeControls(t *testing.T) {
 	ok := writeExploreScenario(t, "name: three-crash\ntopology: {nodes: 3, crash_fs: true}\n")
 	if err := CheckExploreTemplates(ok, []string{"disk_error_enospc"}, ""); err != nil {
 		t.Fatal(err)
+	}
+	oneCrash := writeExploreScenario(t, "name: one-crash\ntopology: {nodes: 1, crash_fs: true}\n")
+	if err := CheckExploreTemplates(oneCrash, []string{"disk_error_enospc"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckExploreTemplates(oneCrash, []string{"slow_disk"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	auto, err := BuildExploreTemplates(loadExploreFixture(t, "name: one-crash\ntopology: {nodes: 1, crash_fs: true}\n"), nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range auto {
+		if name == "slow_disk" {
+			t.Fatalf("slow_disk must stay opt-in, got %v", auto)
+		}
 	}
 }
 

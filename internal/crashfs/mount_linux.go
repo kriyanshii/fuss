@@ -24,6 +24,7 @@ type FS struct {
 	cache     pageCache
 	journal   dirJournal
 	diskFault *DiskFaultController
+	slowDisk  *SlowDiskController
 	mountDir  string
 	ioMode    IOMode
 	served    chan struct{}
@@ -39,6 +40,30 @@ func (m *FS) DiskFaults() *DiskFaultController {
 		return nil
 	}
 	return m.diskFault
+}
+
+// SlowDisks returns the mount's latency controller.
+func (m *FS) SlowDisks() *SlowDiskController {
+	if m == nil {
+		return nil
+	}
+	return m.slowDisk
+}
+
+// ClearSlowDisk deactivates latency injection and wakes in-flight sleeps.
+func (m *FS) ClearSlowDisk() (int64, int64) {
+	if m == nil || m.slowDisk == nil {
+		return 0, 0
+	}
+	return m.slowDisk.Clear()
+}
+
+// WakeSlowDisk cancels in-flight slow_disk sleeps and leaves the rule active.
+func (m *FS) WakeSlowDisk() {
+	if m == nil || m.slowDisk == nil {
+		return
+	}
+	m.slowDisk.WakeWaiters()
 }
 
 func CheckSupport() error {
@@ -125,7 +150,11 @@ func mount(backingDir, mountDir string, frozen bool, mountOpts MountOptions) (*F
 	if ctrl == nil {
 		ctrl = &DiskFaultController{}
 	}
-	m := &FS{mountDir: mountDir, ioMode: ioMode, diskFault: ctrl}
+	slow := mountOpts.SlowDisks
+	if slow == nil {
+		slow = &SlowDiskController{}
+	}
+	m := &FS{mountDir: mountDir, ioMode: ioMode, diskFault: ctrl, slowDisk: slow}
 	if frozen {
 		m.cache.cutFence.Store(true)
 		m.cache.freeze()
@@ -304,6 +333,9 @@ func (m *FS) MountDev() uint64 {
 func (m *FS) unmountLocked() error {
 	if m.unmounted {
 		return nil
+	}
+	if m.slowDisk != nil {
+		m.slowDisk.WakeWaiters()
 	}
 	m.recordMountDev()
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)

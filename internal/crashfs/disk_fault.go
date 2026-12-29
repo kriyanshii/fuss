@@ -12,6 +12,7 @@ import (
 type DiskOp string
 
 const (
+	DiskOpRead  DiskOp = "read"
 	DiskOpWrite DiskOp = "write"
 	DiskOpFsync DiskOp = "fsync"
 )
@@ -25,6 +26,7 @@ const (
 
 type DiskFaultRule struct {
 	Code    DiskErrorCode
+	OnRead  bool
 	OnWrite bool
 	OnFsync bool
 	Glob    string // empty matches all files; basename glob if no "/", else slash-normalized relative path
@@ -103,6 +105,10 @@ func (c *DiskFaultController) Check(op DiskOp, relPath string) syscall.Errno {
 		return 0
 	}
 	switch op {
+	case DiskOpRead:
+		if !rule.OnRead {
+			return 0
+		}
 	case DiskOpWrite:
 		if !rule.OnWrite {
 			return 0

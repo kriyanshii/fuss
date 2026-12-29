@@ -62,11 +62,12 @@ fuss explore [flags] <scenario.yaml>
 | `base` | The scenario already has `nemesis.actions`. |
 | `kill_node`, `pause_node` | The cluster has at least 1 replica. |
 | `power_cut` | `topology.crash_fs: true`. |
-| `disk_error_enospc` | `topology.crash_fs: true` and at least 3 replicas. Synthesizes one `disk_error` with `target: random`, `error: enospc`, `ops: [write, fsync]`, `duration: 4s`, and an empty `glob`. |
+| `disk_error_enospc` | `topology.crash_fs: true`. Synthesizes one `disk_error` with `target: random`, `error: enospc`, `ops: [write, fsync]`, `duration: 4s`, and an empty `glob`. |
+| `slow_disk` | Opt-in. `topology.crash_fs: true`. Synthesizes one `slow_disk` with `target: random`, `ops: [write, fsync]`, `latency: 50ms`, and `duration: 4s`. |
 | `cut_link`, `partition_and_kill` | The cluster has at least 2 replicas. |
 | `kill_corrupt_bitflip`, `kill_corrupt_truncate` | At least 3 replicas and a non-empty `--corrupt-glob`. |
 
-An explicit `--templates` name that the cluster cannot run, including `disk_error_enospc` without crashfs or with fewer than 3 replicas, fails with `explore template "…" is illegal for this cluster` and exits `3` before controls start.
+An explicit `--templates` name that the cluster cannot run, including `disk_error_enospc` or `slow_disk` without crashfs, fails with `explore template "…" is illegal for this cluster` and exits `3` before controls start. `slow_disk` is omitted from `--templates auto`.
 
 The sweep clones the scenario, replaces `nemesis.actions` with the template, and runs trial `i` at seed `seed+i`. Templates rotate until `--max-trials` or `--budget` is hit, or until the first non-`PASS` trial. That trial is moved to `<out>/failing`. Unless `--no-shrink` is set, Fuss shrinks it to `<out>/shrunk`. A shrink error leaves the original failing directory as the replay target and records `shrink_error`. `--repeat` greater than 0 then replays that directory into `<out>/replay`. `--repeat 0` skips replay and still reports a reproducible find.
 
@@ -196,10 +197,13 @@ Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesys
 
 | Action | Effect |
 | --- | --- |
-| `power_cut` | Freezes the targeted mount(s), kills and drains each targeted node's process group, discards unsynced regular-file writes and truncations (bytes not persisted via `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`), unfreezes, and restarts the node(s) after `restart_delay`. Opt-in `torn_writes: true` instead persists a seeded prefix of unsynced dirty sectors (`sector_size`, default 4096) and reports `torn_files` and `torn_bytes` when they are non-zero. |
-| `disk_error` | Returns `ENOSPC` or `EIO` from matching `write` and `fsync` calls on one replica for a bounded `duration`. `Read` is unchanged. Details are in [`disk_error` storage faults](#disk_error-storage-faults). |
+| `power_cut` | Freezes the targeted mount(s), kills and drains each targeted node's process group, discards unsynced regular-file writes and truncations (bytes not persisted via `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`) and unsynced directory operations (`Fsyncdir`; reported as `dropped_dir_ops`), unfreezes, and restarts the node(s) after `restart_delay`. Opt-in `torn_writes: true` instead persists a seeded prefix of unsynced dirty sectors (`sector_size`, default 4096) and reports `torn_files` and `torn_bytes` when they are non-zero. |
+| `disk_error` | Returns `ENOSPC` or `EIO` from matching `write` and `fsync` calls, or `EIO` from matching `read` calls, on one replica for a bounded `duration`. Default `ops` stay `[write, fsync]`. `read` faults require `topology.crash_fs_io_mode: direct`. Details are in [`disk_error` storage faults](#disk_error-storage-faults). |
+| `slow_disk` | Adds seeded latency to matching `write` and `fsync` calls on one replica for a bounded `duration`. Default `ops` are `[write, fsync]`. `read` faults require `topology.crash_fs_io_mode: direct`. Details are in [`slow_disk` latency](#slow_disk-latency). |
 
 **`scope`** selects blast radius: `single` (default, one node via `target`), `majority` (`floor(N/2)+1` running nodes simultaneously), or `all` (all running nodes simultaneously, simulating a rack/cluster power outage).
+
+Linux `/dev/fuse` does not deliver `FUSE_SYNCFS`: kernel 6.12 sets `fc->sync_fs` only for `virtiofs`. crashfs therefore tracks `fsync`, `fdatasync`, `fsyncdir`, and `O_DSYNC`. Whole-filesystem `sync(2)` and `syncfs(2)` do not commit the crashfs journals.
 
 ### `disk_error` storage faults
 
@@ -213,13 +217,28 @@ nemesis:
       duration: 4s
 ```
 
-`target` is required (`random`, `leader` with `node_file`, or an explicit replica). `error` is required and must be `enospc` or `eio`. `duration` is required and must be greater than 0. `ops` defaults to `[write, fsync]` and must be a non-empty subset of those two names, with no duplicates. Optional `glob` is relative to the node data directory and must not contain `..`.
+`target` is required (`random`, `leader` with `node_file`, or an explicit replica). `error` is required and must be `enospc` or `eio`. `duration` is required and must be greater than 0. `ops` defaults to `[write, fsync]` and must be a non-empty subset of `read`, `write`, and `fsync`, with no duplicates. `ops` that include `read` require `error: eio` and `topology.crash_fs_io_mode: direct`, because `write_through` serves hot reads from the kernel page cache and bypasses FUSE `Read`. Optional `glob` is relative to the node data directory and must not contain `..`.
 
-YAML load rejects `disk_error` unless `topology.crash_fs: true` and the cluster has at least 3 replicas. `disk_error` cannot target a sidecar. `disk_error` and `kill_node` `corrupt` share one minority storage-fault budget of `(N-1)/2` distinct replicas. An explicit schedule that names more replicas than that budget is rejected at load. `random` and `leader` stay load-legal; at runtime Fuss refuses a newly resolved replica that would exceed the budget and records `disk_error refused: node N would exceed minority budget B`.
+YAML load rejects `disk_error` unless `topology.crash_fs: true`. A 1-node or 2-node cluster may use `disk_error`. `disk_error` cannot target a sidecar. The storage-fault budget is `max(1, (N-1)/2)` distinct replicas, so a 2-node schedule cannot fault both replicas. On clusters of 3 or more replicas, `disk_error` and `kill_node` `corrupt` share that budget. An explicit schedule that names more replicas than that budget is rejected at load. `random` and `leader` stay load-legal; at runtime Fuss refuses a newly resolved replica that would exceed the budget and records `disk_error refused: node N would exceed minority budget B`.
 
-On the mount, `ops: [write]` faults `Write`. `ops: [fsync]` faults `Fsync`, `Fsyncdir`, and writes opened with `O_SYNC` or `O_DSYNC`. `Read` is not checked. An empty `glob` faults every file and every directory `Fsyncdir`. A non-empty `glob` matches the operation path: a glob with no `/` matches the basename, otherwise the slash-normalized relative path. A file glob such as `*.wal` therefore faults matching files and does not match parent-directory `Fsyncdir` calls, whose path is the directory itself.
+On the mount, `ops: [write]` faults `Write`. `ops: [fsync]` faults `Fsync`, `Fsyncdir`, and writes opened with `O_SYNC` or `O_DSYNC`. `ops: [read]` returns `EIO` from `Read`. An empty `glob` faults every file and every directory `Fsyncdir`. A non-empty `glob` matches the operation path: a glob with no `/` matches the basename, otherwise the slash-normalized relative path. A file glob such as `*.wal` therefore faults matching files and does not match parent-directory `Fsyncdir` calls, whose path is the directory itself.
 
-The active rule lives on the crashfs controller, so a `power_cut` remount within the duration window keeps returning the same error. The fault clears when `duration` expires, when the trial context is cancelled, on `heal_all`, on end-of-schedule recovery, or on teardown. Clear records `disk_error_clear` with `disk_error_hits`.
+The active rule lives on the crashfs controller, so a `power_cut` remount within the duration window keeps returning the same error. The fault clears when `duration` expires, when the trial context is cancelled, on `heal_all`, on end-of-schedule recovery, or on teardown. Clear records `disk_error_clear` with `disk_error_hits`. After a successful clear, crashfs issues `syncfs` on the mount root so a later `syncfs` does not replay the fault-window `EIO`/`ENOSPC`.
+
+### `slow_disk` latency
+
+```yaml
+nemesis:
+  actions:
+    - type: slow_disk
+      target: random
+      ops: [write, fsync]
+      latency: 50ms
+      jitter: 10ms
+      duration: 4s
+```
+
+`slow_disk` requires `topology.crash_fs: true`. `target` is required. `latency` is required and must be greater than 0. Optional `jitter` must be `>= 0` and adds a seeded extra delay in `[0, jitter]`. `duration` is required and must be greater than 0. `ops` defaults to `[write, fsync]`. `ops` that include `read` require `topology.crash_fs_io_mode: direct`, because `write_through` serves hot reads from the kernel page cache and bypasses FUSE `Read`. Optional `glob` follows the same rules as `disk_error`. Sleeps hold no crashfs lock. `ClearSlowDisk`, duration expiry, and `heal_all` cancel in-flight sleeps and deactivate the rule. Unmount wakes in-flight sleeps and leaves the rule active, so a `power_cut` remount keeps delaying matching I/O for the rest of the duration window. Clear records `slow_disk_clear` with `slow_disk_hits` and `total_delay_ms`.
 
 ## Membership commands
 

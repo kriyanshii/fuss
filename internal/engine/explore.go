@@ -138,6 +138,7 @@ var exploreTemplateOrder = []string{
 	"pause_node",
 	"power_cut",
 	"disk_error_enospc",
+	"slow_disk",
 	"cut_link",
 	"partition_and_kill",
 	"kill_corrupt_bitflip",
@@ -460,7 +461,7 @@ func BuildExploreTemplates(cfg *YAMLScenarioConfig, templates []string, corruptG
 		if !knownExploreTemplate(name) {
 			return nil, fmt.Errorf("unknown explore template %q", name)
 		}
-		if !allowed[name] {
+		if !allowed[name] && !(name == "slow_disk" && cfg.Topology.CrashFS) {
 			return nil, fmt.Errorf("explore template %q is illegal for this cluster", name)
 		}
 		want[name] = true
@@ -508,7 +509,7 @@ func applicableExploreTemplates(cfg *YAMLScenarioConfig, corruptGlob string) []s
 	if cfg.Topology.CrashFS {
 		out = append(out, "power_cut")
 	}
-	if n >= 3 && cfg.Topology.CrashFS {
+	if n >= 1 && cfg.Topology.CrashFS {
 		out = append(out, "disk_error_enospc")
 	}
 	if n >= 2 {
@@ -558,6 +559,15 @@ func synthesizeExploreActions(cfg *YAMLScenarioConfig, template, corruptGlob str
 			Target:   "random",
 			Error:    "enospc",
 			Ops:      []string{"write", "fsync"},
+			Duration: "4s",
+			Weight:   1,
+		}}, nil
+	case "slow_disk":
+		return []yamlNemesisAction{{
+			Type:     "slow_disk",
+			Target:   "random",
+			Ops:      []string{"write", "fsync"},
+			Latency:  "50ms",
 			Duration: "4s",
 			Weight:   1,
 		}}, nil

@@ -47,6 +47,12 @@ func (*FS) Unmount() error { return CheckSupport() }
 
 func (*FS) DiskFaults() *DiskFaultController { return nil }
 
+func (*FS) SlowDisks() *SlowDiskController { return nil }
+
+func (*FS) ClearSlowDisk() (int64, int64) { return 0, 0 }
+
+func (*FS) WakeSlowDisk() {}
+
 func (*FS) ClearDiskError() int64 { return 0 }
 
 func (*FS) DrainDiskError() {}

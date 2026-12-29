@@ -565,6 +565,32 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 			match.Glob = nemesisDetail(ev.Details, "disk_error_glob")
 		}
 	}
+	if ev.Action == "slow_disk" {
+		if ops := nemesisDetail(ev.Details, "slow_disk_ops"); ops != "" {
+			match.Ops = strings.Split(ops, ",")
+		}
+		if raw := nemesisDetail(ev.Details, "slow_disk_duration"); raw != "" {
+			if dur, err := time.ParseDuration(raw); err == nil && dur > 0 {
+				match.Duration = raw
+				match.slowDiskFor = dur
+			}
+		}
+		if strings.Contains(ev.Details, "slow_disk_glob=") {
+			match.Glob = nemesisDetail(ev.Details, "slow_disk_glob")
+		}
+		if raw := nemesisDetail(ev.Details, "slow_disk_latency"); raw != "" {
+			if lat, err := time.ParseDuration(raw); err == nil && lat > 0 {
+				match.Latency = raw
+				match.latency = lat
+			}
+		}
+		if raw := nemesisDetail(ev.Details, "slow_disk_jitter"); raw != "" {
+			if jit, err := time.ParseDuration(raw); err == nil && jit >= 0 {
+				match.Jitter = raw
+				match.jitter = jit
+			}
+		}
+	}
 	switch ev.Action {
 	case "cut_link":
 		if len(ev.Targets) >= 1 {
@@ -708,6 +734,14 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 		}
 		ev.Targets = []string{rt.nodeID(idx)}
 		ev.Details = actionDetails(action, y.runDiskError(t, rt, idx, action, origin))
+	case "slow_disk":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = []string{rt.nodeID(idx)}
+		ev.Details = actionDetails(action, y.runSlowDisk(t, rt, idx, action, origin))
 	case "run_command":
 		y.fireRunCommand(t, rt, action, rng, origin)
 		return
@@ -771,6 +805,31 @@ func actionDetails(a yamlNemesisAction, extra string) string {
 			"disk_error_ops="+ops,
 			"disk_error_duration="+dur,
 			"disk_error_glob="+strings.TrimSpace(a.Glob),
+		)
+	}
+	if a.Type == "slow_disk" {
+		ops := strings.Join(a.Ops, ",")
+		if ops == "" {
+			ops = "write,fsync"
+		}
+		dur := a.Duration
+		if dur == "" && a.slowDiskFor > 0 {
+			dur = a.slowDiskFor.String()
+		}
+		lat := a.Latency
+		if lat == "" && a.latency > 0 {
+			lat = a.latency.String()
+		}
+		jit := a.Jitter
+		if jit == "" {
+			jit = a.jitter.String()
+		}
+		parts = append(parts,
+			"slow_disk_ops="+ops,
+			"slow_disk_duration="+dur,
+			"slow_disk_glob="+strings.TrimSpace(a.Glob),
+			"slow_disk_latency="+lat,
+			"slow_disk_jitter="+jit,
 		)
 	}
 	if extra != "" {
@@ -1418,6 +1477,7 @@ func (y *YAMLAdapter) nemesisHealAll(rt *topologyRuntime) {
 	}
 	y.nemesisUnpauseAll(rt)
 	y.clearDiskErrors(rt)
+	y.clearSlowDisks(rt)
 }
 
 func (y *YAMLAdapter) nemesisRecover(t *BaseTrial, rt *topologyRuntime, origin time.Time) {

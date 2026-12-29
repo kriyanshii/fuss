@@ -33,7 +33,9 @@ The hraftd counts come from a five-seed sweep. In the `rqlite-http.yaml` trial, 
 
 ## Trophy case
 
-The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. [netsy#12](https://github.com/netsy-dev/netsy/issues/12) was filed before bundle replay existed and has no recorded replay count, so it stays in this table without one. A later finding that does not replay 10 of 10 stays out.
+**16 bugs reported across 14 projects, 7 fixed.**
+
+The scoreboard lives in [trophy-case.md](trophy-case.md). The headline counts only those table rows. Repro records only `-replay-bundle` counts. [netsy#12](https://github.com/netsy-dev/netsy/issues/12) stays Fixed with no recorded replay count.
 
 | Target | Scenario | What it showed |
 | --- | --- | --- |
@@ -45,7 +47,7 @@ The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com
 
 ## Other upstream reports
 
-[t4 v1.7.0](https://github.com/t4db/t4) leader disk loss is not in the Trophy Case. Replay diverged at 6/10. The write-up is [notes/t4-leader-wipe-findings.md](../notes/t4-leader-wipe-findings.md), filed as [t4#484](https://github.com/t4db/t4/issues/484).
+[t4 v1.7.0](https://github.com/t4db/t4) leader disk loss is in the Trophy Case as Fixed. Seed 2 replayed 6/10. The write-up is [notes/t4-leader-wipe-findings.md](../notes/t4-leader-wipe-findings.md), filed as [t4#484](https://github.com/t4db/t4/issues/484) and fixed in [PR #487](https://github.com/t4db/t4/pull/487).
 
 ## Found in the wild
 

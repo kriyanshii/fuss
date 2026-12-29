@@ -1,9 +1,11 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -223,6 +225,53 @@ func TestLLMsTxtRelativeLinksExist(t *testing.T) {
 	}
 }
 
+func TestDocsREADMEIndex(t *testing.T) {
+	const indexPath = "docs/README.md"
+	body := readDoc(t, indexPath)
+	links := markdownLinks(body)
+	if len(links) == 0 {
+		t.Fatal("docs/README.md has no markdown links")
+	}
+
+	linkedDocs := map[string]struct{}{}
+	for _, link := range links {
+		if strings.Contains(link, "://") {
+			t.Errorf("docs/README.md link %q must be a relative path", link)
+			continue
+		}
+		rel := strings.SplitN(link, "#", 2)[0]
+		if rel == "" || strings.HasPrefix(rel, "/") {
+			t.Errorf("docs/README.md link %q must be a relative path", link)
+			continue
+		}
+		resolved := filepath.Clean(filepath.Join("docs", rel))
+		if _, err := os.Stat(resolved); err != nil {
+			t.Errorf("docs/README.md link %q: %v", link, err)
+			continue
+		}
+		if filepath.Dir(resolved) == "docs" && strings.HasSuffix(resolved, ".md") {
+			linkedDocs[filepath.Base(resolved)] = struct{}{}
+		}
+	}
+
+	matches, err := filepath.Glob("docs/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) == 0 {
+		t.Fatal("docs/*.md matched no files")
+	}
+	for _, path := range matches {
+		base := filepath.Base(path)
+		if base == "README.md" {
+			continue
+		}
+		if _, ok := linkedDocs[base]; !ok {
+			t.Errorf("docs/README.md does not link %s", path)
+		}
+	}
+}
+
 func TestLLMsTxtExitCodes(t *testing.T) {
 	body := readDoc(t, llmsTxtPath)
 	if !strings.Contains(body, "### Exit Codes") {
@@ -421,4 +470,216 @@ func containsString(list []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// Frozen Repro allowlist: current scoreboard rows with no recorded X/10 count.
+// New rows must not be added here.
+var trophyLegacyReproAllowlist = map[string]struct{}{
+	"https://github.com/openbao/openbao/issues/4690":          {},
+	"https://github.com/dkron-io/dkron/issues/2131":           {},
+	"https://github.com/dolthub/dolt/issues/13063":            {},
+	"https://github.com/liftbridge-io/liftbridge/issues/569":  {},
+	"https://github.com/liftbridge-io/liftbridge/issues/570":  {},
+	"https://github.com/versity/versitygw/issues/2797":        {},
+	"https://github.com/codenotary/immudb/issues/2186":        {},
+	"https://github.com/netsy-dev/netsy/issues/12":            {},
+	"https://github.com/dtprj/dongting/issues/15":             {},
+	"https://github.com/woodpecker-ci/woodpecker/issues/7760": {},
+	"https://github.com/woodpecker-ci/woodpecker/issues/7761": {},
+}
+
+// Frozen harness allowlist: current rows whose examples/ directory is missing.
+// Empty because every current scoreboard row already has a harness on main.
+var trophyLegacyNoHarness = map[string]struct{}{}
+
+var trophyReproRE = regexp.MustCompile(`^([1-9][0-9]*)/10$`)
+
+type trophyScoreboardRow struct {
+	Project string
+	Issue   string
+	Status  string
+	Repro   string
+	Harness string
+}
+
+func TestTrophyCaseFilingGate(t *testing.T) {
+	rows, err := parseTrophyScoreboard(readDoc(t, "docs/trophy-case.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) == 0 {
+		t.Fatal("docs/trophy-case.md has no scoreboard rows")
+	}
+	for _, row := range rows {
+		if err := checkTrophyScoreboardRow(row, "docs", trophyLegacyReproAllowlist, trophyLegacyNoHarness); err != nil {
+			t.Errorf("%s %s: %v", row.Project, row.Issue, err)
+		}
+	}
+}
+
+func TestTrophyCaseFilingGateRejectsInvalidRows(t *testing.T) {
+	root := t.TempDir()
+	docsDir := filepath.Join(root, "docs")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "examples", "vaults3"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	validHarness := "[harness](../examples/vaults3/)"
+	cases := []struct {
+		name string
+		row  trophyScoreboardRow
+	}{
+		{
+			name: "zero replay",
+			row: trophyScoreboardRow{
+				Project: "VaultS3",
+				Issue:   "[#66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66)",
+				Repro:   "0/10",
+				Harness: validHarness,
+			},
+		},
+		{
+			name: "missing replay",
+			row: trophyScoreboardRow{
+				Project: "VaultS3",
+				Issue:   "[#66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66)",
+				Repro:   "—",
+				Harness: validHarness,
+			},
+		},
+		{
+			name: "missing harness",
+			row: trophyScoreboardRow{
+				Project: "VaultS3",
+				Issue:   "[#66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66)",
+				Repro:   "10/10",
+				Harness: "[harness](../examples/missing-target/)",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := checkTrophyScoreboardRow(tc.row, docsDir, nil, nil); err == nil {
+				t.Fatalf("checkTrophyScoreboardRow(%+v) succeeded, want error", tc.row)
+			}
+		})
+	}
+}
+
+func parseTrophyScoreboard(body string) ([]trophyScoreboardRow, error) {
+	lines := strings.Split(body, "\n")
+	header := "| Project | Issue | Status | Repro | Harness | What broke |"
+	start := -1
+	for i, line := range lines {
+		if strings.TrimSpace(line) == header {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return nil, fmt.Errorf("scoreboard header %q not found", header)
+	}
+	var rows []trophyScoreboardRow
+	for _, line := range lines[start+2:] {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.HasPrefix(line, "|") {
+			break
+		}
+		cells := splitMarkdownRow(line)
+		if len(cells) != 6 {
+			return nil, fmt.Errorf("scoreboard row %q has %d cells, want 6", line, len(cells))
+		}
+		rows = append(rows, trophyScoreboardRow{
+			Project: cells[0],
+			Issue:   cells[1],
+			Status:  cells[2],
+			Repro:   cells[3],
+			Harness: cells[4],
+		})
+	}
+	return rows, nil
+}
+
+func splitMarkdownRow(line string) []string {
+	line = strings.TrimPrefix(line, "|")
+	line = strings.TrimSuffix(line, "|")
+	parts := strings.Split(line, "|")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		out = append(out, strings.TrimSpace(part))
+	}
+	return out
+}
+
+func checkTrophyScoreboardRow(row trophyScoreboardRow, docsDir string, reproAllow, harnessAllow map[string]struct{}) error {
+	issueURL := firstMarkdownLink(row.Issue)
+	if issueURL == "" {
+		return fmt.Errorf("issue cell %q has no link", row.Issue)
+	}
+	if _, allowed := reproAllow[issueURL]; allowed {
+		if row.Repro != "—" {
+			if err := checkTrophyRepro(row.Repro); err != nil {
+				return err
+			}
+		}
+	} else if err := checkTrophyRepro(row.Repro); err != nil {
+		return err
+	}
+	if row.Harness == "—" {
+		if _, allowed := harnessAllow[issueURL]; !allowed {
+			return fmt.Errorf("harness is missing")
+		}
+		return nil
+	}
+	return checkTrophyHarness(row.Harness, docsDir)
+}
+
+func checkTrophyRepro(repro string) error {
+	m := trophyReproRE.FindStringSubmatch(repro)
+	if m == nil {
+		return fmt.Errorf("repro %q is not X/10 with X >= 1", repro)
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil {
+		return fmt.Errorf("repro %q: %v", repro, err)
+	}
+	if n < 1 || n > 10 {
+		return fmt.Errorf("repro %q is not X/10 with X >= 1", repro)
+	}
+	return nil
+}
+
+func checkTrophyHarness(cell, docsDir string) error {
+	link := firstMarkdownLink(cell)
+	if link == "" {
+		return fmt.Errorf("harness cell %q has no relative examples/ link", cell)
+	}
+	if strings.Contains(link, "://") || strings.HasPrefix(link, "/") {
+		return fmt.Errorf("harness link %q must be a relative examples/ path", link)
+	}
+	rel := strings.SplitN(link, "#", 2)[0]
+	resolved := filepath.Clean(filepath.Join(docsDir, rel))
+	examplesRoot := filepath.Clean(filepath.Join(docsDir, "..", "examples"))
+	relToExamples, err := filepath.Rel(examplesRoot, resolved)
+	if err != nil || strings.HasPrefix(relToExamples, "..") {
+		return fmt.Errorf("harness link %q is outside examples/", link)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return fmt.Errorf("harness link %q: %v", link, err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("harness link %q is not a directory", link)
+	}
+	return nil
+}
+
+func firstMarkdownLink(cell string) string {
+	links := markdownLinks(cell)
+	if len(links) == 0 {
+		return ""
+	}
+	return links[0]
 }

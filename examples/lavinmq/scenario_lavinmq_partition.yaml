@@ -1,0 +1,113 @@
+# 3-node LavinMQ builtin Raft. cut_link blackhole partitions the single
+# clustering port that carries Raft and ISR replication. Not run in CI.
+name: lavinmq-partition
+binary:
+  default: lavinmq
+  extra: ["./examples/lavinmq/bin/lavinmq"]
+topology:
+  nodes: 3
+  crash_fs: false
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [cluster, mgmt, metrics]
+  proxy_mode: per_node_owned
+  peers:
+    port_name: cluster
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/lavinmq/scripts/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port_cluster}"
+    - "${port_mgmt}"
+    - "${port_metrics}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "${peer_addr_0}"
+    - "${peer_addr_1}"
+    - "${peer_addr_2}"
+    - "${dir}"
+    - "${node_proxy_addr_0}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/lavinmq/scripts/ready.sh
+      - "${i}"
+      - "${client_port}"
+      - "${port_metrics}"
+      - examples/lavinmq/bin/lavinmqworker
+    contains: READY
+    timeout: 60s
+  stop_grace: 3s
+nemesis:
+  warmup: 4s
+  duration: 25s
+  interval: 3s
+  quiet_period: 8s
+  actions:
+    - type: cut_link
+      from: random
+      to: random
+      mode: blackhole
+      direction: outbound
+      weight: 3
+    - type: cut_link
+      from: random
+      to: random
+      mode: blackhole
+      direction: both
+      weight: 2
+    - type: pause_node
+      target: random
+      pause_duration: 2s
+      weight: 2
+    - type: heal_all
+      weight: 2
+workload:
+  driver: pipe_kv
+  cmd:
+    - examples/lavinmq/bin/lavinmqworker
+    - -queue
+    - fuss-durable
+    - -endpoints-dir
+    - "${dir}"
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 2000ms
+  start_timeout: 15s
+  max_in_flight_per_key: 1
+  targets: "${client_addrs}"
+check:
+  convergence:
+    cmd:
+      - /bin/sh
+      - examples/lavinmq/scripts/verify-confirmed-messages.sh
+      - "${dir}"
+    timeout: 30s
+    poll_interval: 500ms
+    settle_reads: 2
+    normalize: trim
+    on_timeout: fail
+properties:
+  eventually:
+    - eventually_available:
+        n: 5
+    - all_nodes_ready: true
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - info_ops_observed: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: cut_link
+      min_hits: 1
+    - fault_action_fired:
+        action: pause_node
+      min_hits: 1

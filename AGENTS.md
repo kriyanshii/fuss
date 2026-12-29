@@ -59,6 +59,11 @@ directory. Change settings only through documented options, and take verdicts
 only from Fuss's JSON output. The user chooses the promise and approves the
 check before a target run.
 
+## Upstream filing gate
+
+Before drafting any upstream issue or adding a new `docs/trophy-case.md` row,
+complete all nine checks in `docs/filing-gate.md`.
+
 ## Required Adversarial Checks (Every Core PR)
 
 Before marking any change in `internal/engine/`, `proxy/`, or `history/` done, add tests covering:

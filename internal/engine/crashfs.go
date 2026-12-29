@@ -45,12 +45,21 @@ type topologyMount struct {
 	ioMode        crashfs.IOMode
 }
 
+func (m *topologyMount) DrainDiskError() {
+	if m == nil || m.FS == nil {
+		return
+	}
+	m.FS.DrainDiskError()
+}
+
 func (m *topologyMount) Remount() error {
 	opts := crashfs.MountOptions{IOMode: m.ioMode}
+	var oldDev uint64
 	if m.FS != nil {
 		opts.DiskFaults = m.DiskFaults()
+		oldDev = m.FS.MountDev()
 	}
-	next, err := crashfs.MountFrozenWithOptions(m.backing, m.path, opts)
+	next, err := crashfs.MountFrozenRotated(m.backing, m.path, opts, oldDev)
 	if err == nil {
 		m.FS = next
 	}

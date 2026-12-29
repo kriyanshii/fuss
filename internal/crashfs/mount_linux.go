@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -29,6 +30,7 @@ type FS struct {
 	detached  bool
 	closeMu   sync.Mutex
 	unmounted bool
+	lastDev   uint64
 }
 
 // DiskFaults returns the mount's Write/Fsync fault controller.
@@ -281,10 +283,29 @@ func (m *FS) Unmount() error {
 	return m.unmountLocked()
 }
 
+func (m *FS) recordMountDev() {
+	if m == nil || m.mountDir == "" {
+		return
+	}
+	var st syscall.Stat_t
+	if err := syscall.Stat(m.mountDir, &st); err == nil {
+		m.lastDev = uint64(st.Dev)
+	}
+}
+
+// MountDev returns the st_dev recorded for the last live mount of this FS.
+func (m *FS) MountDev() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.lastDev
+}
+
 func (m *FS) unmountLocked() error {
 	if m.unmounted {
 		return nil
 	}
+	m.recordMountDev()
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
 	if !m.detached {

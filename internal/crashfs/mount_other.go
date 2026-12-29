@@ -46,3 +46,14 @@ func MountFrozenWithOptions(backingDir, mountDir string, opts MountOptions) (*FS
 func (*FS) Unmount() error { return CheckSupport() }
 
 func (*FS) DiskFaults() *DiskFaultController { return nil }
+
+func (*FS) ClearDiskError() int64 { return 0 }
+
+func (*FS) DrainDiskError() {}
+
+func (*FS) MountDev() uint64 { return 0 }
+
+func MountFrozenRotated(backingDir, mountDir string, opts MountOptions, oldDev uint64) (*FS, error) {
+	_ = oldDev
+	return MountFrozenWithOptions(backingDir, mountDir, opts)
+}

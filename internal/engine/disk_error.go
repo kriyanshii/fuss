@@ -228,9 +228,16 @@ func (y *YAMLAdapter) finishDiskError(rt *topologyRuntime, idx int, gen uint64, 
 	rt.mu.Unlock()
 
 	hits := int64(0)
+	cleared := false
 	if ctrl := rt.diskFaultController(idx); ctrl != nil {
 		if n, ok := ctrl.ClearGen(gen); ok {
 			hits = n
+			cleared = true
+		}
+	}
+	if cleared && idx >= 0 && idx < len(rt.crashMounts) {
+		if d, ok := rt.crashMounts[idx].(interface{ DrainDiskError() }); ok {
+			d.DrainDiskError()
 		}
 	}
 	if origin.IsZero() {

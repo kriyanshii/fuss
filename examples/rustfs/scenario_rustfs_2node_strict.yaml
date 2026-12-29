@@ -1,0 +1,94 @@
+# Linux /dev/fuse crashfs scenario for a 2-node x 1-drive RustFS 1.1.0
+# cluster in strict durability mode. Injects power_cut and disk_error
+# (read, write, fsync). Requires Linux with /dev/fuse and fusermount3.
+# Not run in CI.
+name: rustfs-2node-strict
+binary:
+  default: rustfs
+  extra: ["./examples/rustfs/bin/rustfs"]
+env:
+  RUSTFS_ACCESS_KEY: RUSTFSFUSSACCESS
+  RUSTFS_SECRET_KEY: fuss-rustfs-secret-key
+  RUSTFS_RPC_SECRET: fuss-rustfs-rpc-secret
+  RUSTFS_BUCKET: fuss
+topology:
+  nodes: 2
+  crash_fs: true
+  crash_fs_io_mode: direct
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/sh
+    - examples/rustfs/scripts/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${port}"
+    - "${client_port}"
+    - "${binary}"
+    - "2"
+    - "${addr_node_0}"
+    - "${addr_node_1}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/rustfs/scripts/ready.sh
+      - "${port}"
+    contains: READY
+    timeout: 90s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 16s
+  interval: 8s
+  quiet_period: 8s
+  actions:
+    - type: power_cut
+      scope: single
+      target: "0"
+      restart_delay: 500ms
+    - type: disk_error
+      target: "0"
+      error: eio
+      ops: [read, write, fsync]
+      duration: 4s
+workload:
+  driver: pipe_kv
+  cmd:
+    - /bin/sh
+    - examples/rustfs/scripts/worker.sh
+  env:
+    RUSTFS_ACCESS_KEY: RUSTFSFUSSACCESS
+    RUSTFS_SECRET_KEY: fuss-rustfs-secret-key
+    RUSTFS_BUCKET: fuss
+    RUSTFS_ENDPOINTS: "${addr_node_0},${addr_node_1}"
+  workers: 4
+  rate: 8
+  keyspace: 4
+  timeout: 8s
+  start_timeout: 20s
+  max_in_flight_per_key: 1
+  targets: "${client_addrs}"
+  get:
+    method: GET
+    url: "http://${target}/kv/${key}"
+check:
+  verify_acks: true
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired:
+        action: power_cut
+      min_hits: 1
+    - fault_action_fired:
+        action: disk_error
+      min_hits: 1

@@ -1,0 +1,22 @@
+# Silo
+
+Unmodified [pgsty/silo](https://github.com/pgsty/silo) `RELEASE.2026-12-26T00-00-00Z` (`a5b4d63c3efe730caec33d0293b0bcc2d9197385`). Leave the `silo` binary unmodified. Not run in CI.
+
+The promise under test is strict read-after-write and list-after-write: `docs/distributed/README.md:25`. The workload writes even keys as 512-byte inline objects and odd keys as 512 KiB sharded objects. Convergence requires `GET` and `LIST` of every `StatusOK` write.
+
+## Build
+
+```sh
+# Linux arm64 release tarball for RELEASE.2026-12-26T00-00-00Z
+mkdir -p examples/silo/bin
+cp /path/to/silo examples/silo/bin/silo
+examples/silo/scripts/build-worker.sh
+```
+
+## Observed results
+
+Zero-fault `scenario_silo.yaml` seed 1 prints `verdict: PASS`. Convergence `GET` and `LIST` return both inline and sharded objects.
+
+Default `MINIO_FS_OSYNC=off` loses acknowledged writes on crashfs `power_cut`. `osMkdirAll` and `renameAll` omit parent-directory `fsync`. Fresh-pool seed 1 replayed `NONLINEARIZABLE` 10/10. A steady-state control that fsynced the node tree after bootstrap still lost inline `k2` after the cut, with `dropped_files=0` and `dropped_dir_ops=580`.
+
+`MINIO_FS_OSYNC=on` calls `syscall.Sync()`. That path is untestable on Linux `/dev/fuse`: kernel 6.12 sets `fc->sync_fs` only for `virtiofs`, so `sync(2)` does not deliver `FUSE_SYNCFS` to crashfs.

@@ -203,7 +203,8 @@ func (j *dirJournal) commit(cache *pageCache, parent fileID) error {
 		}
 		if (op.from.name != "" && blocked[op.from]) ||
 			(op.to.name != "" && blocked[op.to]) ||
-			(op.savedDir != (fileID{}) && blockedDirs[op.savedDir]) {
+			(op.savedDir != (fileID{}) && blockedDirs[op.savedDir]) ||
+			(op.savedDir != (fileID{}) && j.hasBlockedChild(isBlocked, op.savedDir)) {
 			isBlocked[i] = true
 			if op.from.name != "" {
 				blocked[op.from] = true
@@ -231,6 +232,12 @@ func (j *dirJournal) commit(cache *pageCache, parent fileID) error {
 		if !matched {
 			continue
 		}
+		// A removed directory cannot commit while a blocked child op still
+		// needs that inode. Otherwise parent fsync would drop the stashed
+		// parent and rollback would restore the child into a deleted dir.
+		if op.savedDir != (fileID{}) && j.hasBlockedChild(isBlocked, op.savedDir) {
+			continue
+		}
 		if op.from.name != "" {
 			deps[op.from] = true
 		}
@@ -244,6 +251,18 @@ func (j *dirJournal) commit(cache *pageCache, parent fileID) error {
 		j.ops[i] = dirOp{}
 	}
 	return errors.Join(err, j.tidy())
+}
+
+func (j *dirJournal) hasBlockedChild(isBlocked []bool, dir fileID) bool {
+	for i, op := range j.ops {
+		if i >= len(isBlocked) || !isBlocked[i] {
+			continue
+		}
+		if (op.from.name != "" && op.from.parent == dir) || (op.to.name != "" && op.to.parent == dir) {
+			return true
+		}
+	}
+	return false
 }
 
 // removedInodes returns inodes whose unsynced removal is still in the journal.

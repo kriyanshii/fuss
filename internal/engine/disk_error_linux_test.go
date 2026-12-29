@@ -136,3 +136,71 @@ func TestTopologyMountRemountKeepsSlowDisk(t *testing.T) {
 		t.Fatalf("clear hits=%d delay=%d, want non-zero hits and delay", hits, delay)
 	}
 }
+
+func TestTopologyMountRemountKeepsCorruptRead(t *testing.T) {
+	requireFuseDevice(t)
+	if err := crashfs.CheckSupport(); err != nil {
+		t.Skipf("crashfs unsupported: %v", err)
+	}
+
+	backing, mountDir := t.TempDir(), t.TempDir()
+	fs, err := crashfs.MountWithOptions(backing, mountDir, crashfs.MountOptions{IOMode: crashfs.IOModeDirect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &topologyMount{FS: fs, backing: backing, path: mountDir, ioMode: crashfs.IOModeDirect}
+	t.Cleanup(func() {
+		if m.FS != nil {
+			_ = m.Close()
+		}
+	})
+
+	orig := []byte("corrupt-read-seed")
+	path := filepath.Join(mountDir, "node.wal")
+	wf, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.Write(orig); err != nil {
+		_ = wf.Close()
+		t.Fatal(err)
+	}
+	if err := wf.Sync(); err != nil {
+		_ = wf.Close()
+		t.Fatal(err)
+	}
+	if err := wf.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ctrl := m.CorruptReads()
+	ctrl.Activate(3, 11, crashfs.CorruptReadConfig{Bits: 2, Probability: 1, Mode: "flip"})
+	if err := m.Unmount(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Remount(); err != nil {
+		t.Fatal(err)
+	}
+	m.Unfreeze()
+	if m.CorruptReads() != ctrl {
+		t.Fatal("topologyMount.Remount replaced the corrupt_read controller")
+	}
+	if !m.CorruptReads().Active() || m.CorruptReads().Gen() != 3 {
+		t.Fatalf("corrupt_read after remount active=%v gen=%d, want gen 3", m.CorruptReads().Active(), m.CorruptReads().Gen())
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) == string(orig) {
+		t.Fatal("read after remount was not corrupted")
+	}
+	hits, flipped, ok := ctrl.ClearGen(3)
+	if !ok {
+		t.Fatal("ClearGen missed the remounted corrupt_read window")
+	}
+	if hits == 0 || flipped == 0 {
+		t.Fatalf("clear hits=%d bytes=%d, want non-zero hits and bytes", hits, flipped)
+	}
+}

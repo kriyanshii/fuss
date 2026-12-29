@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kriyanshii/fuss/internal/crashfs"
 	"gopkg.in/yaml.v3"
 )
 
@@ -139,6 +140,7 @@ var exploreTemplateOrder = []string{
 	"power_cut",
 	"disk_error_enospc",
 	"slow_disk",
+	"corrupt_read",
 	"cut_link",
 	"partition_and_kill",
 	"kill_corrupt_bitflip",
@@ -512,6 +514,9 @@ func applicableExploreTemplates(cfg *YAMLScenarioConfig, corruptGlob string) []s
 	if n >= 1 && cfg.Topology.CrashFS {
 		out = append(out, "disk_error_enospc")
 	}
+	if n >= 1 && cfg.Topology.CrashFS && cfg.Topology.CrashFSIOMode == string(crashfs.IOModeDirect) {
+		out = append(out, "corrupt_read")
+	}
 	if n >= 2 {
 		out = append(out, "cut_link", "partition_and_kill")
 	}
@@ -570,6 +575,18 @@ func synthesizeExploreActions(cfg *YAMLScenarioConfig, template, corruptGlob str
 			Latency:  "50ms",
 			Duration: "4s",
 			Weight:   1,
+		}}, nil
+	case "corrupt_read":
+		bits := 1
+		prob := 1.0
+		return []yamlNemesisAction{{
+			Type:        "corrupt_read",
+			Target:      "random",
+			Duration:    "4s",
+			Mode:        "flip",
+			Bits:        &bits,
+			Probability: &prob,
+			Weight:      1,
 		}}, nil
 	case "cut_link":
 		return isolateReplicaCuts(cfg), nil

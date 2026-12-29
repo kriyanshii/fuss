@@ -512,7 +512,8 @@ incompatible with `MAP_SHARED`). Rejected if set when `topology.crash_fs` is `fa
 given any other value. Example: `crash_fs_io_mode: direct`.
 `disk_error.ops` or `slow_disk.ops` that include `read` require
 `crash_fs_io_mode: direct`, because `write_through` serves hot reads from
-the kernel page cache and bypasses FUSE `Read`.
+the kernel page cache and bypasses FUSE `Read`. `corrupt_read` also
+requires `crash_fs_io_mode: direct`.
 
 **`topology.ports.base`** (int, default: `0`). When `0`, each node gets a
 free `127.0.0.1` port. When greater than zero, node `i` uses `base + i`.
@@ -687,7 +688,7 @@ proxy link to healthy, including sockets that discarded bytes under `blackhole`.
 
 Actions: `isolate_node`, `isolate_client`, `isolate_object_store`,
 `partition_halves`, `cut_link`, `kill_node`, `power_cut`, `pause_node`,
-`disk_error`, `slow_disk`, `heal_all`. `weight` defaults to 1.
+`disk_error`, `slow_disk`, `corrupt_read`, `heal_all`. `weight` defaults to 1.
 
 **`kill_node`** sends `SIGKILL` to one node and restarts it after
 `restart_delay`. `target` is `random`, `leader` (needs `node_file`), or a
@@ -706,10 +707,11 @@ node index. Optional `corrupt` mutates one regular file under that node's
 `corrupt.mode` is required (`bitflip` or `truncate`). `corrupt.glob` is
 required, relative to `data_dir`, must not contain whitespace or `..`, and
 matches regular files only. `corrupt` is valid only on `kill_node` and only
-when the cluster has at least 3 replicas. `disk_error` uses a storage-fault
-budget of `max(1, (N-1)/2)` distinct replicas, so a 2-node schedule cannot
-fault both replicas. On clusters of 3 or more replicas, `disk_error` and
-`kill_node` `corrupt` share that budget.
+when the cluster has at least 3 replicas. `disk_error` and `corrupt_read`
+use a storage-fault budget of `max(1, (N-1)/2)` distinct replicas, so a
+2-node schedule cannot fault both replicas. On clusters of 3 or more
+replicas, `disk_error`, `corrupt_read`, and `kill_node` `corrupt` share
+that budget.
 
 **`disk_error`** requires `topology.crash_fs: true`, Linux, and accessible
 `/dev/fuse`. A 1-node or 2-node cluster may use it. The budget is
@@ -759,6 +761,32 @@ across a `power_cut` remount.
   `fsync`. `read` requires `topology.crash_fs_io_mode: direct`.
 - `duration`: required, greater than 0.
 - `glob`: optional, same rules as `disk_error`.
+
+**`corrupt_read`** requires `topology.crash_fs: true`,
+`topology.crash_fs_io_mode: direct`, Linux, and accessible `/dev/fuse`.
+It flips bits or zeros bytes in FUSE `Read` responses on one replica for
+`duration` without writing the backing file. `write_through` serves hot
+reads from the kernel page cache and bypasses FUSE `Read`. The replica
+budget is `max(1, (N-1)/2)`, so a 2-node schedule cannot fault both
+replicas. Unmount keeps the controller active across a `power_cut` remount.
+
+```yaml
+- type: corrupt_read
+  target: random
+  duration: 4s
+  glob: "**/*.wal"
+  bits: 1
+  probability: 1.0
+  mode: flip
+```
+
+- `target`: required (`random`, `leader` with `node_file`, or a node index).
+- `duration`: required, greater than 0.
+- `glob`: optional, same rules as `disk_error`. Empty matches every file.
+- `bits`: default 1, valid `1..64`. `flip` selects distinct bits; `zero`
+  selects distinct bytes.
+- `probability`: default 1.0, valid `(0, 1]`.
+- `mode`: default `flip`; `flip` XORs bits, `zero` writes `0x00` or `0xFF`.
 
 **`isolate_object_store`** blackholes, resets, or degrades one node's proxy
 in front of `topology.object_store.upstream`. Peer links and client links

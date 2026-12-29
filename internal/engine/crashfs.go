@@ -58,6 +58,7 @@ func (m *topologyMount) Remount() error {
 	if m.FS != nil {
 		opts.DiskFaults = m.DiskFaults()
 		opts.SlowDisks = m.SlowDisks()
+		opts.CorruptReads = m.CorruptReads()
 		oldDev = m.FS.MountDev()
 	}
 	next, err := crashfs.MountFrozenRotated(m.backing, m.path, opts, oldDev)

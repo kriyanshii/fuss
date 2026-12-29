@@ -6,24 +6,26 @@ This file is the source of truth for the Fuss bug scoreboard. The short list is 
 
 The headline counts only the scoreboard rows below. A row is **Fixed** only when the reported bug itself is fixed upstream. A warning, an open pull request, or a documentation change does not count as Fixed. [Dolt#13063](https://github.com/dolthub/dolt/issues/13063) stays **Reported**: [PR #13068](https://github.com/dolthub/dolt/pull/13068) added a session warning and did not implement `SERIALIZABLE`. [Dagu#3246](https://github.com/dagucloud/dagu/issues/3246) is omitted because the repro was an October bash script. Oxia, NATS, and `hraftd` are known-behavior reproductions and are not in the new-bug count. The Repro column records only `-replay-bundle` counts; a 6/10 replay rate stays visible and does not drop a row from the tally.
 
-| Project | Issue | Status | Repro | What broke |
-| --- | --- | --- | --- | --- |
-| VaultS3 | [#66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66) | Fixed | 10/10 | Confirmed uploads disappear after `power_cut` |
-| SeaweedFS 4.55 | [#14305](https://github.com/seaweedfs/seaweedfs/issues/14305) | Fixed | 10/10 | Writes stall during master failover |
-| IceFireDB | [#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) | Fixed | 10/10 | Confirmed keys disappear after `power_cut` |
-| OpenBao | [#4690](https://github.com/openbao/openbao/issues/4690) | Reported | — | Clients reach different clusters after restart |
-| Dagu | [#5168](https://github.com/dagucloud/dagu/issues/5168) | Fixed | 10/10 | Accepted workflow runs disappear after `power_cut` |
-| Dkron | [#2131](https://github.com/dkron-io/dkron/issues/2131) | Fixed | — | A successful job blocks its next run for four hours |
-| Dolt v2.8.6 | [#13063](https://github.com/dolthub/dolt/issues/13063) | Reported | — | Concurrent transactions break serializable guarantees |
-| Liftbridge | [#569](https://github.com/liftbridge-io/liftbridge/issues/569) | Reported | — | Servers cannot restart after power loss |
-| Liftbridge | [#570](https://github.com/liftbridge-io/liftbridge/issues/570) | Reported | — | Subscribers see committed offsets move backwards |
-| VersityGW | [#2797](https://github.com/versity/versitygw/issues/2797) | Reported | — | New buckets lose confirmed uploads |
-| immudb | [#2186](https://github.com/codenotary/immudb/issues/2186) | Reported | — | New databases lose confirmed writes |
-| netsy | [#12](https://github.com/netsy-dev/netsy/issues/12) | Fixed | — | Followers cannot contact the new leader |
-| Dongting | [#15](https://github.com/dtprj/dongting/issues/15) | Reported | — | All-node `power_cut` loses acknowledged writes |
-| Woodpecker | [#7760](https://github.com/woodpecker-ci/woodpecker/issues/7760) | Reported | — | Restart leaves pipelines stuck in `created` |
-| Woodpecker | [#7761](https://github.com/woodpecker-ci/woodpecker/issues/7761) | Reported | — | Agent restart splices step logs across attempts |
-| t4 v1.7.0 | [#484](https://github.com/t4db/t4/issues/484) | Fixed | 6/10 | Confirmed writes disappear after leader disk replacement |
+New rows must pass the [upstream filing gate](filing-gate.md).
+
+| Project | Issue | Status | Repro | Harness | What broke |
+| --- | --- | --- | --- | --- | --- |
+| VaultS3 | [#66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66) | Fixed | 10/10 | [harness](../examples/vaults3/) | Confirmed uploads disappear after `power_cut` |
+| SeaweedFS 4.55 | [#14305](https://github.com/seaweedfs/seaweedfs/issues/14305) | Fixed | 10/10 | [harness](../examples/seaweedfs/) | Writes stall during master failover |
+| IceFireDB | [#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) | Fixed | 10/10 | [harness](../examples/icefiredb/) | Confirmed keys disappear after `power_cut` |
+| OpenBao | [#4690](https://github.com/openbao/openbao/issues/4690) | Reported | — | [harness](../examples/openbao/) | Clients reach different clusters after restart |
+| Dagu | [#5168](https://github.com/dagucloud/dagu/issues/5168) | Fixed | 10/10 | [harness](../examples/dagu/) | Accepted workflow runs disappear after `power_cut` |
+| Dkron | [#2131](https://github.com/dkron-io/dkron/issues/2131) | Fixed | — | [harness](../examples/dkron/) | A successful job blocks its next run for four hours |
+| Dolt v2.8.6 | [#13063](https://github.com/dolthub/dolt/issues/13063) | Reported | — | [harness](../examples/dolt/) | Concurrent transactions break serializable guarantees |
+| Liftbridge | [#569](https://github.com/liftbridge-io/liftbridge/issues/569) | Reported | — | [harness](../examples/liftbridge/) | Servers cannot restart after power loss |
+| Liftbridge | [#570](https://github.com/liftbridge-io/liftbridge/issues/570) | Reported | — | [harness](../examples/liftbridge/) | Subscribers see committed offsets move backwards |
+| VersityGW | [#2797](https://github.com/versity/versitygw/issues/2797) | Reported | — | [harness](../examples/versitygw/) | New buckets lose confirmed uploads |
+| immudb | [#2186](https://github.com/codenotary/immudb/issues/2186) | Reported | — | [harness](../examples/immudb/) | New databases lose confirmed writes |
+| netsy | [#12](https://github.com/netsy-dev/netsy/issues/12) | Fixed | — | [harness](../examples/netsy/) | Followers cannot contact the new leader |
+| Dongting | [#15](https://github.com/dtprj/dongting/issues/15) | Reported | — | [harness](../examples/dongting/) | All-node `power_cut` loses acknowledged writes |
+| Woodpecker | [#7760](https://github.com/woodpecker-ci/woodpecker/issues/7760) | Reported | — | [harness](../examples/woodpecker/) | Restart leaves pipelines stuck in `created` |
+| Woodpecker | [#7761](https://github.com/woodpecker-ci/woodpecker/issues/7761) | Reported | — | [harness](../examples/woodpecker/) | Agent restart splices step logs across attempts |
+| t4 v1.7.0 | [#484](https://github.com/t4db/t4/issues/484) | Fixed | 6/10 | [harness](../examples/t4/) | Confirmed writes disappear after leader disk replacement |
 
 Repro lists only recorded `-replay-bundle` counts. `—` means no such count is recorded; those rows predate `-replay-bundle` count tracking.
 

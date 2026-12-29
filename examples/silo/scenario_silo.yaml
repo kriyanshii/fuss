@@ -1,0 +1,86 @@
+# 1-node 4-drive Silo RELEASE.2026-12-26 zero-fault baseline.
+# Even keys are inline objects; odd keys are sharded objects above the
+# 256 KiB inline threshold. Not run in CI.
+name: silo
+binary:
+  default: silo
+  extra: ["./examples/silo/bin/silo"]
+env:
+  SILO_ACCESS_KEY: siloadmin
+  SILO_SECRET_KEY: siloadminsecret
+  SILO_BUCKET: fuss
+  MINIO_ROOT_USER: siloadmin
+  MINIO_ROOT_PASSWORD: siloadminsecret
+  MINIO_BROWSER: "off"
+topology:
+  nodes: 1
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [console]
+  start:
+    - /bin/sh
+    - examples/silo/scripts/start.sh
+    - "${data_dir}"
+    - "${port}"
+    - "${port_console}"
+    - "${client_port}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/silo/scripts/ready.sh
+      - "${port}"
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 2s
+  duration: 8s
+  interval: 2s
+  quiet_period: 4s
+  actions:
+    - type: heal_all
+      weight: 1
+workload:
+  driver: pipe_kv
+  cmd:
+    - ./examples/silo/bin/siloworker
+    - -endpoint
+    - "${addr_node_0}"
+  env:
+    SILO_ACCESS_KEY: siloadmin
+    SILO_SECRET_KEY: siloadminsecret
+    SILO_BUCKET: fuss
+  workers: 4
+  rate: 8
+  keyspace: 4
+  timeout: 8s
+  start_timeout: 15s
+  targets: "${client_addrs}"
+  get:
+    method: GET
+    url: "http://${target}/kv/${key}"
+check:
+  convergence:
+    cmd:
+      - /bin/sh
+      - examples/silo/scripts/verify-convergence.sh
+      - "${dir}"
+      - "${addr_node_0}"
+    timeout: 30s
+    poll_interval: 500ms
+    settle_reads: 2
+    normalize: sha256
+    on_timeout: fail
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+    - all_nodes_ready: true

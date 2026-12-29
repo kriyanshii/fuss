@@ -265,18 +265,25 @@ type yamlNemesisAction struct {
 	Error         string           `yaml:"error,omitempty"`
 	Ops           []string         `yaml:"ops,omitempty"`
 	Glob          string           `yaml:"glob,omitempty"`
+	Bits          *int             `yaml:"bits,omitempty"`
+	Probability   *float64         `yaml:"probability,omitempty"`
 
-	latency      time.Duration
-	jitter       time.Duration
-	restartDelay time.Duration
-	pauseFor     time.Duration
-	holdFor      time.Duration
-	diskErrorFor time.Duration
-	slowDiskFor  time.Duration
-	cmdTimeout   time.Duration
-	expectExit   []int
-	tornSeed     int64
-	tornSeedSet  bool
+	latency            time.Duration
+	jitter             time.Duration
+	restartDelay       time.Duration
+	pauseFor           time.Duration
+	holdFor            time.Duration
+	diskErrorFor       time.Duration
+	slowDiskFor        time.Duration
+	corruptReadFor     time.Duration
+	corruptReadBits    int
+	corruptReadProb    float64
+	corruptReadSeed    int64
+	corruptReadSeedSet bool
+	cmdTimeout         time.Duration
+	expectExit         []int
+	tornSeed           int64
+	tornSeedSet        bool
 }
 
 // NemesisEvent is one fired action. TimestampNS is nanoseconds since the
@@ -1294,7 +1301,7 @@ func validSectorSize(n int) bool {
 
 func knownNemesisAction(action string) bool {
 	switch action {
-	case "isolate_node", "isolate_client", "isolate_object_store", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "disk_error", "slow_disk", "heal_all", "run_command":
+	case "isolate_node", "isolate_client", "isolate_object_store", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "disk_error", "slow_disk", "corrupt_read", "heal_all", "run_command":
 		return true
 	default:
 		return false
@@ -1423,11 +1430,20 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.Type == "slow_disk" && !cfg.Topology.CrashFS {
 		return fmt.Errorf("target-config %s: slow_disk requires topology.crash_fs: true", path)
 	}
+	if a.Type == "corrupt_read" && !cfg.Topology.CrashFS {
+		return fmt.Errorf("target-config %s: corrupt_read requires topology.crash_fs: true", path)
+	}
 	if a.Type != "disk_error" && strings.TrimSpace(a.Error) != "" {
 		return fmt.Errorf("target-config %s: error is only valid on disk_error", path)
 	}
-	if a.Type != "disk_error" && a.Type != "slow_disk" && (a.Ops != nil || strings.TrimSpace(a.Glob) != "") {
-		return fmt.Errorf("target-config %s: ops and glob are only valid on disk_error or slow_disk", path)
+	if a.Type != "disk_error" && a.Type != "slow_disk" && a.Type != "corrupt_read" && (a.Ops != nil || strings.TrimSpace(a.Glob) != "") {
+		return fmt.Errorf("target-config %s: ops and glob are only valid on disk_error, slow_disk, or corrupt_read", path)
+	}
+	if a.Type == "corrupt_read" && a.Ops != nil {
+		return fmt.Errorf("target-config %s: ops is not valid on corrupt_read", path)
+	}
+	if a.Type != "corrupt_read" && (a.Bits != nil || a.Probability != nil) {
+		return fmt.Errorf("target-config %s: bits and probability are only valid on corrupt_read", path)
 	}
 	if a.Corrupt != nil && a.Type != "kill_node" {
 		return fmt.Errorf("target-config %s: corrupt is only valid on kill_node", path)
@@ -1546,8 +1562,13 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 			return err
 		}
 	}
+	if a.Type == "corrupt_read" {
+		if err := validateCorruptReadAction(path, cfg, a); err != nil {
+			return err
+		}
+	}
 	switch a.Type {
-	case "isolate_node", "isolate_client", "isolate_object_store", "kill_node", "disk_error", "slow_disk":
+	case "isolate_node", "isolate_client", "isolate_object_store", "kill_node", "disk_error", "slow_disk", "corrupt_read":
 		if err := validateNemesisTarget(path, cfg, a); err != nil {
 			return err
 		}

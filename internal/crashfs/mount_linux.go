@@ -21,17 +21,18 @@ import (
 
 // FS owns one FUSE mount and its simulated volatile file data.
 type FS struct {
-	cache     pageCache
-	journal   dirJournal
-	diskFault *DiskFaultController
-	slowDisk  *SlowDiskController
-	mountDir  string
-	ioMode    IOMode
-	served    chan struct{}
-	detached  bool
-	closeMu   sync.Mutex
-	unmounted bool
-	lastDev   uint64
+	cache       pageCache
+	journal     dirJournal
+	diskFault   *DiskFaultController
+	slowDisk    *SlowDiskController
+	corruptRead *CorruptReadController
+	mountDir    string
+	ioMode      IOMode
+	served      chan struct{}
+	detached    bool
+	closeMu     sync.Mutex
+	unmounted   bool
+	lastDev     uint64
 }
 
 // DiskFaults returns the mount's Write/Fsync fault controller.
@@ -48,6 +49,14 @@ func (m *FS) SlowDisks() *SlowDiskController {
 		return nil
 	}
 	return m.slowDisk
+}
+
+// CorruptReads returns the mount's non-mutating read-corruption controller.
+func (m *FS) CorruptReads() *CorruptReadController {
+	if m == nil {
+		return nil
+	}
+	return m.corruptRead
 }
 
 // ClearSlowDisk deactivates latency injection and wakes in-flight sleeps.
@@ -154,7 +163,11 @@ func mount(backingDir, mountDir string, frozen bool, mountOpts MountOptions) (*F
 	if slow == nil {
 		slow = &SlowDiskController{}
 	}
-	m := &FS{mountDir: mountDir, ioMode: ioMode, diskFault: ctrl, slowDisk: slow}
+	corrupt := mountOpts.CorruptReads
+	if corrupt == nil {
+		corrupt = &CorruptReadController{}
+	}
+	m := &FS{mountDir: mountDir, ioMode: ioMode, diskFault: ctrl, slowDisk: slow, corruptRead: corrupt}
 	if frozen {
 		m.cache.cutFence.Store(true)
 		m.cache.freeze()

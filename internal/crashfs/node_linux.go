@@ -145,7 +145,7 @@ func (n *cacheNode) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint
 	if errno != 0 {
 		return nil, 0, errno
 	}
-	f, errno := c.wrap(ctx, handle, flags, n.mount.DiskFaults(), n.mount.SlowDisks(), n.relPath())
+	f, errno := c.wrap(ctx, handle, flags, n.mount.DiskFaults(), n.mount.SlowDisks(), n.mount.CorruptReads(), n.relPath())
 	if errno != 0 {
 		return nil, 0, errno
 	}
@@ -192,7 +192,7 @@ func (n *cacheNode) Create(ctx context.Context, name string, flags, mode uint32,
 	if parent := n.relPath(); parent != "" {
 		childPath = parent + "/" + name
 	}
-	f, errno := c.wrap(ctx, handle, flags, n.mount.DiskFaults(), n.mount.SlowDisks(), childPath)
+	f, errno := c.wrap(ctx, handle, flags, n.mount.DiskFaults(), n.mount.SlowDisks(), n.mount.CorruptReads(), childPath)
 	if errno != 0 {
 		_ = n.LoopbackNode.Unlink(ctx, name)
 		j.release(key)
@@ -457,7 +457,7 @@ func (n *cacheNode) Setattr(ctx context.Context, handle fs.FileHandle, in *fuse.
 			if errno != 0 {
 				return errno
 			}
-			f, errno = c.wrap(ctx, file, syscall.O_WRONLY, n.mount.DiskFaults(), n.mount.SlowDisks(), n.relPath())
+			f, errno = c.wrap(ctx, file, syscall.O_WRONLY, n.mount.DiskFaults(), n.mount.SlowDisks(), n.mount.CorruptReads(), n.relPath())
 			if errno != 0 {
 				return errno
 			}
@@ -475,18 +475,19 @@ func (n *cacheNode) Setattr(ctx context.Context, handle fs.FileHandle, in *fuse.
 }
 
 type cacheFile struct {
-	cache      *pageCache
-	diskFault  *DiskFaultController
-	slowDisk   *SlowDiskController
-	relPath    string
-	loop       *fs.LoopbackFile
-	fd         int
-	id         fileID
-	flags      uint32
-	generation uint64
+	cache       *pageCache
+	diskFault   *DiskFaultController
+	slowDisk    *SlowDiskController
+	corruptRead *CorruptReadController
+	relPath     string
+	loop        *fs.LoopbackFile
+	fd          int
+	id          fileID
+	flags       uint32
+	generation  uint64
 }
 
-func (c *pageCache) wrap(ctx context.Context, handle fs.FileHandle, flags uint32, diskFault *DiskFaultController, slowDisk *SlowDiskController, relPath string) (*cacheFile, syscall.Errno) {
+func (c *pageCache) wrap(ctx context.Context, handle fs.FileHandle, flags uint32, diskFault *DiskFaultController, slowDisk *SlowDiskController, corruptRead *CorruptReadController, relPath string) (*cacheFile, syscall.Errno) {
 	loop := handle.(*fs.LoopbackFile)
 	fd, _ := loop.PassthroughFd()
 	var st unix.Stat_t
@@ -498,7 +499,7 @@ func (c *pageCache) wrap(ctx context.Context, handle fs.FileHandle, flags uint32
 		_ = loop.Release(ctx)
 		return nil, fs.ToErrno(err)
 	}
-	f := &cacheFile{cache: c, diskFault: diskFault, slowDisk: slowDisk, relPath: relPath, loop: loop, fd: fd, id: fileID{uint64(st.Dev), st.Ino}, flags: flags, generation: c.generation}
+	f := &cacheFile{cache: c, diskFault: diskFault, slowDisk: slowDisk, corruptRead: corruptRead, relPath: relPath, loop: loop, fd: fd, id: fileID{uint64(st.Dev), st.Ino}, flags: flags, generation: c.generation}
 	c.addHandle(f.id)
 	return f, 0
 }
@@ -576,6 +577,9 @@ func (f *cacheFile) Read(_ context.Context, buf []byte, off int64) (fuse.ReadRes
 	}
 	if err != nil {
 		return nil, fs.ToErrno(err)
+	}
+	if n > 0 && f.corruptRead != nil {
+		f.corruptRead.Apply(f.relPath, off, buf[:n])
 	}
 	return fuse.ReadResultData(buf[:n]), 0
 }

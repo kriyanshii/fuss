@@ -17,6 +17,8 @@ examples/silo/scripts/build-worker.sh
 
 Zero-fault `scenario_silo.yaml` seed 1 prints `verdict: PASS`. Convergence `GET` and `LIST` return both inline and sharded objects.
 
-Default `MINIO_FS_OSYNC=off` loses acknowledged writes on crashfs `power_cut`. `osMkdirAll` and `renameAll` omit parent-directory `fsync`. Fresh-pool seed 1 replayed `NONLINEARIZABLE` 10/10. A steady-state control that fsynced the node tree after bootstrap still lost inline `k2` after the cut, with `dropped_files=0` and `dropped_dir_ops=580`.
+Default `MINIO_FS_OSYNC=off` loses acknowledged writes on crashfs `power_cut`. `osMkdirAll` and `renameAll` omit parent-directory `fsync`. Fresh-pool seed 1 with `check.verify_acks: true` printed `NONLINEARIZABLE` and replayed 10/10. Shrink kept one `power_cut` with `dropped_files=4`, `dropped_bytes=16384`, and `dropped_dir_ops=724`. `fuss explain` on the shrunk bundle showed acknowledged `k0`/`v2-5` missing after the cut: a confirmed get returned `""` even though `v2-5` had already been acknowledged.
+
+A seed-1 control with `torn_writes: false` still printed `NONLINEARIZABLE`. The set checker reported `key k0: acknowledged "v2-5" missing`, and the crash point again reported `dropped_dir_ops=724` with no torn-write counters.
 
 `MINIO_FS_OSYNC=on` calls `syscall.Sync()`. That path is untestable on Linux `/dev/fuse`: kernel 6.12 sets `fc->sync_fs` only for `virtiofs`, so `sync(2)` does not deliver `FUSE_SYNCFS` to crashfs.

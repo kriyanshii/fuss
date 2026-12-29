@@ -349,7 +349,7 @@ func validateStorageFaultActions(path string, cfg *yamlTarget) error {
 	sawDisk := false
 	for i := range cfg.Nemesis.Actions {
 		a := &cfg.Nemesis.Actions[i]
-		storage := a.Type == "disk_error" || a.Corrupt != nil
+		storage := a.Type == "disk_error" || a.Type == "corrupt_read" || a.Corrupt != nil
 		if !storage {
 			continue
 		}
@@ -359,7 +359,7 @@ func validateStorageFaultActions(path string, cfg *yamlTarget) error {
 				return fmt.Errorf("target-config %s: corrupt is only valid on kill_node", path)
 			}
 		}
-		if a.Type == "disk_error" {
+		if a.Type == "disk_error" || a.Type == "corrupt_read" {
 			sawDisk = true
 		}
 		target := strings.TrimSpace(a.Target)
@@ -378,6 +378,9 @@ func validateStorageFaultActions(path string, cfg *yamlTarget) error {
 			if a.Type == "disk_error" {
 				return fmt.Errorf("target-config %s: disk_error cannot target sidecar %q", path, a.Target)
 			}
+			if a.Type == "corrupt_read" {
+				return fmt.Errorf("target-config %s: corrupt_read cannot target sidecar %q", path, a.Target)
+			}
 			return fmt.Errorf("target-config %s: corrupt cannot target sidecar %q", path, a.Target)
 		}
 		explicit[idx] = true
@@ -394,7 +397,7 @@ func validateStorageFaultActions(path string, cfg *yamlTarget) error {
 	budget := storageFaultBudget(n)
 	if len(explicit) > budget {
 		if sawDisk {
-			return fmt.Errorf("target-config %s: disk_error and kill_node corrupt target %d distinct replicas, minority budget is %d", path, len(explicit), budget)
+			return fmt.Errorf("target-config %s: disk_error, corrupt_read, and kill_node corrupt target %d distinct replicas, minority budget is %d", path, len(explicit), budget)
 		}
 		return fmt.Errorf("target-config %s: corrupt targets %d distinct replicas, minority budget is %d", path, len(explicit), budget)
 	}

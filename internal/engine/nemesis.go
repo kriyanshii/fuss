@@ -591,6 +591,38 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 			}
 		}
 	}
+	if ev.Action == "corrupt_read" {
+		if strings.Contains(ev.Details, "corrupt_read_glob=") {
+			match.Glob = nemesisDetail(ev.Details, "corrupt_read_glob")
+		}
+		if raw := nemesisDetail(ev.Details, "corrupt_read_bits"); raw != "" {
+			if bits, err := strconv.Atoi(raw); err == nil && bits >= 1 && bits <= 64 {
+				match.Bits = &bits
+				match.corruptReadBits = bits
+			}
+		}
+		if raw := nemesisDetail(ev.Details, "corrupt_read_probability"); raw != "" {
+			if prob, err := strconv.ParseFloat(raw, 64); err == nil && prob > 0 && prob <= 1 {
+				match.Probability = &prob
+				match.corruptReadProb = prob
+			}
+		}
+		if mode := nemesisDetail(ev.Details, "corrupt_read_mode"); mode != "" {
+			match.Mode = mode
+		}
+		if raw := nemesisDetail(ev.Details, "corrupt_read_seed"); raw != "" {
+			if seed, err := strconv.ParseInt(raw, 10, 64); err == nil {
+				match.corruptReadSeed = seed
+				match.corruptReadSeedSet = true
+			}
+		}
+		if raw := nemesisDetail(ev.Details, "corrupt_read_duration"); raw != "" {
+			if dur, err := time.ParseDuration(raw); err == nil && dur > 0 {
+				match.Duration = raw
+				match.corruptReadFor = dur
+			}
+		}
+	}
 	switch ev.Action {
 	case "cut_link":
 		if len(ev.Targets) >= 1 {
@@ -742,6 +774,14 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 		}
 		ev.Targets = []string{rt.nodeID(idx)}
 		ev.Details = actionDetails(action, y.runSlowDisk(t, rt, idx, action, origin))
+	case "corrupt_read":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = []string{rt.nodeID(idx)}
+		ev.Details = actionDetails(action, y.runCorruptRead(t, rt, idx, action, origin))
 	case "run_command":
 		y.fireRunCommand(t, rt, action, rng, origin)
 		return
@@ -831,6 +871,34 @@ func actionDetails(a yamlNemesisAction, extra string) string {
 			"slow_disk_latency="+lat,
 			"slow_disk_jitter="+jit,
 		)
+	}
+	if a.Type == "corrupt_read" {
+		dur := a.Duration
+		if dur == "" && a.corruptReadFor > 0 {
+			dur = a.corruptReadFor.String()
+		}
+		bits := a.corruptReadBits
+		if bits == 0 {
+			bits = 1
+		}
+		prob := a.corruptReadProb
+		if prob == 0 {
+			prob = 1
+		}
+		mode := strings.TrimSpace(a.Mode)
+		if mode == "" {
+			mode = "flip"
+		}
+		parts = append(parts,
+			"corrupt_read_glob="+strings.TrimSpace(a.Glob),
+			"corrupt_read_bits="+strconv.Itoa(bits),
+			"corrupt_read_probability="+strconv.FormatFloat(prob, 'g', -1, 64),
+			"corrupt_read_mode="+mode,
+			"corrupt_read_duration="+dur,
+		)
+		if a.corruptReadSeedSet {
+			parts = append(parts, "corrupt_read_seed="+strconv.FormatInt(a.corruptReadSeed, 10))
+		}
 	}
 	if extra != "" {
 		parts = append(parts, extra)
@@ -1478,6 +1546,7 @@ func (y *YAMLAdapter) nemesisHealAll(rt *topologyRuntime) {
 	y.nemesisUnpauseAll(rt)
 	y.clearDiskErrors(rt)
 	y.clearSlowDisks(rt)
+	y.clearCorruptReads(rt)
 }
 
 func (y *YAMLAdapter) nemesisRecover(t *BaseTrial, rt *topologyRuntime, origin time.Time) {

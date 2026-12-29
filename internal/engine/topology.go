@@ -166,7 +166,17 @@ type topologyRuntime struct {
 	corruptGuard  *minorityStorageGuard
 	diskErrors    []activeDiskError
 	slowDisks     []activeSlowDisk
+	corruptReads  []activeCorruptRead
 	nemesisOrigin time.Time
+}
+
+type activeCorruptRead struct {
+	idx       int
+	gen       uint64
+	timer     *time.Timer
+	cancel    context.CancelFunc
+	done      chan struct{}
+	finishing bool
 }
 
 type activeSlowDisk struct {
@@ -1507,6 +1517,7 @@ func (y *YAMLAdapter) teardownTopology(rt *topologyRuntime) error {
 	}
 	y.clearDiskErrors(rt)
 	y.clearSlowDisks(rt)
+	y.clearCorruptReads(rt)
 	rt.cutMu.Lock()
 	defer rt.cutMu.Unlock()
 	rt.mu.Lock()

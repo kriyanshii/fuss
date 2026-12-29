@@ -64,10 +64,11 @@ fuss explore [flags] <scenario.yaml>
 | `power_cut` | `topology.crash_fs: true`. |
 | `disk_error_enospc` | `topology.crash_fs: true`. Synthesizes one `disk_error` with `target: random`, `error: enospc`, `ops: [write, fsync]`, `duration: 4s`, and an empty `glob`. |
 | `slow_disk` | Opt-in. `topology.crash_fs: true`. Synthesizes one `slow_disk` with `target: random`, `ops: [write, fsync]`, `latency: 50ms`, and `duration: 4s`. |
+| `corrupt_read` | `topology.crash_fs: true` and `topology.crash_fs_io_mode: direct`. Synthesizes one `corrupt_read` with `target: random`, `duration: 4s`, `bits: 1`, `probability: 1.0`, and `mode: flip`. |
 | `cut_link`, `partition_and_kill` | The cluster has at least 2 replicas. |
 | `kill_corrupt_bitflip`, `kill_corrupt_truncate` | At least 3 replicas and a non-empty `--corrupt-glob`. |
 
-An explicit `--templates` name that the cluster cannot run, including `disk_error_enospc` or `slow_disk` without crashfs, fails with `explore template "…" is illegal for this cluster` and exits `3` before controls start. `slow_disk` is omitted from `--templates auto`.
+An explicit `--templates` name that the cluster cannot run, including `disk_error_enospc` or `slow_disk` without crashfs, or `corrupt_read` without `crash_fs_io_mode: direct`, fails with `explore template "…" is illegal for this cluster` and exits `3` before controls start. `slow_disk` is omitted from `--templates auto`.
 
 The sweep clones the scenario, replaces `nemesis.actions` with the template, and runs trial `i` at seed `seed+i`. Templates rotate until `--max-trials` or `--budget` is hit, or until the first non-`PASS` trial. That trial is moved to `<out>/failing`. Unless `--no-shrink` is set, Fuss shrinks it to `<out>/shrunk`. A shrink error leaves the original failing directory as the replay target and records `shrink_error`. `--repeat` greater than 0 then replays that directory into `<out>/replay`. `--repeat 0` skips replay and still reports a reproducible find.
 
@@ -200,6 +201,7 @@ Enable `topology.crash_fs: true` to mount a per-node rootless FUSE crash filesys
 | `power_cut` | Freezes the targeted mount(s), kills and drains each targeted node's process group, discards unsynced regular-file writes and truncations (bytes not persisted via `fsync`/`fdatasync` or `O_SYNC`/`O_DSYNC`) and unsynced directory operations (`Fsyncdir`; reported as `dropped_dir_ops`), unfreezes, and restarts the node(s) after `restart_delay`. Opt-in `torn_writes: true` instead persists a seeded prefix of unsynced dirty sectors (`sector_size`, default 4096) and reports `torn_files` and `torn_bytes` when they are non-zero. |
 | `disk_error` | Returns `ENOSPC` or `EIO` from matching `write` and `fsync` calls, or `EIO` from matching `read` calls, on one replica for a bounded `duration`. Default `ops` stay `[write, fsync]`. `read` faults require `topology.crash_fs_io_mode: direct`. Details are in [`disk_error` storage faults](#disk_error-storage-faults). |
 | `slow_disk` | Adds seeded latency to matching `write` and `fsync` calls on one replica for a bounded `duration`. Default `ops` are `[write, fsync]`. `read` faults require `topology.crash_fs_io_mode: direct`. Details are in [`slow_disk` latency](#slow_disk-latency). |
+| `corrupt_read` | Flips bits or zeros bytes in FUSE `Read` responses on one replica for a bounded `duration` without mutating backing files. Requires `topology.crash_fs_io_mode: direct`. Details are in [`corrupt_read` faults](#corrupt_read-faults). |
 
 **`scope`** selects blast radius: `single` (default, one node via `target`), `majority` (`floor(N/2)+1` running nodes simultaneously), or `all` (all running nodes simultaneously, simulating a rack/cluster power outage).
 
@@ -239,6 +241,22 @@ nemesis:
 ```
 
 `slow_disk` requires `topology.crash_fs: true`. `target` is required. `latency` is required and must be greater than 0. Optional `jitter` must be `>= 0` and adds a seeded extra delay in `[0, jitter]`. `duration` is required and must be greater than 0. `ops` defaults to `[write, fsync]`. `ops` that include `read` require `topology.crash_fs_io_mode: direct`, because `write_through` serves hot reads from the kernel page cache and bypasses FUSE `Read`. Optional `glob` follows the same rules as `disk_error`. Sleeps hold no crashfs lock. `ClearSlowDisk`, duration expiry, and `heal_all` cancel in-flight sleeps and deactivate the rule. Unmount wakes in-flight sleeps and leaves the rule active, so a `power_cut` remount keeps delaying matching I/O for the rest of the duration window. Clear records `slow_disk_clear` with `slow_disk_hits` and `total_delay_ms`.
+
+### `corrupt_read` faults
+
+```yaml
+nemesis:
+  actions:
+    - type: corrupt_read
+      target: random
+      duration: 4s
+      glob: "**/*.wal"
+      bits: 1
+      probability: 1.0
+      mode: flip
+```
+
+`corrupt_read` requires `topology.crash_fs: true` and `topology.crash_fs_io_mode: direct`, because `write_through` serves hot reads from the kernel page cache and bypasses FUSE `Read`. `target` is required. `duration` is required and must be greater than 0. Optional `glob` follows the same rules as `disk_error`. `bits` defaults to 1 and must be in `1..64`. `probability` defaults to 1.0 and must be in `(0, 1]`. `mode` defaults to `flip`; `zero` writes `0x00`, or `0xFF` when the byte is already `0`. Corruption applies only to the FUSE `Read` buffer and never writes the backing file. YAML load rejects `corrupt_read` unless crashfs is enabled and I/O mode is `direct`. A 1-node or 2-node cluster may use it. The storage-fault budget is `max(1, (N-1)/2)` distinct replicas, shared with `disk_error` and `kill_node` `corrupt`. The controller survives a `power_cut` remount. The fault clears when `duration` expires, when the trial context is cancelled, on `heal_all`, on end-of-schedule recovery, or on teardown. Clear records `corrupt_read_clear` with `corrupt_read_hits` and `corrupt_read_bytes`. Replay restores `corrupt_read_glob`, `corrupt_read_bits`, `corrupt_read_probability`, `corrupt_read_mode`, `corrupt_read_seed`, and `corrupt_read_duration` from `nemesis_events.json`.
 
 ## Membership commands
 

@@ -1118,6 +1118,24 @@ func faultSummary(ev NemesisEvent) string {
 		b.WriteString(" mode=")
 		b.WriteString(ev.Mode)
 	}
+	if ev.Action == "corrupt_read" || ev.Action == "corrupt_read_clear" {
+		if bits := nemesisDetail(ev.Details, "corrupt_read_bits"); bits != "" {
+			b.WriteString(" bits=")
+			b.WriteString(bits)
+		}
+		if glob := nemesisDetail(ev.Details, "corrupt_read_glob"); glob != "" {
+			b.WriteString(" glob=")
+			b.WriteString(glob)
+		}
+		if hits := nemesisDetail(ev.Details, "corrupt_read_hits"); hits != "" {
+			b.WriteString(" hits=")
+			b.WriteString(hits)
+		}
+		if n := nemesisDetail(ev.Details, "corrupt_read_bytes"); n != "" {
+			b.WriteString(" bytes=")
+			b.WriteString(n)
+		}
+	}
 	return b.String()
 }
 

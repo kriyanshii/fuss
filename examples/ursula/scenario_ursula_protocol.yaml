@@ -1,0 +1,91 @@
+# 3-node Ursula 0.13.0 cluster. Suite 3 protocol oracle: close, producer
+# dedupe, and Stream-Seq conflicts. KV Porcupine is off. Not run in CI.
+name: ursula-protocol
+binary:
+  default: ursula
+  extra: ["./examples/ursula/bin/ursula"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [http, admin]
+  proxy_mode: per_node_owned
+  peers:
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/ursula/scripts/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${port_http}"
+    - "${port_admin}"
+    - "${client_port}"
+    - "${node_proxy_addr_0}"
+    - "${node_proxy_addr_1}"
+    - "${node_proxy_addr_2}"
+    - "${client_addr_0}"
+    - "${client_addr_1}"
+    - "${client_addr_2}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/ursula/scripts/ready.sh
+      - "${i}"
+      - "${port_http}"
+      - "${client_port}"
+      - examples/ursula/bin/ursulaworker
+    contains: READY
+    timeout: 60s
+  stop_grace: 2s
+nemesis:
+  warmup: 2s
+  duration: 12s
+  interval: 2s
+  quiet_period: 4s
+  actions:
+    - type: heal_all
+      weight: 1
+workload:
+  driver: pipe_kv
+  cmd:
+    - examples/ursula/bin/ursulaworker
+    - -mode
+    - protocol
+    - -trial-dir
+    - "${dir}"
+  workers: 4
+  rate: 8
+  keyspace: 3
+  timeout: 5000ms
+  start_timeout: 10s
+  targets: "${client_addrs}"
+  get:
+    method: GET
+    url: "http://${target}/kv/${key}"
+check:
+  kind: invariants
+  command:
+    - /bin/sh
+    - examples/ursula/scripts/verify-protocol.sh
+    - "${dir}"
+  timeout: 60s
+  convergence:
+    cmd:
+      - /bin/sh
+      - examples/ursula/scripts/verify-protocol-convergence.sh
+      - "${dir}"
+      - "${i}"
+    timeout: 30s
+    poll_interval: 500ms
+    settle_reads: 2
+    normalize: sha256
+    on_timeout: fail
+properties:
+  eventually:
+    - all_nodes_ready: true

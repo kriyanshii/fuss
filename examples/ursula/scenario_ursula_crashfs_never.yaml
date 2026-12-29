@@ -1,0 +1,101 @@
+# 3-node Ursula 0.13.0 cluster on Linux crashfs. Default raft.wal.fsync=never.
+# One single-node power_cut early in the trial, then >= 25s for restart,
+# the 12s predecessor fence, recovery-gate open, and post-recovery writes.
+# disk_error is a separate explore/run, not mixed into this schedule.
+# Not run in CI.
+name: ursula-crashfs-never
+binary:
+  default: ursula
+  extra: ["./examples/ursula/bin/ursula"]
+topology:
+  nodes: 3
+  crash_fs: true
+  crash_fs_io_mode: write_through
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [http, admin]
+  proxy_mode: per_node_owned
+  peers:
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/ursula/scripts/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${port_http}"
+    - "${port_admin}"
+    - "${client_port}"
+    - "${node_proxy_addr_0}"
+    - "${node_proxy_addr_1}"
+    - "${node_proxy_addr_2}"
+    - "${client_addr_0}"
+    - "${client_addr_1}"
+    - "${client_addr_2}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/ursula/scripts/ready.sh
+      - "${i}"
+      - "${port_http}"
+      - "${client_port}"
+      - examples/ursula/bin/ursulaworker
+    contains: READY
+    timeout: 90s
+  stop_grace: 2s
+nemesis:
+  warmup: 5s
+  duration: 35s
+  interval: 36s
+  quiet_period: 30s
+  actions:
+    - type: power_cut
+      scope: single
+      target: random
+      torn_writes: true
+      sector_size: 4096
+      restart_delay: 2s
+      weight: 1
+workload:
+  driver: pipe_kv
+  cmd:
+    - examples/ursula/bin/ursulaworker
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 2000ms
+  start_timeout: 10s
+  targets: "${client_addrs}"
+  get:
+    method: GET
+    url: "http://${target}/kv/${key}"
+check:
+  convergence:
+    cmd:
+      - /bin/sh
+      - examples/ursula/scripts/verify-convergence.sh
+      - "${dir}"
+      - "${i}"
+    timeout: 60s
+    poll_interval: 500ms
+    settle_reads: 2
+    normalize: sha256
+    on_timeout: fail
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired:
+        action: power_cut
+      min_hits: 1

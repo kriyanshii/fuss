@@ -27,6 +27,10 @@ Paste this into a coding agent:
 
 ## Trophy case
 
+**16 bugs reported across 14 projects, 7 fixed.**
+
+The scoreboard lives in [`docs/trophy-case.md`](docs/trophy-case.md). The headline counts only those table rows. [Dolt#13063](https://github.com/dolthub/dolt/issues/13063) is **Reported**: [PR #13068](https://github.com/dolthub/dolt/pull/13068) added a session warning and did not fix the isolation violation. [Dagu#3246](https://github.com/dagucloud/dagu/issues/3246) is omitted because the repro was an October bash script. Oxia, NATS, and `hraftd` are known-behavior reproductions and are not in the new-bug count.
+
 | Target | What broke |
 | --- | --- |
 | [VaultS3](examples/vaults3/) | **Confirmed uploads disappear.** After `power_cut`, an HTTP 200 upload returned 404 (`LOST WRITE`). The fix passed 10/10 replays. [Issue #66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66) · [Fix](https://github.com/Kodiqa-Solutions/VaultS3/commit/043273d3) |
@@ -35,11 +39,13 @@ Paste this into a coding agent:
 | [OpenBao](examples/openbao/) | **Clients reach different clusters.** After `power_cut`, declarative initialization split the cluster in 10/10 runs. [Issue #4690](https://github.com/openbao/openbao/issues/4690) |
 | [Dagu](examples/dagu/) | **Accepted workflows disappear.** A `power_cut` lost 27 of 55 acknowledged runs on seed 1 (`LOST_RUN`). [Issue #5168](https://github.com/dagucloud/dagu/issues/5168) · [Fix](https://github.com/dagucloud/dagu/pull/5172) |
 | [Dkron](examples/dkron/) | **A job marked successful blocks its next run for four hours.** A leader change during `pause_node` stranded the completion report. [Issue #2131](https://github.com/dkron-io/dkron/issues/2131) · [Fix](https://github.com/dkron-io/dkron/pull/2132) |
-| [Dolt v2.8.6](examples/dolt/) | **Transactions violate serializable isolation.** Concurrent list appends produced write skew on 3/3 seeds (`ISOLATION VIOLATION`). [Issue #13063](https://github.com/dolthub/dolt/issues/13063) · [Fix](https://github.com/dolthub/dolt/pull/13068) |
+| [Dolt v2.8.6](examples/dolt/) | **Transactions violate serializable isolation.** Concurrent list appends produced write skew on 3/3 seeds (`ISOLATION VIOLATION`). Status: **Reported**. [Issue #13063](https://github.com/dolthub/dolt/issues/13063) · [Warning](https://github.com/dolthub/dolt/pull/13068) |
+| [Dongting](examples/dongting/) | **Acknowledged writes disappear after power loss.** Commit `962b866` with `syncForce=true` lost writes on an all-node `crashfs` `power_cut` (`NONLINEARIZABLE` 10/10, `dropped_dir_ops=15`). Status: **Reported**. [Issue #15](https://github.com/dtprj/dongting/issues/15) |
+| [Woodpecker](examples/woodpecker/) | **Restart leaves pipelines stuck in `created`.** `SIGKILL` of `woodpecker-server` during creation left pipelines with no queued task. Status: **Reported**. [Issue #7760](https://github.com/woodpecker-ci/woodpecker/issues/7760) |
+| [Woodpecker](examples/woodpecker/) | **Agent restart splices step logs.** A retried step kept the killed attempt's prefix and the new attempt's tail. Status: **Reported**. [Issue #7761](https://github.com/woodpecker-ci/woodpecker/issues/7761) |
+| [t4 v1.7.0](examples/t4/) | **Confirmed writes disappear after disk replacement.** After `kill_node` and leader disk replacement, seed 2 replayed `NONLINEARIZABLE` 6/10. Status: **Fixed**. [Issue #484](https://github.com/t4db/t4/issues/484) · [Fix](https://github.com/t4db/t4/pull/487) |
 
-**Outside the 10/10 replay gate**: [t4 v1.7.0](https://github.com/t4db/t4/issues/484) lost confirmed writes after leader disk replacement in 6/10 replays. [PR #487](https://github.com/t4db/t4/pull/487) fixed both the Go implementation and the [TLA+ model](https://github.com/t4db/t4/blob/29641364c2ebf0fe8d93b42ca2acba798bfb9150/specs/tla/election/Election.tla).
-
-The 10/10 `-replay-bundle` gate applies from IceFireDB #1082 onward. See the [full trophy case](docs/trophy-case.md) for repro commands, controls, and fix verification, and [benchmarks](docs/benchmarks.md) for seeds and acknowledgement counts.
+See the [full trophy case](docs/trophy-case.md) for the scoreboard, Repro counts, repro commands, controls, and fix verification, and [benchmarks](docs/benchmarks.md) for seeds and acknowledgement counts.
 
 ## 60-second quickstart
 

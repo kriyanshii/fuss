@@ -1,8 +1,31 @@
 # Trophy case
 
-Upstream bugs Fuss found or reproduced on unmodified binaries. The short list is on the [README](../README.md#trophy-case). Seeds, ack counts, and the rest of the matrix, including netsy, Oxia, and t4, are in [benchmarks.md](benchmarks.md). Release notes are in [CHANGELOG.md](../CHANGELOG.md).
+This file is the source of truth for the Fuss bug scoreboard. The short list is on the [README](../README.md#trophy-case). Seeds, ack counts, and the rest of the matrix, including netsy, Oxia, and t4, are in [benchmarks.md](benchmarks.md). Release notes are in [CHANGELOG.md](../CHANGELOG.md).
 
-The 10/10 `-replay-bundle` gate applies from [IceFireDB#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) onward. [netsy#12](https://github.com/netsy-dev/netsy/issues/12) was filed before bundle replay existed and has no recorded replay count.
+**16 bugs reported across 14 projects, 7 fixed.**
+
+The headline counts only the scoreboard rows below. A row is **Fixed** only when the reported bug itself is fixed upstream. A warning, an open pull request, or a documentation change does not count as Fixed. [Dolt#13063](https://github.com/dolthub/dolt/issues/13063) stays **Reported**: [PR #13068](https://github.com/dolthub/dolt/pull/13068) added a session warning and did not implement `SERIALIZABLE`. [Dagu#3246](https://github.com/dagucloud/dagu/issues/3246) is omitted because the repro was an October bash script. Oxia, NATS, and `hraftd` are known-behavior reproductions and are not in the new-bug count. The Repro column records only `-replay-bundle` counts; a 6/10 replay rate stays visible and does not drop a row from the tally.
+
+| Project | Issue | Status | Repro | What broke |
+| --- | --- | --- | --- | --- |
+| VaultS3 | [#66](https://github.com/Kodiqa-Solutions/VaultS3/issues/66) | Fixed | 10/10 | Confirmed uploads disappear after `power_cut` |
+| SeaweedFS 4.55 | [#14305](https://github.com/seaweedfs/seaweedfs/issues/14305) | Fixed | 10/10 | Writes stall during master failover |
+| IceFireDB | [#1082](https://github.com/IceFireDB/IceFireDB/issues/1082) | Fixed | 10/10 | Confirmed keys disappear after `power_cut` |
+| OpenBao | [#4690](https://github.com/openbao/openbao/issues/4690) | Reported | — | Clients reach different clusters after restart |
+| Dagu | [#5168](https://github.com/dagucloud/dagu/issues/5168) | Fixed | 10/10 | Accepted workflow runs disappear after `power_cut` |
+| Dkron | [#2131](https://github.com/dkron-io/dkron/issues/2131) | Fixed | — | A successful job blocks its next run for four hours |
+| Dolt v2.8.6 | [#13063](https://github.com/dolthub/dolt/issues/13063) | Reported | — | Concurrent transactions break serializable guarantees |
+| Liftbridge | [#569](https://github.com/liftbridge-io/liftbridge/issues/569) | Reported | — | Servers cannot restart after power loss |
+| Liftbridge | [#570](https://github.com/liftbridge-io/liftbridge/issues/570) | Reported | — | Subscribers see committed offsets move backwards |
+| VersityGW | [#2797](https://github.com/versity/versitygw/issues/2797) | Reported | — | New buckets lose confirmed uploads |
+| immudb | [#2186](https://github.com/codenotary/immudb/issues/2186) | Reported | — | New databases lose confirmed writes |
+| netsy | [#12](https://github.com/netsy-dev/netsy/issues/12) | Fixed | — | Followers cannot contact the new leader |
+| Dongting | [#15](https://github.com/dtprj/dongting/issues/15) | Reported | — | All-node `power_cut` loses acknowledged writes |
+| Woodpecker | [#7760](https://github.com/woodpecker-ci/woodpecker/issues/7760) | Reported | — | Restart leaves pipelines stuck in `created` |
+| Woodpecker | [#7761](https://github.com/woodpecker-ci/woodpecker/issues/7761) | Reported | — | Agent restart splices step logs across attempts |
+| t4 v1.7.0 | [#484](https://github.com/t4db/t4/issues/484) | Fixed | 6/10 | Confirmed writes disappear after leader disk replacement |
+
+Repro lists only recorded `-replay-bundle` counts. `—` means no such count is recorded; those rows predate `-replay-bundle` count tracking.
 
 Run commands from the repository root after following the linked setup instructions. Power cuts require Linux FUSE. Counts refer to the indicated runs or replays. Where the original report lacks a verdict or count, the entry describes the observed behavior.
 
@@ -104,13 +127,13 @@ When a 3-node Raft leader running a `concurrency: forbid` job is `SIGSTOP`'d (`p
 **Two transactions can both commit a combination of changes that no serial execution permits.**
 Concurrent list appends under `SERIALIZABLE` produced write skew in 3/3 seeds (`ISOLATION VIOLATION`), while snapshot isolation passed 3/3.
 
-- Upstream — [Dolt v2.8.6](https://github.com/dolthub/dolt), [dolt#13063](https://github.com/dolthub/dolt/issues/13063), [PR #13068](https://github.com/dolthub/dolt/pull/13068)
+- Upstream — [Dolt v2.8.6](https://github.com/dolthub/dolt), [dolt#13063](https://github.com/dolthub/dolt/issues/13063). Status: **Reported**. [PR #13068](https://github.com/dolthub/dolt/pull/13068) added a session warning for unsupported isolation levels and did not fix the isolation violation.
 - [Setup](../examples/dolt/) · [Scenario](../examples/dolt/scenario_dolt_serializable.yaml) · Repro `fuss -target-config examples/dolt/scenario_dolt_serializable.yaml -seed 1 -n 3 -json`
 
 <details>
 <summary>Evidence and technical notes</summary>
 
-`dolt sql-server` accepts `SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE` for MySQL client compatibility and reports `@@transaction_isolation=SERIALIZABLE`, while executing `REPEATABLE READ` / Snapshot Isolation. Under the one-row-per-key `list_state` schema, `models: [snapshot-isolation]` is `3/3 PASS` (`349` acks). `models: [serializable]` surfaces pure `G2-item` write skew (`3/3 ISOLATION VIOLATION`, `12` cycles/seed). Scenario: [`scenario_dolt_serializable.yaml`](../examples/dolt/scenario_dolt_serializable.yaml). Harness: [`examples/dolt`](../examples/dolt).
+`dolt sql-server` accepts `SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE` for MySQL client compatibility and reports `@@transaction_isolation=SERIALIZABLE`, while executing `REPEATABLE READ` / Snapshot Isolation. Under the one-row-per-key `list_state` schema, `models: [snapshot-isolation]` is `3/3 PASS` (`349` acks). `models: [serializable]` surfaces pure `G2-item` write skew (`3/3 ISOLATION VIOLATION`, `12` cycles/seed). Status remains **Reported**: [PR #13068](https://github.com/dolthub/dolt/pull/13068) added a warning and did not make concurrent list-append histories serializable. Scenario: [`scenario_dolt_serializable.yaml`](../examples/dolt/scenario_dolt_serializable.yaml). Harness: [`examples/dolt`](../examples/dolt).
 
 </details>
 
@@ -179,7 +202,7 @@ With `--synced=true`, `CreateDatabaseV2` calls `os.MkdirAll` without `fileutils.
 **Followers send heartbeats to an endpoint that returns HTTP 404.**
 After `isolate_node` and `kill_node`, the Elector advertised its HTTPS election address for peer gRPC traffic.
 
-- Upstream — [netsy](https://github.com/netsy-dev/netsy) revision `91a4e41`, [netsy#12](https://github.com/netsy-dev/netsy/issues/12)
+- Upstream — [netsy](https://github.com/netsy-dev/netsy) revision `91a4e41`, [netsy#12](https://github.com/netsy-dev/netsy/issues/12). Status: **Fixed**.
 - [Setup](../examples/netsy/) · [Scenario](../examples/netsy/netsy-partition-kill.yaml) · Repro `fuss -target-config examples/netsy/netsy-partition-kill.yaml -seed 1 -n 5 -target /tmp/netsy/bin/netsy -json`
 
 <details>
@@ -189,12 +212,51 @@ After `isolate_node` and `kill_node`, the Elector advertised its HTTPS election 
 
 </details>
 
-### Dagu — Accepted runs risk admission rollback
+### Dongting — All-node power cut loses acknowledged writes
 
-**An accepted run can be rolled back during admission cleanup.**
-The fix guards acknowledged admissions against rollback and skips the leftover run lock on retry.
+**A simultaneous power loss can empty every Raft log even with `syncForce=true`.**
+Commit `962b866` with default `syncForce=true` lost acknowledged DtKV writes on an all-node `crashfs` `power_cut` and reproduced `NONLINEARIZABLE` 10/10.
 
-- Upstream — [dagucloud/dagu#3295](https://github.com/dagucloud/dagu/pull/3295)
+- Upstream — [Dongting](https://github.com/dtprj/dongting) `962b866`, [dongting#15](https://github.com/dtprj/dongting/issues/15). Status: **Reported**.
+- [Setup](../examples/dongting/) · [Scenario](../examples/dongting/scenario_dongting_crashfs.yaml) · Repro `fuss -target-config examples/dongting/scenario_dongting_crashfs.yaml -seed 1 -n 1 -json`
+
+<details>
+<summary>Evidence and technical notes</summary>
+
+Missing parent-directory `fsync` in `ensureDir` and `AllocatingFileQueue` drops newly created group, `log/`, and `idx/` directory entries on `power_cut` (`dropped_files=0`, `dropped_dir_ops=15`). All three nodes restart with `maxTerm=0, maxIndex=0`. A steady-state control that fsynced each node tree after bootstrap still dropped a newly allocated index segment on a later cut. Scenario: [`scenario_dongting_crashfs.yaml`](../examples/dongting/scenario_dongting_crashfs.yaml).
+
+</details>
+
+### Woodpecker — Restart leaves pipelines stuck in created
+
+**A pipeline stored as `created` can stay there after the server comes back.**
+`SIGKILL` of `woodpecker-server` during pipeline creation left pipelines in `status=created` with no queued task on Woodpecker `v3.21.0`.
+
+- Upstream — [Woodpecker](https://github.com/woodpecker-ci/woodpecker) `v3.21.0` (`ba33b16`), [woodpecker#7760](https://github.com/woodpecker-ci/woodpecker/issues/7760). Status: **Reported**. The issue is open. [PR #7763](https://github.com/woodpecker-ci/woodpecker/pull/7763) is open and does not cover the `SIGKILL` window.
+- [Setup](../examples/woodpecker/) · [Scenario](../examples/woodpecker/woodpecker-server-kill-orphan.yaml) · Repro `fuss -target-config examples/woodpecker/woodpecker-server-kill-orphan.yaml -seed 1 -n 3 -strict-exit -json`
+
+### Woodpecker — Agent restart splices step logs across attempts
+
+**A retried step can keep the killed attempt's prefix and the new attempt's tail.**
+`SIGKILL` of `woodpecker-agent` plus lease expiry re-ran the same step. The new attempt's log insert collided on `(step_id, line)` and the server ignored the duplicate batch.
+
+- Upstream — [Woodpecker](https://github.com/woodpecker-ci/woodpecker) `v3.21.0` (`ba33b167`), [woodpecker#7761](https://github.com/woodpecker-ci/woodpecker/issues/7761). Status: **Reported**. The issue is open. [PR #7762](https://github.com/woodpecker-ci/woodpecker/pull/7762) is open and unmerged.
+- [Setup](../examples/woodpecker/) · Repro steps are in [woodpecker#7761](https://github.com/woodpecker-ci/woodpecker/issues/7761)
+
+### t4 v1.7.0 — Confirmed writes disappear after disk replacement
+
+**A returning leader can make healthy followers discard writes they already confirmed.**
+After `kill_node` and leader disk replacement, seed 2 produced `NONLINEARIZABLE` on 6/10 `-replay-bundle` runs (`REPLAY DIVERGED`), and upstream fixed the lock check in both Go and the TLA+ election model.
+
+- Upstream — [t4#484](https://github.com/t4db/t4/issues/484) · [PR #487](https://github.com/t4db/t4/pull/487) · [Go fix](https://github.com/t4db/t4/commit/29641364c2ebf0fe8d93b42ca2acba798bfb9150) · [TLA+ election model](https://github.com/t4db/t4/blob/29641364c2ebf0fe8d93b42ca2acba798bfb9150/specs/tla/election/Election.tla). Status: **Fixed**.
+- [Setup and reproduction](../examples/t4/README.md#s3-wal-recovery) · [Scenario](../examples/t4/t4-leader-wipe-mode-b.yaml) · [Replay evidence](../notes/t4-leader-wipe-findings.md)
+- Repro with the local S3 handler running and disposable trial data only (the launcher clears the restarted leader’s directory)
+
+  `T4_WIPE_ON_RESTART=1 T4_FOLLOWER_START_DELAY_SEC=1 T4_LEADER_WATCH_INTERVAL_SEC=5 T4_CHECKPOINT_ENTRIES=25 fuss -target-config examples/t4/t4-leader-wipe-mode-b.yaml -target /tmp/fuss-t4-host -seed 2 -n 1 -json`
+
+## Known-Behavior Reproductions
+
+These runs reproduce previously reported or documented behavior. They are not in the new-bug count.
 
 ### NATS JetStream KV — Confirmed updates disappear after power loss
 
@@ -218,18 +280,21 @@ With default `AllowDirect`, the partition and restart scenario produced `NONLINE
 - Upstream — [nats-server](https://github.com/nats-io/nats-server) [v2.15.3](https://github.com/nats-io/nats-server) · [nats-server#6557](https://github.com/nats-io/nats-server/issues/6557)
 - [Setup](../examples/nats-kv/) · [Scenario](../examples/nats-kv/nats-kv.yaml) · Repro `fuss -target-config examples/nats-kv/nats-kv.yaml -seed 3 -n 3 -json`
 
-## Outside the replay gate
+### Oxia — Deposed leader can serve a stale read
 
-### t4 v1.7.0 — Confirmed writes disappear after disk replacement
+**An old leader can return a stale value after a new leader has committed a newer write.**
+Internal gRPC partitions on Oxia `v0.18.0` reproduced previously reported stale reads.
 
-**A returning leader can make healthy followers discard writes they already confirmed.**
-After `kill_node` and leader disk replacement, seed 2 produced `NONLINEARIZABLE` on 6/10 replays (`REPLAY DIVERGED`), and upstream fixed the lock check in both Go and the TLA+ election model.
+- Upstream — [oxia#1458](https://github.com/oxia-db/oxia/issues/1458), [oxia#1909](https://github.com/oxia-db/oxia/issues/1909)
+- [Setup](../examples/oxia/) · [Scenario](../examples/oxia/oxia.yaml) · Notes: [deposed-leader stale reads](deposed-leader-stale-reads.md)
 
-- Upstream — [t4#484](https://github.com/t4db/t4/issues/484) · [PR #487](https://github.com/t4db/t4/pull/487) · [Go fix](https://github.com/t4db/t4/commit/29641364c2ebf0fe8d93b42ca2acba798bfb9150) · [TLA+ election model](https://github.com/t4db/t4/blob/29641364c2ebf0fe8d93b42ca2acba798bfb9150/specs/tla/election/Election.tla)
-- [Setup and reproduction](../examples/t4/README.md#s3-wal-recovery) · [Scenario](../examples/t4/t4-leader-wipe-mode-b.yaml) · [Replay evidence](../notes/t4-leader-wipe-findings.md)
-- Repro with the local S3 handler running and disposable trial data only (the launcher clears the restarted leader’s directory)
+### hraftd — Uncoordinated local reads can be stale
 
-  `T4_WIPE_ON_RESTART=1 T4_FOLLOWER_START_DELAY_SEC=1 T4_LEADER_WATCH_INTERVAL_SEC=5 T4_CHECKPOINT_ENTRIES=25 fuss -target-config examples/t4/t4-leader-wipe-mode-b.yaml -target /tmp/fuss-t4-host -seed 2 -n 1 -json`
+**A local GET can return a stale value when reads are not coordinated through Raft.**
+A five-seed sweep produced 3× `NONLINEARIZABLE` and 2× `UNKNOWN` (`nodes_not_ready`).
+
+- Upstream — [otoolep/hraftd](https://github.com/otoolep/hraftd)
+- [Setup](../examples/hraftd/) · Scenario `hraftd.yaml`
 
 See also [Found in the wild](benchmarks.md#found-in-the-wild) and [Other upstream reports](benchmarks.md#other-upstream-reports).
 

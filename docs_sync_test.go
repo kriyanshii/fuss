@@ -225,6 +225,53 @@ func TestLLMsTxtRelativeLinksExist(t *testing.T) {
 	}
 }
 
+func TestDocsREADMEIndex(t *testing.T) {
+	const indexPath = "docs/README.md"
+	body := readDoc(t, indexPath)
+	links := markdownLinks(body)
+	if len(links) == 0 {
+		t.Fatal("docs/README.md has no markdown links")
+	}
+
+	linkedDocs := map[string]struct{}{}
+	for _, link := range links {
+		if strings.Contains(link, "://") {
+			t.Errorf("docs/README.md link %q must be a relative path", link)
+			continue
+		}
+		rel := strings.SplitN(link, "#", 2)[0]
+		if rel == "" || strings.HasPrefix(rel, "/") {
+			t.Errorf("docs/README.md link %q must be a relative path", link)
+			continue
+		}
+		resolved := filepath.Clean(filepath.Join("docs", rel))
+		if _, err := os.Stat(resolved); err != nil {
+			t.Errorf("docs/README.md link %q: %v", link, err)
+			continue
+		}
+		if filepath.Dir(resolved) == "docs" && strings.HasSuffix(resolved, ".md") {
+			linkedDocs[filepath.Base(resolved)] = struct{}{}
+		}
+	}
+
+	matches, err := filepath.Glob("docs/*.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matches) == 0 {
+		t.Fatal("docs/*.md matched no files")
+	}
+	for _, path := range matches {
+		base := filepath.Base(path)
+		if base == "README.md" {
+			continue
+		}
+		if _, ok := linkedDocs[base]; !ok {
+			t.Errorf("docs/README.md does not link %s", path)
+		}
+	}
+}
+
 func TestLLMsTxtExitCodes(t *testing.T) {
 	body := readDoc(t, llmsTxtPath)
 	if !strings.Contains(body, "### Exit Codes") {

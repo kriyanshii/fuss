@@ -1,18 +1,26 @@
 # Fuss documentation
 
-Start with the [toykv demo](../README.md#60-second-quickstart) or [test your own binary](quickstart.md).
+Start from the [README](../README.md), the [YAML field reference](../skills/fuss/CONFIG.md), or the [examples](../examples/).
 
-## Run a test
+## Start
 
-- [CLI flags](cli.md)
-- [Network faults](cli-and-faults.md#network-faults) and [crashfs power cuts](cli-and-faults.md#crashfs-power-cut-faults)
-- [Replay and shrink a failure](cli-and-faults.md#replay-and-shrink)
-- [Interpret the verdict](verdicts.md)
+- [quickstart.md](quickstart.md): Point Fuss at your own binary and replay a seeded run.
 
-## Check the evidence
+## Reference
 
-- [Trophy case](trophy-case.md) lists upstream issues, fixes, replay results and harnesses.
-- [Benchmarks](benchmarks.md) records seeds and acknowledgement counts.
-- [Upstream filing gate](filing-gate.md) explains what to check before reporting a bug.
+- [cli.md](cli.md): Flag list and defaults for a trial.
+- [cli-and-faults.md](cli-and-faults.md): CLI, faults, replay, shrink, and CI.
+- [verdicts.md](verdicts.md): Trial verdicts, `UNKNOWN`, and `UNMET_SOMETIMES`.
 
-See [architecture and comparison](architecture-and-comparison.md) for how Fuss runs tests.
+## Proof & Benchmarks
+
+- [trophy-case.md](trophy-case.md): Source of truth for reported bugs, status, and harnesses.
+- [benchmarks.md](benchmarks.md): Seeded runs, acknowledgement counts, and found-in-the-wild reports.
+- [war-stories.md](war-stories.md): Failures that showed up only with a real process and recorded history.
+- [deposed-leader-stale-reads.md](deposed-leader-stale-reads.md): NATS JetStream KV and Oxia stale-read cases without root.
+
+## Standards & Internals
+
+- [filing-gate.md](filing-gate.md): Checks that must pass before drafting an upstream issue or adding a trophy-case row.
+- [architecture-and-comparison.md](architecture-and-comparison.md): How Fuss compares with Jepsen and Antithesis, and how `crashfs` works.
+- [roadmap.md](roadmap.md): Product direction, architecture notes, and non-goals.

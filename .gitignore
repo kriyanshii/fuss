@@ -27,6 +27,7 @@ PROJECT_CONTEXT.md
 /examples/lavinmq/bin/
 /examples/dongting/bin/
 /examples/silo/bin/
+/examples/garage/bin/
 /examples/oxia/oxia
 /examples/dgraph/dgraph
 /examples/uhaha/uhaha-kvdb

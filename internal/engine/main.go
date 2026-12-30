@@ -70,6 +70,7 @@ func mainCLI(args []string) int {
 	exportEDN := fs.String("export-edn", "", "after one seed, write a Jepsen history.edn for the trial")
 	replayBundlePath := fs.String("replay-bundle", "", "replay a saved bundle and print the acknowledgement, applied partition, and read")
 	repeat := fs.Int("repeat", 1, "replay attempts for -replay-bundle, or the final shrink verification count; values below 1 exit 2")
+	replayMinMatches := fs.Int("replay-min-matches", 0, "minimum matching -replay-bundle attempts; 0 keeps the default INTERMITTENT exit 0")
 	shrinkBundle := fs.String("shrink-bundle", "", "delta-debug a failure bundle down to the smallest nemesis schedule that still reproduces its verdict")
 	shrinkOut := fs.String("shrink-out", "", "directory for the shrunk bundle (default: <shrink-bundle>-shrunk)")
 	shrinkAttempts := fs.Int("shrink-attempts", 3, "replays of each candidate schedule before it is rejected")
@@ -130,6 +131,16 @@ func mainCLI(args []string) int {
 	if visitedFlag(fs, "repeat") && *replayBundlePath == "" && *shrinkBundle == "" {
 		fmt.Fprintln(os.Stderr, "fuss: -repeat is only supported with -replay-bundle or -shrink-bundle")
 		return exitSetup
+	}
+	if visitedFlag(fs, "replay-min-matches") && *replayBundlePath == "" {
+		fmt.Fprintln(os.Stderr, "fuss: -replay-min-matches is only supported with -replay-bundle")
+		return exitSetup
+	}
+	if *replayBundlePath != "" {
+		if err := requiredReplayMinMatches(*replayMinMatches, *repeat); err != nil {
+			fmt.Fprintf(os.Stderr, "fuss: -replay-min-matches %s\n", err)
+			return exitSetup
+		}
 	}
 	if *showVersion {
 		fmt.Println(versionString())
@@ -202,7 +213,7 @@ func mainCLI(args []string) int {
 			fatal(fmt.Errorf("-replay-bundle loads the scenario from the bundle"))
 		}
 		noteStepScenario(*replayBundlePath, "replay", *strictExit && *repeat > 1, "", *replayBundlePath)
-		return replaySavedBundle(*replayBundlePath, *target, *jsonFlag, *repeat, *strictExit)
+		return replaySavedBundle(*replayBundlePath, *target, *jsonFlag, *repeat, *strictExit, *replayMinMatches)
 	}
 	if *exportEDN != "" && *n != 1 {
 		fatal(fmt.Errorf("-export-edn records one seed; -n must be 1"))

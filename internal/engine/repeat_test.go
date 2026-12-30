@@ -367,6 +367,8 @@ func repeatScript(mode, counter string) string {
 		b.WriteString("echo VERDICT_UNAVAILABLE\n")
 	case "flaky-2":
 		b.WriteString("if [ \"$n\" -le 2 ]; then echo VERDICT_FAIL; else echo VERDICT_PASS; fi\n")
+	case "flaky-diverge":
+		b.WriteString("if [ \"$n\" -le 2 ]; then echo VERDICT_FAIL; else echo VERDICT_UNAVAILABLE; fi\n")
 	default:
 		b.WriteString("echo VERDICT_FAIL\n")
 	}

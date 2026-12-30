@@ -105,6 +105,8 @@ func (r LiveExploreRunner) Shrink(ctx context.Context, artifactDir string, outDi
 		targetName:   b.Target.Name,
 		seed:         b.Seed,
 		verdict:      b.Verdict,
+		reason:       b.CheckReason,
+		label:        b.Label,
 		faults:       faults,
 		noKill:       b.NoKill,
 		ctx:          ctx,
@@ -113,11 +115,7 @@ func (r LiveExploreRunner) Shrink(ctx context.Context, artifactDir string, outDi
 		in.targetName = adapter.Name()
 	}
 	rep, err := executeShrink(in, 3, func(events []NemesisEvent, call shrinkCall) (string, shrinkObservation, error) {
-		verdict, obs, err := adapter.runShrinkTrial(ctx, call.Seed, bin, !b.NoKill, events)
-		if b.CheckReason != "" && obs.facts.CheckReason != b.CheckReason {
-			verdict = ""
-		}
-		return verdict, obs, err
+		return adapter.runShrinkTrial(ctx, call.Seed, bin, !b.NoKill, events)
 	})
 	if err != nil {
 		return ShrinkResult{OriginalActions: len(faults), Err: err}

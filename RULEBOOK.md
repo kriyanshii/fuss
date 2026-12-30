@@ -75,6 +75,11 @@ that teaches.
   when at least one trial matches and every miss is `PASS`, `NOT_REPRODUCED`
   when every trial is `PASS`, and `REPLAY DIVERGED` when any trial diverges.
   `REPLAY DIVERGED` is not a pass and not a fail. It exits non-zero.
+- Default `-replay-min-matches=0` keeps `STABILITY.md`: `REPRODUCED` and
+  `INTERMITTENT` exit `0` when 0 trials diverged. `-replay-min-matches N`
+  (`1 <= N <= repeat`) exits `0` only when `matched >= N` and 0 trials
+  diverged. CI can use `-repeat 10 -replay-min-matches 10` for Tier 1 or
+  `-replay-min-matches 5` for Tier 2.
 
 ## 7. Judging
 

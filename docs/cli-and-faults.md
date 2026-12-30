@@ -12,12 +12,13 @@ The landing-page commands are on the [README](../README.md). The existing flag p
 | `-seed` | `1` | First seed. The same seed replays the same run. |
 | `-n` | `1` | Number of seeds, starting at `-seed`. |
 | `-jobs` | `1` | Concurrent seeds. Ephemeral ports are reserved per trial. |
-| `-json` | off | One JSON line per trial, control, and summary. `-replay-bundle -json` also emits `expected`, `matched`, `total`, `passed`, `diverged`, `outcome`, and `label_checked`. With `-repeat N` and N>1, those fields sit on the summary with `repro_hits`, `repro_attempts`, `repro_rate`, and `repro_verdicts`. |
+| `-json` | off | One JSON line per trial, control, and summary. `-replay-bundle -json` also emits `expected`, `matched`, `total`, `passed`, `diverged`, `outcome`, `label_checked`, `reason_checked`, and `min_matches`. With `-repeat N` and N>1, those fields sit on the summary with `repro_hits`, `repro_attempts`, `repro_rate`, and `repro_verdicts`. |
 | `-strict-exit` | off | Exit `4` when every non-PASS trial is inconclusive. A correctness failure still exits `1`. Rejected with `-replay-bundle` (unless `-repeat` is greater than 1), `-shrink-bundle`, or `-self-check` (exit `2`). |
 | `-save-bundle` | | Record one seed. `-n` must be 1. |
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
-| `-replay-bundle` | | Replay a saved bundle. Exit 0 means `REPRODUCED` or `INTERMITTENT` against the saved `(verdict, reason, label)`. |
+| `-replay-bundle` | | Replay a saved bundle. Default exit 0 means `REPRODUCED` or `INTERMITTENT` against the saved `(verdict, reason, label)`. An empty saved `check_reason` skips the reason check (`reason_checked: false`). |
 | `-repeat` | `1` | Attempts for `-replay-bundle`. Values below 1 exit `2`. `-repeat=1` and `-repeat=N` use the same tuple match and `REPLAY DIVERGED` report. |
+| `-replay-min-matches` | `0` | Minimum matching replay attempts. `0` keeps the default `INTERMITTENT` exit `0`. `N` exits `0` only when `matched >= N` and `diverged == 0`. Values below 0 or above `-repeat` exit `2`. CI: `-repeat 10 -replay-min-matches 10` or `5`. |
 | `-shrink-min-matches` | `0` | Minimum matching candidate attempts for `-shrink-bundle` and `-auto-shrink`. `0` requires every attempt. `fuss shrink` uses `-min-matches`. |
 | `-shrink-bundle` | | Delta-debug the nemesis schedule. Default output is `<dir>-shrunk`. |
 | `-shrink-out` | | Directory for `-shrink-bundle` output. |

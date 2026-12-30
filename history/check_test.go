@@ -232,6 +232,35 @@ func TestPorcupineFoundEmptyValue(t *testing.T) {
 		t.Fatalf("missing after empty write: %s", got.Kind)
 	}
 
+	versionedFound := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "k", Value: "", Version: new(int64(1)), CallNS: 1, ReturnNS: 2, Status: StatusOK},
+		{Process: 2, Op: OpGet, Key: "k", Value: "", Found: true, Version: new(int64(1)), CallNS: 3, ReturnNS: 4, Status: StatusOK},
+	}
+	if got := CheckPorcupine(versionedFound, time.Second); got.Kind != PorcupinePass {
+		t.Fatalf("versioned found empty value: %s", got.Kind)
+	}
+
+	versionedMissing := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "k", Value: "", Version: new(int64(1)), CallNS: 1, ReturnNS: 2, Status: StatusOK},
+		{Process: 2, Op: OpGet, Key: "k", Value: "", Version: new(int64(1)), CallNS: 3, ReturnNS: 4, Status: StatusOK},
+	}
+	if got := CheckPorcupine(versionedMissing, time.Second); got.Kind != PorcupineIllegal {
+		t.Fatalf("versioned missing after empty write: %s", got.Kind)
+	}
+
+	legacyMissing := []byte(`{"process":1,"op":"put","key":"k","value":"","call_ns":1,"return_ns":2,"status":"ok"}
+{"process":2,"op":"get","key":"k","value":"","call_ns":3,"return_ns":4,"status":"ok"}`)
+	ops, err := ReadJSONL(strings.NewReader(string(legacyMissing)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 2 || !ops[1].IsAbsent() {
+		t.Fatalf("legacy decode: %+v", ops)
+	}
+	if got := CheckPorcupine(ops, time.Second); got.Kind != PorcupineIllegal {
+		t.Fatalf("legacy missing after empty write: %s", got.Kind)
+	}
+
 	lost := []OpRecord{
 		{Process: 1, Op: OpPut, Key: "k", Value: "v", CallNS: 1, ReturnNS: 2, Status: StatusOK},
 		{Process: 2, Op: OpGet, Key: "k", Value: "", CallNS: 3, ReturnNS: 4, Status: StatusOK},

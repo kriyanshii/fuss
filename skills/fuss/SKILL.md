@@ -147,16 +147,22 @@ lines. Each line is one JSON object with a `type`:
 Exit codes: 0 all PASS, 1 some trial not PASS, 2 setup broken (the config or
 the environment, not the target), 3 a control is broken.
 
-Replay one seed multiple times with `-target-config <file> -seed=N -n=1` run
-10 times. The bar is replay to the same **state**, not just the same verdict:
-same `verdict` and same `label` in all 10. Then:
+Replay one seed with `-replay-bundle -repeat 10`. Compare the saved
+`(verdict, reason, label)` tuple. Then:
 
-- **10 of 10, same state, a written promise broken:** a bug.
-- **Fewer than 10 of 10, or labels differ:** "unknown". Report it as REPLAY
-  DIVERGED. Suggest a better trigger to the person (for example a kill tied to
-  an event the target writes, `kill: at: file`, see `CONFIG.md`), but do not
-  report a bug.
+- **Tier 1 — Deterministic (`10/10`).** All 10 trials match the original
+  tuple, with 0 `REPLAY DIVERGED` trials. A written promise broken is a bug.
+- **Tier 2 — Timing-sensitive (`5/10` to `9/10`).** At least 5 trials match,
+  every miss is a clean `PASS`, and there are 0 `REPLAY DIVERGED` trials.
+  Label the finding timing-sensitive and quote the exact `M/10` ratio.
+- **Rejected / unconfirmed.** Fewer than 5 matches, or any `REPLAY DIVERGED`
+  outcome. Suggest a better trigger (for example a kill tied to an event the
+  target writes, `kill: at: file`, see `CONFIG.md`), but do not report a bug.
 - **Clean replay, no promise broken:** not a bug, however odd it looks.
+
+Default `-replay-bundle` keeps `STABILITY.md`: `REPRODUCED` and `INTERMITTENT`
+exit `0`. CI that wants a strict bar can pass `-repeat 10 -replay-min-matches 10`
+or `-replay-min-matches 5`.
 
 Whether a finding holds across *different* faults is a separate claim. Make it
 with a separate run, such as a sweep of many seeds (`-seed=1 -n=20`).

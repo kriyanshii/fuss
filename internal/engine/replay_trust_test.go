@@ -16,11 +16,14 @@ func TestReplayTrustOutcomes(t *testing.T) {
 		if trust.Outcome != replayOutcomeReproduced || trust.Matched != 3 || trust.Passed != 0 || trust.Diverged || trust.Total != 3 {
 			t.Fatalf("%+v", trust)
 		}
-		if replayTrustExit(trust) != exitPass {
-			t.Fatalf("exit %d", replayTrustExit(trust))
+		if replayTrustExit(trust, 0) != exitPass {
+			t.Fatalf("exit %d", replayTrustExit(trust, 0))
 		}
 		if !trust.LabelChecked {
 			t.Fatal("label_checked")
+		}
+		if !trust.ReasonChecked {
+			t.Fatal("reason_checked")
 		}
 	})
 
@@ -29,8 +32,14 @@ func TestReplayTrustOutcomes(t *testing.T) {
 		if trust.Outcome != replayOutcomeIntermittent || trust.Matched != 2 || trust.Passed != 1 || trust.Diverged {
 			t.Fatalf("%+v", trust)
 		}
-		if replayTrustExit(trust) != exitPass {
-			t.Fatalf("exit %d", replayTrustExit(trust))
+		if replayTrustExit(trust, 0) != exitPass {
+			t.Fatalf("default exit %d", replayTrustExit(trust, 0))
+		}
+		if replayTrustExit(trust, 2) != exitPass {
+			t.Fatalf("min-matches 2 exit %d", replayTrustExit(trust, 2))
+		}
+		if replayTrustExit(trust, 3) != exitFail {
+			t.Fatalf("min-matches 3 exit %d", replayTrustExit(trust, 3))
 		}
 	})
 
@@ -43,8 +52,11 @@ func TestReplayTrustOutcomes(t *testing.T) {
 		if trust.DivergentTrials[0].Trial != 2 || trust.DivergentTrials[0].Verdict != "UNKNOWN" {
 			t.Fatalf("%+v", trust.DivergentTrials)
 		}
-		if replayTrustExit(trust) != exitFail {
-			t.Fatalf("exit %d", replayTrustExit(trust))
+		if replayTrustExit(trust, 0) != exitFail {
+			t.Fatalf("exit %d", replayTrustExit(trust, 0))
+		}
+		if replayTrustExit(trust, 2) != exitFail {
+			t.Fatalf("diverged must exit 1 even with min-matches 2, got %d", replayTrustExit(trust, 2))
 		}
 	})
 
@@ -71,6 +83,18 @@ func TestReplayTrustOutcomes(t *testing.T) {
 		if trust.Outcome != replayOutcomeReproduced || trust.LabelChecked {
 			t.Fatalf("%+v", trust)
 		}
+		if !trust.ReasonChecked {
+			t.Fatal("reason_checked")
+		}
+	})
+
+	t.Run("empty saved reason skips reason check", func(t *testing.T) {
+		legacy := &replayBundle{Verdict: "FAIL", Label: "pre-ack", Minimized: true}
+		got := replayFacts{Verdict: "FAIL", CheckReason: "rules", Label: "pre-ack", HasNemesis: true}
+		trust := classifyReplayTrust(legacy, []replayFacts{got}, false)
+		if trust.Outcome != replayOutcomeReproduced || trust.ReasonChecked {
+			t.Fatalf("%+v", trust)
+		}
 	})
 
 	t.Run("all pass not reproduced", func(t *testing.T) {
@@ -78,8 +102,8 @@ func TestReplayTrustOutcomes(t *testing.T) {
 		if trust.Outcome != replayOutcomeNotReproduced || trust.Matched != 0 || trust.Passed != 3 || trust.Diverged {
 			t.Fatalf("%+v", trust)
 		}
-		if replayTrustExit(trust) != exitFail {
-			t.Fatalf("exit %d", replayTrustExit(trust))
+		if replayTrustExit(trust, 0) != exitFail {
+			t.Fatalf("exit %d", replayTrustExit(trust, 0))
 		}
 	})
 }
@@ -106,6 +130,12 @@ func TestReplayTrustJSONFields(t *testing.T) {
 	}
 	if got["diverged"] != true || got["outcome"] != replayOutcomeDiverged || got["label_checked"] != true {
 		t.Fatalf("flags %+v", got)
+	}
+	if got["reason_checked"] != true {
+		t.Fatalf("reason_checked %+v", got)
+	}
+	if got["min_matches"] != float64(0) {
+		t.Fatalf("min_matches %+v", got)
 	}
 	trials, _ := got["divergent_trials"].([]any)
 	if len(trials) != 1 {

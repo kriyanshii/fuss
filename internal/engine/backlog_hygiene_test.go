@@ -353,7 +353,7 @@ nemesis:
 			t.Fatal(err)
 		}
 		os.Stderr = w
-		code := replaySavedBundle(dir, "", false, 1, false)
+		code := replaySavedBundle(dir, "", false, 1, false, 0)
 		_ = w.Close()
 		os.Stderr = oldStderr
 		var buf bytes.Buffer

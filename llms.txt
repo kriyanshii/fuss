@@ -10,7 +10,7 @@ Fuss tests unmodified binaries against documented guarantees with YAML, seeds, a
 2. **Prove the fault landed:** Verify `fault_action_fired`, `dropped_dir_ops`, or fault windows. A `PASS` with no fault intersecting live work proves nothing.
 3. **Read verdicts only from `-json`:** Parse structured verdicts. Never infer pass or fail from stdout prose or partial logs.
 4. **Never modify the target or weaken YAML checks:** Keep the binary unmodified (`skills/fuss/SKILL.md` hard rule 1) and keep YAMLs, thresholds, and checkers frozen. Never relax tolerances, drop assertions, or skip seeds to force `PASS`.
-5. **Prove 10/10 reproducibility before reporting:** Rerun `-target-config <file> -seed=N -n=1` ten times; require the same `verdict` and `label`. Save with `-save-failed-bundle`; `-replay-bundle` must exit `0`. A later `PASS` on an old failure bundle is a mismatch and exits `1`.
+5. **Prove replay before reporting:** Run `-replay-bundle -repeat 10`. Tier 1 is `10/10` exact `(verdict, reason, label)` matches with 0 diverged. Tier 2 is `5/10`–`9/10` matches, remaining `PASS`, 0 diverged. Save with `-save-failed-bundle`. Default replay keeps `INTERMITTENT` at exit `0`; CI can require `-repeat 10 -replay-min-matches 10` or `5`. A later `PASS` on an old failure bundle is a mismatch and exits `1`.
 
 ### Exit Codes
 

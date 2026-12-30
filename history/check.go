@@ -271,6 +271,9 @@ func kvModel(versioned bool) porcupine.Model {
 		nm.Step = stepVersionedKV
 		nm.DescribeState = func(state interface{}) string {
 			st := state.(versionedReg)
+			if !st.Exists {
+				return "<absent>"
+			}
 			if !st.VersionExact {
 				return fmt.Sprintf("%q version>%d", st.Value, st.Version)
 			}
@@ -354,6 +357,7 @@ func stepKV(state, input, output interface{}) []interface{} {
 }
 
 type versionedReg struct {
+	Exists       bool
 	Value        string
 	Version      int64 // Exclusive lower bound when VersionExact is false.
 	VersionExact bool
@@ -374,7 +378,15 @@ func stepVersionedKV(state, input, output interface{}) []interface{} {
 		if out.Unknown {
 			return []interface{}{st}
 		}
-		if st.Value != out.Value {
+		// expandPorcupine sets Absent from OpRecord.IsAbsent(), so a found
+		// empty string stays distinct from a missing key.
+		if out.Absent {
+			if st.Exists {
+				return nil
+			}
+			return []interface{}{st}
+		}
+		if !st.Exists || st.Value != out.Value {
 			return nil
 		}
 		if out.Version != nil {
@@ -403,7 +415,8 @@ func stepVersionedKV(state, input, output interface{}) []interface{} {
 		}
 		lower = *in.ExpectedVersion
 	case OpCas:
-		if st.Value != in.Old {
+		matched := (st.Exists && st.Value == in.Old) || (!st.Exists && in.Old == "")
+		if !matched {
 			return next
 		}
 	case OpPut:
@@ -413,7 +426,7 @@ func stepVersionedKV(state, input, output interface{}) []interface{} {
 	if lower == math.MaxInt64 {
 		return next
 	}
-	written := versionedReg{Value: in.Value, Version: lower}
+	written := versionedReg{Exists: true, Value: in.Value, Version: lower}
 	if out.Version != nil {
 		if *out.Version <= lower {
 			return next

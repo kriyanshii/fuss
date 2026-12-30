@@ -362,7 +362,7 @@ check:
 	}
 	old := bundleRun
 	t.Cleanup(func() { bundleRun = old })
-	if code := replaySavedBundle(dir, "", false, 1, false); code != exitPass {
+	if code := replaySavedBundle(dir, "", false, 1, false, 0); code != exitPass {
 		t.Fatalf("legacy replay exit %d", code)
 	}
 }

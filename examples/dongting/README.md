@@ -9,7 +9,7 @@ The promise under test is linearizable KV: `README.md:37-38` ("supports linear c
 Use a native arm64 JDK 17. Do not use the x86_64 Java 26 install.
 
 ```sh
-export JAVA_HOME="/Users/kriyanshi/Library/Java/JavaVirtualMachines/jbr-17.0.14/Contents/Home"
+export JAVA_HOME="/path/to/jdk-17"
 export PATH="$JAVA_HOME/bin:$PATH"
 git clone https://github.com/dtprj/dongting.git /tmp/dongting
 git -C /tmp/dongting checkout --detach 962b86657ff0fd40820c16cd4bb629ae45f84bbf

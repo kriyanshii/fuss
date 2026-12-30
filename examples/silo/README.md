@@ -21,4 +21,8 @@ Default `MINIO_FS_OSYNC=off` loses acknowledged writes on crashfs `power_cut`. `
 
 A seed-1 control with `torn_writes: false` still printed `NONLINEARIZABLE`. The set checker reported `key k0: acknowledged "v2-5" missing`, and the crash point again reported `dropped_dir_ops=724` with no torn-write counters.
 
-`MINIO_FS_OSYNC=on` calls `syscall.Sync()`. That path is untestable on Linux `/dev/fuse`: kernel 6.12 sets `fc->sync_fs` only for `virtiofs`, so `sync(2)` does not deliver `FUSE_SYNCFS` to crashfs.
+## crashfs scope caveat
+
+Standard unprivileged Linux `/dev/fuse` does not forward process-wide `sync()` or `syncfs()` calls to `crashfs`. Only explicit per-file `fsync()`/`fdatasync()` and parent-directory `fsync()` reach `crashfs`. See [docs/cli-and-faults.md](../../docs/cli-and-faults.md#crashfs-power-cut-faults) (the `FUSE_SYNCFS` note).
+
+`MINIO_FS_OSYNC=on` calls `syscall.Sync()`. Running Silo with `MINIO_FS_OSYNC=on` cannot prove or disprove durability under `crashfs`. Do not cite `MINIO_FS_OSYNC=on` runs as crashfs durability evidence.

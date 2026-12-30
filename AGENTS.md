@@ -17,9 +17,9 @@
 - `history/` is the public JSONL and EDN history package. It provides the
   Porcupine checker, `FailureWindow`, and `CheckSet`.
 - `docs/` contains `quickstart.md`, `roadmap.md`, and `war-stories.md`.
-- `examples/` contains `repkv`, `etcd`, `rqlite`, `nats-kv`, `openbao`,
-  `openraft-rocksdb`, `oxia`, `hraftd`, `consul`, `seaweedfs`, `dagu`,
-  `toykv`, and `valkey`.
+- `examples/` holds 36 target directories on current `main`. Treat
+  `fuss matrix examples` (or `ls examples/`) as the source of truth; the
+  count drifts as new targets land.
 - Leave `promise-miner/` untouched unless asked.
 
 ## Development checks

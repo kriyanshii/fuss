@@ -58,7 +58,7 @@ The `power_cut` action, scopes, and torn-write option are listed in [cli-and-fau
 
 ## Limits
 
-Disk I/O errors (`EIO` injection), storage-stack silent corruption, and writeback reordering are outside Fuss's fault model. Opt-in `kill_node` `corrupt` mutates one regular file on a minority replica after `SIGKILL`; it is not a FUSE or disk-firmware fault. Torn writes are opt-in on `power_cut` (`torn_writes: true`) for POSIX `write`/`fsync` WAL and block-file engines. Network faults are limited to the TCP traffic routed through its proxies.
+`crashfs` injects userspace storage faults on the FUSE mount. `disk_error` returns `ENOSPC` or `EIO` from matching `write` and `fsync` calls, and `EIO` from matching `read` calls. `corrupt_read` flips or zeros FUSE `Read` bytes without mutating backing files, and requires `topology.crash_fs_io_mode: direct` (as do `read` faults). These are zero-root FUSE injections, not kernel, firmware, or hardware disk emulation, and not Antithesis-style deterministic hypervisor replay. Writeback reordering and backing-device failures remain outside the crashfs model. Opt-in `kill_node` `corrupt` mutates one regular file on a minority replica after `SIGKILL`; it is not a FUSE or disk-firmware fault. Torn writes are opt-in on `power_cut` (`torn_writes: true`) for POSIX `write`/`fsync` WAL and block-file engines. Network faults are limited to the TCP traffic routed through its proxies. Details are in [cli-and-faults.md](cli-and-faults.md#crashfs-power-cut-faults).
 
 Target goroutines, clocks, and disk I/O stay non-deterministic. Fuss is a seeded fault schedule and a checker, which is the boundary with a full-stack deterministic hypervisor. Architecture notes and non-goals are in [roadmap.md](roadmap.md).
 

@@ -31,7 +31,7 @@ Linux `crashfs` power cuts need `/dev/fuse`. The local image is `fuss-boltcache-
 ```sh
 cd /tmp/liftbridge
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/liftbridge-linux .
-cd /Users/kriyanshi/fuss
+cd /path/to/fuss
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/fuss-linux .
 cd examples/liftbridge/cmd/liftcli
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/liftcli-linux .

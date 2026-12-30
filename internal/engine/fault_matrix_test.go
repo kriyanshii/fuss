@@ -18,6 +18,7 @@ topology:
 		t.Fatalf("one-node report nodes=%d proxy=%t", one.Nodes, one.ProxyEnabled)
 	}
 	assertFault(t, one, "kill_node", "", FaultReady, false)
+	assertFault(t, one, "graceful_stop", "", FaultReady, false)
 	assertFault(t, one, "pause_node", "", FaultReady, false)
 	assertFault(t, one, "power_cut", "", FaultGuarded, false)
 	assertFault(t, one, "disk_error", diskErrorModeWrite, FaultGuarded, false)
@@ -182,6 +183,8 @@ nemesis:
   actions:
     - type: kill_node
       target: random
+    - type: graceful_stop
+      target: random
     - type: pause_node
       target: random
 `)
@@ -189,7 +192,7 @@ nemesis:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gamma.Repos[0].Cells["kill_node"] != matrixCellCovered || gamma.Repos[0].Cells["pause_node"] != matrixCellCovered {
+	if gamma.Repos[0].Cells["kill_node"] != matrixCellCovered || gamma.Repos[0].Cells["graceful_stop"] != matrixCellCovered || gamma.Repos[0].Cells["pause_node"] != matrixCellCovered {
 		t.Fatalf("gamma process cells = %+v", gamma.Repos[0].Cells)
 	}
 	none, err := FilterFaultMatrix(gamma, "", true)

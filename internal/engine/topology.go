@@ -1833,6 +1833,88 @@ func (y *YAMLAdapter) killNode(rt *topologyRuntime, idx int, powerCut bool) (int
 	return gen, nil
 }
 
+// gracefulStopNode sends SIGTERM to the node process group, waits up to grace
+// for a clean exit, and escalates to SIGKILL if the process is still alive.
+// crashfs mounts are left intact so unsynced writes stay on disk.
+func (y *YAMLAdapter) gracefulStopNode(rt *topologyRuntime, idx int, grace time.Duration) (int, string, error) {
+	rt.mu.Lock()
+	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
+		rt.mu.Unlock()
+		return 0, "", fmt.Errorf("no running topology node %d", idx)
+	}
+	n := rt.Nodes[idx]
+	cmd, done := n.cmd, n.waitDone
+	if n.powerCutDone != nil || n.restarting || cmd == nil || cmd.Process == nil || done == nil {
+		rt.mu.Unlock()
+		return 0, "", fmt.Errorf("node %d has no stoppable process", idx)
+	}
+	if n.paused {
+		if n.pauseTimer != nil {
+			n.pauseTimer.Stop()
+			n.pauseTimer = nil
+		}
+		n.paused = false
+		n.pauseGen++
+		_ = signalTopologyCmd(cmd, syscall.SIGCONT)
+	}
+	started := time.Now()
+	if err := signalTopologyCmd(cmd, syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+		rt.mu.Unlock()
+		return 0, "", fmt.Errorf("graceful_stop node %d: %w", idx, err)
+	}
+	n.gen++
+	gen := n.gen
+	n.dead = true
+	n.StopHow = "SIGTERM"
+	rt.mu.Unlock()
+
+	escalated := false
+	timer := time.NewTimer(grace)
+	select {
+	case <-done:
+		timer.Stop()
+	case <-timer.C:
+		exited := false
+		select {
+		case <-done:
+			exited = true
+		default:
+		}
+		if !exited {
+			escalated = true
+			_ = signalTopologyCmd(cmd, syscall.SIGKILL)
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				return gen, "", fmt.Errorf("node %d did not exit after SIGKILL", idx)
+			}
+			rt.mu.Lock()
+			if n.gen == gen {
+				n.StopHow = "SIGKILL"
+			}
+			rt.mu.Unlock()
+		}
+	}
+	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid && cmd.Process != nil {
+		if err := waitProcessGroupGoneFn(cmd.Process.Pid, 2*time.Second); err != nil {
+			return gen, "", err
+		}
+	}
+	rt.mu.Lock()
+	stopped := rt.Stopped
+	status := -1
+	if n.ExitStatus != nil {
+		status = *n.ExitStatus
+	}
+	rt.mu.Unlock()
+	if stopped {
+		return gen, "", fmt.Errorf("topology stopped")
+	}
+	detail := fmt.Sprintf("signal=SIGTERM exit_ms=%d exit_status=%d escalated_to_sigkill=%t",
+		time.Since(started).Milliseconds(), status, escalated)
+	return gen, detail, nil
+}
+
 var waitProcessGroupGoneFn = waitProcessGroupGone
 
 func waitProcessGroupGone(pid int, timeout time.Duration) error {

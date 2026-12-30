@@ -99,7 +99,10 @@ promise the person picked onto these parts:
 - **kill**: where the fault lands. `at: delay` is a seeded wait. `at: file`
   waits for a line the target writes. On a cluster of at least 3 replicas,
   `kill_node` may set `corrupt.mode` (`bitflip` or `truncate`) and
-  `corrupt.glob`. Linux `disk_error` needs `topology.crash_fs: true`,
+  `corrupt.glob`. `graceful_stop` sends `SIGTERM`, waits `grace_timeout`
+  (default `2s`), escalates to `SIGKILL` if needed, and restarts. Use it
+  for shutdown flushes; use `kill_node` for an immediate crash and
+  `power_cut` for crashfs power loss. Linux `disk_error` needs `topology.crash_fs: true`,
   `error` (`enospc` or `eio`), `ops`, and `duration`.
 - **topology**: either homogeneous `topology.nodes` or heterogeneous
   `topology.roles` (named roles with per-role `binary`, `ports`, `start`,

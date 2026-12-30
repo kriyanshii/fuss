@@ -1136,6 +1136,27 @@ func faultSummary(ev NemesisEvent) string {
 			b.WriteString(n)
 		}
 	}
+	if ev.Action == "graceful_stop" {
+		b.WriteString(" SIGTERM")
+		if exitMS := nemesisDetail(ev.Details, "exit_ms"); exitMS != "" {
+			b.WriteString(" exit_ms=")
+			b.WriteString(exitMS)
+		}
+		if status := nemesisDetail(ev.Details, "exit_status"); status != "" {
+			b.WriteString(" exit_status=")
+			b.WriteString(status)
+		}
+		if esc := nemesisDetail(ev.Details, "escalated_to_sigkill"); esc != "" {
+			b.WriteString(" escalated_to_sigkill=")
+			b.WriteString(esc)
+		}
+		if strings.Contains(ev.Details, "restarted") {
+			b.WriteString(" restarted")
+		} else if restartIn := nemesisDetail(ev.Details, "restart_in"); restartIn != "" {
+			b.WriteString(" restart_in=")
+			b.WriteString(restartIn)
+		}
+	}
 	return b.String()
 }
 

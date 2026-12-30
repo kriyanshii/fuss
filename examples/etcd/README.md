@@ -81,3 +81,50 @@ The same configs with `mode: reset` (the copies in `notes/runs/etcd-serializable
 | linearizable, reset | `PASS` | |
 
 `fault_during_inflight` hit on both reset trials. The serializable bundle is `notes/runs/etcd-reset-s` and contains `porcupine.html`. The linearizable bundle is `notes/runs/etcd-reset-l`. Neither pair is a claim that etcd broke its linearizable promise. The API page says a serializable range may be stale.
+
+## Network scenarios
+
+`scenario_etcd_network_asymmetric.yaml` and `scenario_etcd_client.yaml` cover the peer- and client-plane columns that were still `ready` on this tree: `cut_link`, `partition_halves`, and `isolate_client`. Both files keep etcd **v3.7.4**, `proxy_mode: per_node_owned`, `peers.via_proxy: true`, and `client_via_proxy: true`. Clients talk to `${client_addrs}`. Each member advertises its client proxy. Reads are linearizable gateway ranges (`serializable` omitted). `graceful_stop` is not a registered action on this tree, so these scenarios do not schedule it.
+
+Keep trial directories and `-save-bundle` output outside the git worktree:
+
+```sh
+# official archive contains both etcd and etcdctl; etcd --version prints 3.7.4
+mkdir -p /tmp/fuss-etcd-bundles /tmp/fuss-etcd-trials
+export TMPDIR=/tmp/fuss-etcd-trials
+go build -o /tmp/fuss .
+
+/tmp/fuss -target-config examples/etcd/scenario_etcd_network_asymmetric.yaml \
+  -n=1 -seed=1 -json \
+  -save-bundle /tmp/fuss-etcd-bundles/network-seed1
+
+/tmp/fuss -target-config examples/etcd/scenario_etcd_client.yaml \
+  -n=1 -seed=1 -json \
+  -save-bundle /tmp/fuss-etcd-bundles/client-seed1
+```
+
+A 0-fault control of the same three-node proxy topology (`heal_all` only, linearizable `http_kv`) printed `PASS` with `acks` 362 on seed 1. After that control and the sweeps below, no `etcd` process remained.
+
+### Asymmetric `cut_link` and `partition_halves`
+
+`scenario_etcd_network_asymmetric.yaml` draws degraded outbound `cut_link` (`flow: a_to_b` or `b_to_a`, `latency: 80ms`, `jitter: 40ms`, `drop_rate: 0.05`) and blackhole `partition_halves`. Workload timeout is `2000ms`. Seeds 1–3, judged from Fuss `-json`:
+
+| Seed | Verdict | acks | `cut_link` fires | `cut_link` flows | `partition_halves` fires | `fault_during_inflight` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `PASS` | 491 | 6 | `a_to_b` 3, `b_to_a` 3 | 4 | 1 |
+| 2 | `PASS` | 649 | 6 | `a_to_b` 4, `b_to_a` 2 | 4 | 1 |
+| 3 | `PASS` | 432 | 7 | `a_to_b` 7, `b_to_a` 0 | 3 | 1 |
+
+Every seed had `acks > 0`, `fault_action_fired_cut_link` hits 1, and `fault_action_fired_partition_halves` hits 1. Seed 3 drew only `flow: a_to_b`. Seeds 1 and 2 drew both byte directions. No seed returned a non-`PASS` verdict, so Pass 4 replay, shrink, and explain were not run.
+
+### Client-plane `isolate_client`
+
+`scenario_etcd_client.yaml` isolates a random member's client proxy with `blackhole` or `reset` and leaves peer links up except for scheduled `heal_all`. Seeds 1–3, judged from Fuss `-json`:
+
+| Seed | Verdict | acks | `isolate_client` fires | modes | `fault_during_inflight` |
+| --- | --- | --- | --- | --- | --- |
+| 1 | `PASS` | 969 | 5 | blackhole 2, reset 3 | 1 |
+| 2 | `PASS` | 837 | 5 | blackhole 3, reset 2 | 1 |
+| 3 | `PASS` | 634 | 6 | blackhole 6, reset 0 | 1 |
+
+Every seed had `acks > 0` and `fault_action_fired_isolate_client` hits 1. Seed 3 drew only `mode: blackhole`. No seed returned a non-`PASS` verdict, so Pass 4 replay, shrink, and explain were not run.

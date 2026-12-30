@@ -293,3 +293,50 @@ All three 5-seed sweeps ran inside Linux arm64 Docker (`--device /dev/fuse --cap
 | All-node torn (`rqlite-powercut-all-torn.yaml`, `-n 5`) | 5 PASS *(exit 0; `fault_during_inflight` 3/5 across sweep)* | 277, 311, 371, 340, 330 | 14, 15, 14, 12, 15 *(from per-seed bundles)* | `dropped_files=9`, `dropped_bytes=5762–63635`, `dropped_dir_ops=136–156`, `removed_inodes=64–69`, `torn_files=5–6`, `torn_bytes=32779–65546` |
 
 An explicit `-seed=4 -n=1 -save-bundle` run of `rqlite-powercut-all-torn.yaml` also returned `PASS` (`343` acks, `dropped_files=9`, `dropped_bytes=47127`, `dropped_dir_ops=156`, `removed_inodes=69`, `torn_files=6`, `torn_bytes=61454`, zero `input/output error` or storage errors in `node_*.log`, `MOUNTS=0 PROCS=0`). (An earlier run before fixing `crashfs` `FUSE_INTERRUPT` handling hit a spurious `sync .../wsnapshots: input/output error` on `seed 4`; fixing `Fsyncdir`/`Write`/`Fsync`/`Flush` to return `EINTR` instead of `EIO` on unfrozen `ctx.Err()` resolved it.)
+
+## Network scenarios
+
+`scenario_rqlite_cut_link.yaml` and `scenario_rqlite_client.yaml` cover the columns that were still `ready` on this tree: `cut_link` and `isolate_client`. `partition_halves` was already covered by `rqlite-stress.yaml`. Both new files reuse the v10.8.1 three-node harness (`start-node.sh`, `ready.sh`, `kv-op.sh` / `kv_op.py`) with acknowledged writes. There is no separate `rqliteworker` binary. Topology is `proxy_mode: per_node_owned`, `peers.via_proxy: true`, and `client_via_proxy: true`. Gets set `RQLITE_READ_LEVEL=linearizable`, so `kv_op.py` queries `/db/query?level=linearizable`. Snapshot docs still pin **v10.10.0**; these network runs used **v10.8.1** (`bd9f40e0`). `graceful_stop` is not a registered action on this tree, so these scenarios do not schedule it.
+
+Keep the `rqlited` binary out of git tracking (`examples/rqlite/rqlited` is gitignored). Keep trial directories and `-save-bundle` output outside the git worktree:
+
+```sh
+# rqlited -version prints v10.8.1 ... (commit bd9f40e0...)
+mkdir -p /tmp/fuss-rqlite-bundles /tmp/fuss-rqlite-trials
+export TMPDIR=/tmp/fuss-rqlite-trials
+go build -o /tmp/fuss .
+
+/tmp/fuss -target-config examples/rqlite/scenario_rqlite_cut_link.yaml \
+  -n=1 -seed=1 -json \
+  -save-bundle /tmp/fuss-rqlite-bundles/cut-link-seed1
+
+/tmp/fuss -target-config examples/rqlite/scenario_rqlite_client.yaml \
+  -n=1 -seed=1 -json \
+  -save-bundle /tmp/fuss-rqlite-bundles/client-seed1
+```
+
+A 0-fault control of the same three-node proxy topology (`heal_all` only, `exec_op`, `level=linearizable`) printed `PASS` with `acks` 267 on seed 1. After that control and the sweeps below, no `rqlited` process remained.
+
+### Asymmetric `cut_link`
+
+`scenario_rqlite_cut_link.yaml` draws degraded outbound `cut_link` (`flow: a_to_b` or `b_to_a`, `latency: 80ms`, `jitter: 40ms`, `drop_rate: 0.05`). Workload timeout is `3s`. Seeds 1–3, judged from Fuss `-json`:
+
+| Seed | Verdict | acks | `cut_link` fires | `cut_link` flows | `fault_during_inflight` | `info_ops_observed` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `PASS` | 791 | 10 | `a_to_b` 5, `b_to_a` 5 | 1 | 1 |
+| 2 | `PASS` | 777 | 10 | `a_to_b` 9, `b_to_a` 1 | 1 | 1 |
+| 3 | `PASS` | 765 | 10 | `a_to_b` 5, `b_to_a` 5 | 1 | 1 |
+
+Every seed had `acks > 0` and `fault_action_fired_cut_link` hits 1. Every seed drew both byte directions. No seed returned a non-`PASS` verdict, so Pass 4 replay, shrink, and explain were not run.
+
+### Client-plane `isolate_client`
+
+`scenario_rqlite_client.yaml` isolates a random member's client proxy with `blackhole` or `reset` and leaves Raft peer links up except for scheduled `heal_all`. Seeds 1–3, judged from Fuss `-json`:
+
+| Seed | Verdict | acks | `isolate_client` fires | modes | `fault_during_inflight` | `info_ops_observed` |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1 | `PASS` | 501 | 5 | blackhole 2, reset 3 | 1 | 1 |
+| 2 | `PASS` | 452 | 5 | blackhole 3, reset 2 | 1 | 1 |
+| 3 | `PASS` | 357 | 6 | blackhole 6, reset 0 | 1 | 1 |
+
+Every seed had `acks > 0` and `fault_action_fired_isolate_client` hits 1. Seed 3 drew only `mode: blackhole`. No seed returned a non-`PASS` verdict, so Pass 4 replay, shrink, and explain were not run.

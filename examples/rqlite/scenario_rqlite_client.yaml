@@ -1,0 +1,92 @@
+# rqlite v10.8.1: isolate_client on a random member. Peer Raft links stay
+# healthy. Client HTTP goes through client proxies. Reads use
+# RQLITE_READ_LEVEL=linearizable. Not run in CI.
+name: rqlite-client
+binary:
+  default: rqlited
+  extra: ["./examples/rqlite/rqlited"]
+topology:
+  nodes: 3
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  proxy_mode: per_node_owned
+  peers:
+    port_name: raft
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/rqlite/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "${node_proxy_addr_0},${node_proxy_addr_1},${node_proxy_addr_2}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/rqlite/ready.sh
+      - "${i}"
+      - "${client_port}"
+    contains: READY
+    timeout: 30s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 24s
+  interval: 3s
+  quiet_period: 6s
+  actions:
+    - type: isolate_client
+      target: random
+      mode: blackhole
+      weight: 1
+    - type: isolate_client
+      target: random
+      mode: reset
+      weight: 1
+    - type: heal_all
+      weight: 1
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 20
+  keyspace: 3
+  timeout: 3s
+  targets: "${client_addrs}"
+  exec:
+    put:
+      - /bin/sh
+      - examples/rqlite/kv-op.sh
+      - put
+      - "${target}"
+      - "${key}"
+      - "${value}"
+    get:
+      - env
+      - RQLITE_READ_LEVEL=linearizable
+      - /bin/sh
+      - examples/rqlite/kv-op.sh
+      - get
+      - "${target}"
+      - "${key}"
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - info_ops_observed: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: isolate_client
+      min_hits: 1

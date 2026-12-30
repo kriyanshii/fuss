@@ -3,10 +3,44 @@ package engine
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kriyanshii/fuss/history"
 	"github.com/kriyanshii/fuss/internal/crashfs"
 )
+
+func TestReadOnlyKVHistoryIsUnknown(t *testing.T) {
+	ops := []history.OpRecord{
+		{Process: 1, Op: history.OpGet, Key: "k", Status: history.StatusOK, CallNS: 1, ReturnNS: 2},
+		{Process: 2, Op: history.OpGet, Key: "k", Status: history.StatusOK, CallNS: 3, ReturnNS: 4},
+		{Process: 3, Op: history.OpGet, Key: "k", Status: history.StatusOK, CallNS: 5, ReturnNS: 6},
+		{Process: 4, Op: history.OpGet, Key: "k", Status: history.StatusOK, CallNS: 7, ReturnNS: 8},
+		{Process: 5, Op: history.OpGet, Key: "k", Status: history.StatusOK, CallNS: 9, ReturnNS: 10},
+	}
+	cr, _ := runCoreChecks(coreSpec{ops: ops, porcupine: true, porcupineTimeout: time.Second})
+	if cr.Verdict != "UNKNOWN" || cr.Reason != "no_acknowledged_writes" {
+		t.Fatalf("read-only KV: %+v", cr)
+	}
+
+	withWrite := []history.OpRecord{
+		{Process: 1, Op: history.OpPut, Key: "k", Value: "a", Status: history.StatusOK, CallNS: 0, ReturnNS: 1},
+		{Process: 2, Op: history.OpGet, Key: "k", Value: "a", Found: true, Status: history.StatusOK, CallNS: 3, ReturnNS: 4},
+	}
+	cr, _ = runCoreChecks(coreSpec{ops: withWrite, porcupine: true, porcupineTimeout: time.Second})
+	if cr.Verdict != "PASS" {
+		t.Fatalf("KV history with an acknowledged write: %+v", cr)
+	}
+
+	cr, _ = runCoreChecks(coreSpec{ops: ops, set: true})
+	if cr.Verdict != "FAIL" || cr.Reason != "no_acknowledged_writes" {
+		t.Fatalf("set mode still fails closed: %+v", cr)
+	}
+
+	cr, _ = runCoreChecks(coreSpec{ops: ops, porcupine: true, porcupineTimeout: time.Second, verifyAcks: true})
+	if cr.Verdict != "PASS" {
+		t.Fatalf("verify_acks owns the no-write verdict: %+v", cr)
+	}
+}
 
 func TestPowerCutZeroDropNodesCutFiresSometimes(t *testing.T) {
 	ops := []history.OpRecord{

@@ -635,10 +635,13 @@ func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
 	cancel()
 	ret := w.log.Now()
 	recVal := value
+	found := false
 	if op == history.OpGet {
 		recVal = got
 		if absent || status != history.StatusOK {
 			recVal = ""
+		} else {
+			found = true
 		}
 	}
 	if status == history.StatusOK {
@@ -656,6 +659,7 @@ func (w *opRunner) once(ctx context.Context, forcePut bool, pinTarget string) {
 		Op:       op,
 		Key:      key,
 		Value:    recVal,
+		Found:    found,
 		Target:   target,
 		CallNS:   call,
 		ReturnNS: ret,
@@ -1477,6 +1481,7 @@ func (y *YAMLAdapter) checkHistory(t *BaseTrial) CheckResult {
 		porcupine:        y.cfg.Check.Porcupine != nil,
 		porcupineTimeout: timeout,
 		set:              y.cfg.Check.Set != nil,
+		verifyAcks:       y.cfg.Check.VerifyAcks.enabled(),
 		eventually:       y.cfg.Check.Eventually,
 		htmlPath:         bundleRun.saveDir,
 		nemesis:          trialNemesisEvents(t),
@@ -1521,6 +1526,7 @@ func (y *YAMLAdapter) readBack(t *BaseTrial, log *history.Log, targets []string)
 				Op:       history.OpGet,
 				Key:      key,
 				Value:    val,
+				Found:    status == history.StatusOK && !absent,
 				Target:   target,
 				CallNS:   call,
 				ReturnNS: ret,
@@ -1531,7 +1537,7 @@ func (y *YAMLAdapter) readBack(t *BaseTrial, log *history.Log, targets []string)
 				rec.Error = detail
 			}
 			log.Append(rec)
-			obs = append(obs, history.Observation{Key: key, Value: val, Absent: absent, Status: status})
+			obs = append(obs, history.Observation{Key: key, Value: val, Absent: rec.Status == history.StatusOK && rec.IsAbsent(), Status: status})
 		}
 	}
 	return obs

@@ -834,10 +834,10 @@ func findBadRead(ops []history.OpRecord, key, readVal string, absent bool, ackRe
 			continue
 		}
 		if absent {
-			if op.Value != "" {
+			if !op.IsAbsent() {
 				continue
 			}
-		} else if op.Value != readVal {
+		} else if op.IsAbsent() || op.Value != readVal {
 			continue
 		}
 		if best == nil || op.ReturnNS >= best.ReturnNS {

@@ -24,6 +24,7 @@ type coreSpec struct {
 	porcupine        bool
 	porcupineTimeout time.Duration
 	set              bool
+	verifyAcks       bool
 	bank             *yamlBankCheck
 	bankFinalReads   []history.OpRecord
 	eventually       *yamlEventuallyCheck
@@ -102,6 +103,10 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 		verdict, reason = "UNKNOWN", "eventually_available"
 		problems = append(problems, fmt.Errorf("eventually_available: %s", evReason))
 	}
+	if verdict == "PASS" && !spec.set && !spec.verifyAcks && spec.bank == nil && kvHistoryWithoutAck(spec.ops) {
+		verdict, reason = "UNKNOWN", "no_acknowledged_writes"
+		problems = append(problems, fmt.Errorf("no acknowledged writes"))
+	}
 	if setKind == "fail" && verdict != "LOST WRITE" && setReason != "" {
 		problems = append(problems, fmt.Errorf("set: %s", setReason))
 	}
@@ -115,6 +120,19 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 		}
 	}
 	return CheckResult{Verdict: verdict, Reason: reason, Problems: problems, Evidence: evidence, Summary: summary}, html
+}
+
+// kvHistoryWithoutAck reports a KV history that completed at least one
+// put/get/cas/vcas and has no acknowledged write.
+func kvHistoryWithoutAck(ops []history.OpRecord) bool {
+	kv := false
+	for _, op := range ops {
+		switch op.Op {
+		case history.OpPut, history.OpGet, history.OpCas, history.OpVCas:
+			kv = true
+		}
+	}
+	return kv && len(history.LatestOK(ops)) == 0
 }
 
 func checkBankHistory(spec coreSpec) CheckResult {
@@ -897,6 +915,7 @@ func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.O
 		porcupine:        p.Porcupine != nil,
 		porcupineTimeout: timeout,
 		set:              p.Set != nil,
+		verifyAcks:       p.VerifyAcks.enabled(),
 		bank:             bank,
 		bankFinalReads:   finalReads,
 		eventually:       p.Eventually,

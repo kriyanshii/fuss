@@ -1,6 +1,7 @@
 package history
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -214,6 +215,69 @@ func TestCheckSetInfoPutAfterAck(t *testing.T) {
 	}
 }
 
+func TestPorcupineFoundEmptyValue(t *testing.T) {
+	found := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "k", Value: "", CallNS: 1, ReturnNS: 2, Status: StatusOK},
+		{Process: 2, Op: OpGet, Key: "k", Value: "", Found: true, CallNS: 3, ReturnNS: 4, Status: StatusOK},
+	}
+	if got := CheckPorcupine(found, time.Second); got.Kind != PorcupinePass {
+		t.Fatalf("found empty value: %s", got.Kind)
+	}
+
+	missing := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "k", Value: "", CallNS: 1, ReturnNS: 2, Status: StatusOK},
+		{Process: 2, Op: OpGet, Key: "k", Value: "", CallNS: 3, ReturnNS: 4, Status: StatusOK},
+	}
+	if got := CheckPorcupine(missing, time.Second); got.Kind != PorcupineIllegal {
+		t.Fatalf("missing after empty write: %s", got.Kind)
+	}
+
+	lost := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "k", Value: "v", CallNS: 1, ReturnNS: 2, Status: StatusOK},
+		{Process: 2, Op: OpGet, Key: "k", Value: "", CallNS: 3, ReturnNS: 4, Status: StatusOK},
+	}
+	if got := CheckPorcupine(lost, time.Second); got.Kind != PorcupineIllegal {
+		t.Fatalf("missing after acknowledged write: %s", got.Kind)
+	}
+}
+
+func TestOpRecordLegacyFoundJSON(t *testing.T) {
+	legacyMissing := []byte(`{"process":2,"op":"get","key":"k","value":"","call_ns":3,"return_ns":4,"status":"ok"}`)
+	var missing OpRecord
+	if err := json.Unmarshal(legacyMissing, &missing); err != nil {
+		t.Fatal(err)
+	}
+	if missing.Found || !missing.IsAbsent() {
+		t.Fatalf("legacy missing get: %+v", missing)
+	}
+
+	legacyFound := []byte(`{"process":2,"op":"get","key":"k","value":"v","call_ns":3,"return_ns":4,"status":"ok"}`)
+	var found OpRecord
+	if err := json.Unmarshal(legacyFound, &found); err != nil {
+		t.Fatal(err)
+	}
+	if found.Found || found.IsAbsent() || found.Value != "v" {
+		t.Fatalf("legacy found get: %+v", found)
+	}
+
+	explicit := []byte(`{"process":2,"op":"get","key":"k","value":"","found":true,"call_ns":3,"return_ns":4,"status":"ok"}`)
+	var empty OpRecord
+	if err := json.Unmarshal(explicit, &empty); err != nil {
+		t.Fatal(err)
+	}
+	if !empty.Found || empty.IsAbsent() || empty.Value != "" {
+		t.Fatalf("explicit found empty get: %+v", empty)
+	}
+
+	ops, err := ReadJSONL(strings.NewReader(string(legacyMissing) + "\n" + string(explicit) + "\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ops) != 2 || !ops[0].IsAbsent() || ops[1].IsAbsent() || !ops[1].Found {
+		t.Fatalf("jsonl decode: %+v", ops)
+	}
+}
+
 func TestCheckPorcupineInfoOnlyIsEmpty(t *testing.T) {
 	ops := []OpRecord{
 		{Process: 1, Op: OpPut, Key: "k", Value: "v1", CallNS: 1, ReturnNS: 2, Status: StatusInfo},
@@ -334,15 +398,27 @@ func TestExpandPorcupineValueSupportPruning(t *testing.T) {
 		}
 	})
 
-	t.Run("keeps empty-string StatusInfo put when GET observes empty/absent", func(t *testing.T) {
+	t.Run("keeps empty-string StatusInfo put when GET observes empty", func(t *testing.T) {
+		ops := []OpRecord{
+			{Key: "k1", Op: OpPut, Value: "v1", Status: StatusOK, CallNS: 10, ReturnNS: 20},
+			{Key: "k1", Op: OpPut, Value: "", Status: StatusInfo, CallNS: 25, ReturnNS: 30},
+			{Key: "k1", Op: OpGet, Value: "", Found: true, Status: StatusOK, CallNS: 40, ReturnNS: 50},
+		}
+		expanded, _ := expandPorcupine(ops, false)
+		if len(expanded) != 3 {
+			t.Fatalf("got %d ops, want 3 (empty StatusInfo PUT must be kept when GET sees empty)", len(expanded))
+		}
+	})
+
+	t.Run("prunes empty-string StatusInfo put when GET is absent", func(t *testing.T) {
 		ops := []OpRecord{
 			{Key: "k1", Op: OpPut, Value: "v1", Status: StatusOK, CallNS: 10, ReturnNS: 20},
 			{Key: "k1", Op: OpPut, Value: "", Status: StatusInfo, CallNS: 25, ReturnNS: 30},
 			{Key: "k1", Op: OpGet, Value: "", Status: StatusOK, CallNS: 40, ReturnNS: 50},
 		}
 		expanded, _ := expandPorcupine(ops, false)
-		if len(expanded) != 3 {
-			t.Fatalf("got %d ops, want 3 (empty StatusInfo PUT must be kept when GET sees empty)", len(expanded))
+		if len(expanded) != 2 {
+			t.Fatalf("got %d ops, want 2 (absent GET must not observe empty)", len(expanded))
 		}
 	})
 

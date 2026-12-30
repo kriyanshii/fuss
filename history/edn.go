@@ -109,7 +109,7 @@ func ednOpValue(op OpRecord, invoke bool) string {
 		if invoke || op.Status != StatusOK {
 			return ednString(op.Key)
 		}
-		if op.Value == "" {
+		if op.IsAbsent() {
 			return "[" + ednString(op.Key) + " nil]"
 		}
 		return "[" + ednString(op.Key) + " " + ednString(op.Value) + "]"

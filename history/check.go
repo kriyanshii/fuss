@@ -200,7 +200,7 @@ func expandPorcupine(ops []OpRecord, versioned bool) ([]porcupine.Operation, []t
 		if op.Op == OpCas || op.Op == OpVCas {
 			hasCAS[op.Key] = true
 		}
-		if op.Status == StatusOK && op.Op == OpGet {
+		if op.Status == StatusOK && op.Op == OpGet && !op.IsAbsent() {
 			vals := observedGetVals[op.Key]
 			if vals == nil {
 				vals = make(map[string]struct{})
@@ -234,7 +234,7 @@ func expandPorcupine(ops []OpRecord, versioned bool) ([]porcupine.Operation, []t
 		if ret < op.CallNS {
 			ret = op.CallNS
 		}
-		absent := op.Op == OpGet && op.Status == StatusOK && op.Value == ""
+		absent := op.Op == OpGet && op.Status == StatusOK && op.IsAbsent()
 		val := op.Value
 		if absent {
 			val = ""

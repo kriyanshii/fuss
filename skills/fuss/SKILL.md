@@ -174,7 +174,9 @@ Compare the results with your prediction and say plainly if it was wrong.
   still the `-json` `verdict` field. Explain does not replace it. To shorten
   that bundle's nemesis schedule, run `fuss shrink <bundle-dir>`. To sweep
   templates, shrink the first failure, and replay it, run
-  `fuss explore <scenario.yaml>`. Explore templates include `disk_error_enospc`
+  `fuss explore <scenario.yaml>`. `fuss faults --config <scenario.yaml>`
+  lists which registered faults that scenario can run, and
+  `fuss matrix examples` shows per-repo coverage. Explore templates include `disk_error_enospc`
   when crashfs and 3+ replicas are present, and `kill_corrupt_bitflip` /
   `kill_corrupt_truncate` when `--corrupt-glob` is set. Field names are in
   `skills/fuss/CONFIG.md`.

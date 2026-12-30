@@ -27,7 +27,7 @@ func formatReproStatus(hits, attempts int, rate string) string {
 
 // replayBundleRepeated runs the saved schedule repeat times. Controls run
 // once before the attempts. The input bundle is only read.
-func replayBundleRepeated(adapter *YAMLAdapter, b *replayBundle, targetFlag string, repeat int, strict bool) int {
+func replayBundleRepeated(adapter *YAMLAdapter, b *replayBundle, targetFlag string, repeat int, strict bool, minMatches int) int {
 	if err := adapter.checkCrashFSSupport(); err != nil {
 		fmt.Fprintln(os.Stderr, "fuss:", err)
 		return exitSetup
@@ -123,6 +123,7 @@ func replayBundleRepeated(adapter *YAMLAdapter, b *replayBundle, targetFlag stri
 		}
 
 		trust := classifyReplayTrust(b, trials, bundleRun.pinNode)
+		trust.MinMatches = minMatches
 		rate := reproRate(trust.Matched, repeat)
 		summary := map[string]any{
 			"type":             "summary",
@@ -165,7 +166,7 @@ func replayBundleRepeated(adapter *YAMLAdapter, b *replayBundle, targetFlag stri
 		noteStepReplay(b.Verdict, replayed, matched)
 		noteStepRepro(trust.Matched, repeat, rate)
 
-		code := replayTrustExit(trust)
+		code := replayTrustExit(trust, minMatches)
 		mismatch := fmt.Sprintf("reproduced %s", rate)
 		if code == exitPass {
 			mismatch = ""

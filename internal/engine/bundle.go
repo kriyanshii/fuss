@@ -764,7 +764,10 @@ func loadReplayBundle(dir string) (*replayBundle, error) {
 // still matches when that index was the leader.
 func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
 	if want.Minimized || got.HasNemesis {
-		if got.Verdict != want.Verdict || got.CheckReason != want.CheckReason {
+		if got.Verdict != want.Verdict {
+			return fmt.Errorf("verdict %s (%s), bundle %s (%s)", got.Verdict, got.CheckReason, want.Verdict, want.CheckReason)
+		}
+		if reasonChecked(want) && got.CheckReason != want.CheckReason {
 			return fmt.Errorf("verdict %s (%s), bundle %s (%s)", got.Verdict, got.CheckReason, want.Verdict, want.CheckReason)
 		}
 		if labelChecked(want) && got.Label != want.Label {
@@ -822,7 +825,8 @@ func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
 		if want.Verdict == "PASS" && got.Read.Missing {
 			problems = append(problems, "read showed the value missing")
 		}
-	} else if want.Verdict != "PASS" && got.CheckReason != want.CheckReason {
+	}
+	if reasonChecked(want) && got.CheckReason != want.CheckReason {
 		problems = append(problems, fmt.Sprintf("reason %s, bundle %s", got.CheckReason, want.CheckReason))
 	}
 	if labelChecked(want) && got.Label != want.Label {
@@ -962,7 +966,7 @@ func validateBundleHistory(dir string) error {
 	return nil
 }
 
-func replaySavedBundle(dir, targetFlag string, json bool, repeat int, strict bool) int {
+func replaySavedBundle(dir, targetFlag string, json bool, repeat int, strict bool, minMatches int) int {
 	b, err := openReplayBundle(dir)
 	if err != nil {
 		fatal(err)
@@ -985,16 +989,17 @@ func replaySavedBundle(dir, targetFlag string, json bool, repeat int, strict boo
 	bundleRun.got = nil
 	bundleRun.pinNode = adapter.isolatePinsNode()
 	if repeat > 1 {
-		return replayBundleRepeated(adapter, b, targetFlag, repeat, strict)
+		return replayBundleRepeated(adapter, b, targetFlag, repeat, strict, minMatches)
 	}
 	code := runAdapter(adapter, targetFlag, b.Seed, 1, !b.NoKill, "")
 	if bundleRun.got == nil {
 		return code
 	}
 	trust := classifyReplayTrust(b, []replayFacts{*bundleRun.got}, bundleRun.pinNode)
+	trust.MinMatches = minMatches
 	reportReplayTrust(trust)
 	if code == exitSetup || code == exitControlBroken {
 		return code
 	}
-	return replayTrustExit(trust)
+	return replayTrustExit(trust, minMatches)
 }

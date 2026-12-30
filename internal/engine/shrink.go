@@ -30,6 +30,8 @@ type shrinkObservation struct {
 	facts         replayFacts
 	dir           string
 	unmountFailed bool
+	matches       int
+	attempts      int
 }
 
 type shrinkReport struct {
@@ -43,6 +45,8 @@ type shrinkReport struct {
 	reproHits     int
 	reproAttempts int
 	reproRate     string
+	reproMatches  int
+	shrinkTries   int
 }
 
 // shrinkCall is one sequential replay of a candidate schedule.
@@ -70,6 +74,9 @@ type shrinkInput struct {
 	targetName   string
 	seed         int64
 	verdict      string
+	reason       string
+	label        string
+	minMatches   int
 	faults       []NemesisEvent
 	noKill       bool
 	// maxSteps caps candidate replays. 0 means no cap. A hit keeps the
@@ -157,9 +164,12 @@ func canonicalPath(path string) string {
 	}
 }
 
-func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json bool, repeat int) int {
+func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json bool, repeat, minMatches int) int {
 	if attempts < 1 {
 		fatal(fmt.Errorf("-shrink-attempts must be at least 1"))
+	}
+	if _, err := requiredShrinkMatches(minMatches, attempts); err != nil {
+		fatal(fmt.Errorf("min-matches %s", err))
 	}
 	if repeat < 1 {
 		repeat = attempts
@@ -215,6 +225,9 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json
 		targetName:   b.Target.Name,
 		seed:         b.Seed,
 		verdict:      b.Verdict,
+		reason:       b.CheckReason,
+		label:        b.Label,
+		minMatches:   minMatches,
 		faults:       shrinkableFaults(events),
 		noKill:       b.NoKill,
 		maxSteps:     maxSteps,
@@ -225,11 +238,7 @@ func shrinkSavedBundle(dir, out, targetFlag string, attempts, maxSteps int, json
 	return withShrinkSignals(func(ctx context.Context) int {
 		in.ctx = ctx
 		rep, err := executeShrink(in, attempts, func(events []NemesisEvent, call shrinkCall) (string, shrinkObservation, error) {
-			verdict, obs, err := adapter.runShrinkTrial(ctx, call.Seed, bin, !b.NoKill, events)
-			if b.CheckReason != "" && obs.facts.CheckReason != b.CheckReason {
-				verdict = ""
-			}
-			return verdict, obs, err
+			return adapter.runShrinkTrial(ctx, call.Seed, bin, !b.NoKill, events)
 		})
 		if err != nil {
 			if ctx.Err() == nil {
@@ -276,17 +285,17 @@ func verifyShrinkRepro(ctx context.Context, adapter *YAMLAdapter, bin string, b 
 		if err != nil {
 			return hits, err
 		}
-		if b.CheckReason != "" && obs.facts.CheckReason != b.CheckReason {
-			verdict = ""
+		if obs.facts.Verdict == "" {
+			obs.facts.Verdict = verdict
 		}
-		if verdict == b.Verdict {
+		if shrinkSignatureMatched(b.Verdict, b.CheckReason, b.Label, obs.facts) {
 			hits++
 		}
 	}
 	return hits, nil
 }
 
-func autoShrinkTrial(ctx context.Context, y *YAMLAdapter, bin string, seed int64, result *adapterTrialResult, attempts int, doKill bool) (map[string]any, error) {
+func autoShrinkTrial(ctx context.Context, y *YAMLAdapter, bin string, seed int64, result *adapterTrialResult, attempts, minMatches int, doKill bool) (map[string]any, error) {
 	out := filepath.Join(result.dir, "minimized")
 	in := shrinkInput{
 		out:          out,
@@ -295,16 +304,15 @@ func autoShrinkTrial(ctx context.Context, y *YAMLAdapter, bin string, seed int64
 		targetName:   y.Name(),
 		seed:         seed,
 		verdict:      result.verdict,
+		reason:       result.reason,
+		label:        result.phase,
+		minMatches:   minMatches,
 		faults:       shrinkableFaults(result.nemesis),
 		noKill:       !doKill,
 		ctx:          ctx,
 	}
 	rep, err := executeShrink(in, attempts, func(events []NemesisEvent, call shrinkCall) (string, shrinkObservation, error) {
-		verdict, obs, err := y.runShrinkTrial(ctx, call.Seed, bin, doKill, events)
-		if obs.facts.CheckReason != result.reason {
-			verdict = ""
-		}
-		return verdict, obs, err
+		return y.runShrinkTrial(ctx, call.Seed, bin, doKill, events)
 	})
 	if err != nil {
 		return nil, err
@@ -328,8 +336,10 @@ func (y *YAMLAdapter) runShrinkTrial(ctx context.Context, seed int64, bin string
 	if err != nil {
 		return "", shrinkObservation{}, err
 	}
+	facts := collectReplayFacts(result, bin)
+	facts.NoKill = !doKill
 	return result.verdict, shrinkObservation{
-		facts:         collectReplayFacts(result, bin),
+		facts:         facts,
 		dir:           result.dir,
 		unmountFailed: result.unmountFailed,
 	}, nil
@@ -343,7 +353,8 @@ func executeShrink(in shrinkInput, attempts int, run shrinkRunner) (shrinkReport
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	kept, obs, trials, capped, err := shrinkEvents(in.faults, in.seed, attempts, in.maxSteps, in.verdict, ctx, run)
+	in.ctx = ctx
+	kept, obs, trials, capped, err := shrinkEventsInput(in, attempts, run)
 	defer dropShrinkDir(obs)
 	if err != nil {
 		return shrinkReport{}, err
@@ -354,6 +365,9 @@ func executeShrink(in shrinkInput, attempts int, run shrinkRunner) (shrinkReport
 		obs.facts.FailureSummary = obs.facts.Verdict + "\n"
 	}
 	if err := writeReplayBundle(in.out, in.scenarioPath, in.binaryPath, in.targetName, in.seed, obs.facts); err != nil {
+		return shrinkReport{}, err
+	}
+	if err := annotateBundleRepro(in.out, obs.matches, obs.attempts); err != nil {
 		return shrinkReport{}, err
 	}
 	if obs.dir != "" {
@@ -369,10 +383,17 @@ func executeShrink(in shrinkInput, attempts int, run shrinkRunner) (shrinkReport
 		capped:        capped,
 		kept:          kept,
 		out:           in.out,
+		reproMatches:  obs.matches,
+		shrinkTries:   obs.attempts,
 	}, nil
 }
 
-func shrinkEvents(faults []NemesisEvent, seed int64, attempts, maxSteps int, verdict string, ctx context.Context, run shrinkRunner) ([]NemesisEvent, shrinkObservation, int, bool, error) {
+func shrinkEventsInput(in shrinkInput, attempts int, run shrinkRunner) ([]NemesisEvent, shrinkObservation, int, bool, error) {
+	faults := in.faults
+	seed := in.seed
+	maxSteps := in.maxSteps
+	ctx := in.ctx
+	verdict := in.verdict
 	var steps int
 	limited := func(events []NemesisEvent, call shrinkCall) (string, shrinkObservation, error) {
 		if maxSteps > 0 && steps >= maxSteps {
@@ -381,7 +402,7 @@ func shrinkEvents(faults []NemesisEvent, seed int64, attempts, maxSteps int, ver
 		steps++
 		return run(events, call)
 	}
-	ok, best, trials, err := shrinkTry(faults, seed, attempts, verdict, ctx, limited)
+	ok, best, trials, err := shrinkTry(faults, seed, attempts, in, ctx, limited)
 	if err != nil {
 		dropShrinkDir(best)
 		if errors.Is(err, errShrinkStepCap) {
@@ -403,7 +424,7 @@ func shrinkEvents(faults []NemesisEvent, seed int64, attempts, maxSteps int, ver
 		chunks := splitUnits(current, parts)
 		accepted := false
 		for i := range chunks {
-			ok, got, n, err := shrinkTry(flattenUnits(concatUnits(chunks, i)), seed, attempts, verdict, ctx, limited)
+			ok, got, n, err := shrinkTry(flattenUnits(concatUnits(chunks, i)), seed, attempts, in, ctx, limited)
 			trials += n
 			if errors.Is(err, errShrinkStepCap) {
 				dropShrinkDir(got)
@@ -436,7 +457,7 @@ func shrinkEvents(faults []NemesisEvent, seed int64, attempts, maxSteps int, ver
 		gran *= 2
 	}
 	if len(current) == 1 {
-		ok, got, n, err := shrinkTry(nil, seed, attempts, verdict, ctx, limited)
+		ok, got, n, err := shrinkTry(nil, seed, attempts, in, ctx, limited)
 		trials += n
 		if errors.Is(err, errShrinkStepCap) {
 			dropShrinkDir(got)
@@ -463,22 +484,27 @@ func shrinkEvents(faults []NemesisEvent, seed int64, attempts, maxSteps int, ver
 // is not the reproduction that is kept.
 //
 // Stopping rules, in order:
-//   - matching verdict: return immediately
-//   - PASS or any other verdict: try the next attempt
+//   - divergent non-PASS signature: reject immediately
+//   - PASS miss: continue unless the required match count is unreachable
+//   - required matches reached: accept
 //   - runner error: abort, do not start another attempt
 //   - canceled context: abort before the next attempt
-func shrinkTry(events []NemesisEvent, seed int64, attempts int, verdict string, ctx context.Context, run shrinkRunner) (bool, shrinkObservation, int, error) {
-	var last shrinkObservation
+func shrinkTry(events []NemesisEvent, seed int64, attempts int, in shrinkInput, ctx context.Context, run shrinkRunner) (bool, shrinkObservation, int, error) {
+	need, err := requiredShrinkMatches(in.minMatches, attempts)
+	if err != nil {
+		return false, shrinkObservation{}, 0, err
+	}
+	var kept shrinkObservation
 	ran := 0
+	matches := 0
 	for attempt := 1; attempt <= attempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return false, last, ran, err
+			dropShrinkDir(kept)
+			return false, shrinkObservation{}, ran, err
 		}
-		// The previous miss is finished. Remove it before the next replay.
-		dropShrinkDir(last)
-		last = shrinkObservation{}
 		dir, err := os.MkdirTemp("", "fuss-shrink-attempt-")
 		if err != nil {
+			dropShrinkDir(kept)
 			return false, shrinkObservation{}, ran, err
 		}
 		got, obs, err := run(append([]NemesisEvent(nil), events...), shrinkCall{
@@ -490,24 +516,48 @@ func shrinkTry(events []NemesisEvent, seed int64, attempts int, verdict string, 
 		obs = adoptAttemptDir(dir, obs)
 		if errors.Is(err, errShrinkStepCap) {
 			dropShrinkDir(obs)
+			dropShrinkDir(kept)
 			return false, shrinkObservation{}, ran, err
 		}
 		ran++
 		if err != nil {
 			dropShrinkDir(obs)
+			dropShrinkDir(kept)
 			return false, shrinkObservation{}, ran, err
 		}
-		if got == verdict {
+		if obs.facts.Verdict == "" {
+			obs.facts.Verdict = got
+		}
+		if shrinkSignatureDiverged(in.verdict, in.reason, in.label, obs.facts) {
+			dropShrinkDir(obs)
+			dropShrinkDir(kept)
+			return false, shrinkObservation{}, ran, nil
+		}
+		if shrinkSignatureMatched(in.verdict, in.reason, in.label, obs.facts) {
+			matches++
 			fmt.Fprintf(os.Stderr, "fuss: reproduced on attempt %d/%d\n", attempt, attempts)
-			return true, obs, ran, nil
+			dropShrinkDir(kept)
+			kept = obs
+		} else {
+			dropShrinkDir(obs)
 		}
 		if err := ctx.Err(); err != nil {
-			dropShrinkDir(obs)
+			dropShrinkDir(kept)
 			return false, shrinkObservation{}, ran, err
 		}
-		last = obs
+		remaining := attempts - attempt
+		if matches+remaining < need {
+			dropShrinkDir(kept)
+			return false, shrinkObservation{}, ran, nil
+		}
 	}
-	return false, last, ran, nil
+	if matches < need {
+		dropShrinkDir(kept)
+		return false, shrinkObservation{}, ran, nil
+	}
+	kept.matches = matches
+	kept.attempts = attempts
+	return true, kept, ran, nil
 }
 
 // adoptAttemptDir keeps dir when the runner did not choose its own trial
@@ -659,6 +709,9 @@ func printShrinkReport(rep shrinkReport) {
 		say("  %s\n", lines[i])
 	}
 	say("wrote %s\n", rep.out)
+	if rep.shrinkTries > 0 {
+		say("repro_matches=%d repro_attempts=%d\n", rep.reproMatches, rep.shrinkTries)
+	}
 	if rep.reproAttempts > 0 {
 		say("reproduced %s\n", rep.reproRate)
 	}
@@ -676,10 +729,15 @@ func printShrinkReport(rep shrinkReport) {
 		"out":            rep.out,
 		"events":         lines,
 	}
+	if rep.shrinkTries > 0 {
+		rec["repro_matches"] = rep.reproMatches
+	}
 	if rep.reproAttempts > 0 {
 		rec["repro_hits"] = rep.reproHits
 		rec["repro_attempts"] = rep.reproAttempts
 		rec["repro_rate"] = rep.reproRate
+	} else if rep.shrinkTries > 0 {
+		rec["repro_attempts"] = rep.shrinkTries
 	}
 	emit(rec)
 }

@@ -72,6 +72,7 @@ func replayBundleRepeated(adapter *YAMLAdapter, b *replayBundle, targetFlag stri
 		inconclusiveOnly := true
 		var lastFacts, matchFacts *replayFacts
 		var lastTrial, matchTrial junitTrial
+		trials := make([]replayFacts, 0, repeat)
 		for attempt := 1; attempt <= repeat; attempt++ {
 			if ctx.Err() != nil {
 				return exitFail
@@ -112,6 +113,7 @@ func replayBundleRepeated(adapter *YAMLAdapter, b *replayBundle, targetFlag stri
 			copied := facts
 			lastFacts = &copied
 			lastTrial = trial
+			trials = append(trials, facts)
 			if replayMatches(b, facts, bundleRun.pinNode) == nil {
 				hits++
 				matched := facts
@@ -120,8 +122,9 @@ func replayBundleRepeated(adapter *YAMLAdapter, b *replayBundle, targetFlag stri
 			}
 		}
 
-		rate := reproRate(hits, repeat)
-		emit(map[string]any{
+		trust := classifyReplayTrust(b, trials, bundleRun.pinNode)
+		rate := reproRate(trust.Matched, repeat)
+		summary := map[string]any{
 			"type":             "summary",
 			"mode":             adapter.Name(),
 			"seeds":            repeat,
@@ -130,11 +133,15 @@ func replayBundleRepeated(adapter *YAMLAdapter, b *replayBundle, targetFlag stri
 			"correctness_fail": correctness,
 			"inconclusive":     inconclusive,
 			"acks":             acks,
-			"repro_hits":       hits,
+			"repro_hits":       trust.Matched,
 			"repro_attempts":   repeat,
 			"repro_rate":       rate,
 			"repro_verdicts":   counts,
-		})
+		}
+		for k, v := range replayTrustJSON(trust) {
+			summary[k] = v
+		}
+		emit(summary)
 
 		reportFacts := lastFacts
 		reportTrial := lastTrial
@@ -147,24 +154,26 @@ func replayBundleRepeated(adapter *YAMLAdapter, b *replayBundle, targetFlag stri
 			report = os.Stderr
 		}
 		printReplayReport(report, b, reportFacts, bundleRun.pinNode)
-		writeReproReport(report, hits, repeat, b.Verdict, counts)
+		writeReproReport(report, trust.Matched, repeat, b.Verdict, counts)
+		writeReplayTrust(report, trust)
 
-		matched := hits >= 1
+		matched := trust.Matched >= 1 && !trust.Diverged
 		replayed := ""
 		if reportFacts != nil {
 			replayed = reportFacts.Verdict
 		}
 		noteStepReplay(b.Verdict, replayed, matched)
-		noteStepRepro(hits, repeat, rate)
+		noteStepRepro(trust.Matched, repeat, rate)
 
-		code := exitFail
+		code := replayTrustExit(trust)
 		mismatch := fmt.Sprintf("reproduced %s", rate)
-		switch {
-		case matched:
-			code = exitPass
+		if code == exitPass {
 			mismatch = ""
-		case strict && inconclusiveOnly && repeat > 0:
+		} else if strict && inconclusiveOnly && repeat > 0 && !trust.Diverged {
 			code = exitInconclusive
+		}
+		if trust.Outcome == replayOutcomeDiverged {
+			mismatch = replayOutcomeDiverged
 		}
 		return finishJUnit(code, adapter.Name(), adapter.path, b.Seed, repeat, []junitTrial{reportTrial}, nil, mismatch)
 	})

@@ -67,20 +67,30 @@ that teaches.
 
 - A seed must replay to the same state, not just the same verdict.
 - Each trial gets a label for where the fault landed, read from outside after
-  the fault. If replays of one seed get different labels, the seed has
-  diverged, even if every verdict matches.
-- A diverged seed is reported as REPLAY DIVERGED. It is not a pass and not a
-  fail.
+  the fault. Replay compares the saved `(verdict, reason, label)` tuple.
+  If a loaded bundle has an empty label, compare `(verdict, reason)` only.
+- A replay trial matches when that tuple matches. A trial that returns `PASS`
+  is a miss. Any other non-matching trial, including `UNKNOWN`, is diverged.
+- `-replay-bundle` reports `REPRODUCED` when every trial matches, `INTERMITTENT`
+  when at least one trial matches and every miss is `PASS`, `NOT_REPRODUCED`
+  when every trial is `PASS`, and `REPLAY DIVERGED` when any trial diverges.
+  `REPLAY DIVERGED` is not a pass and not a fail. It exits non-zero.
 
 ## 7. Judging
 
-- A bug is a broken written promise that replays from its seed 10 times out
-  of 10.
-- A failure that replays fewer than 10 times out of 10 is "unknown". Improve
-  the trigger until it replays, or drop it. Do not report it as a bug.
+A finding is judged from 10 `-replay-bundle -repeat 10` trials of one seed,
+plus 0-fault controls that pass 10/10.
+
+- **Tier 1 — Deterministic (`10/10`).** All 10 trials match the original
+  `(verdict, reason, label)`, with 0 `REPLAY DIVERGED` trials.
+- **Tier 2 — Timing-sensitive (`5/10` to `9/10`).** At least 5 trials match
+  the original tuple, every miss is a clean `PASS`, and there are 0
+  `REPLAY DIVERGED` trials. Label the finding timing-sensitive and quote the
+  exact `M/10` ratio. Example: 7/10 matching, 3/10 `PASS`, 0 diverged.
+- **Rejected / unconfirmed.** Fewer than 5 matches, or any `REPLAY DIVERGED`
+  outcome. Do not file upstream and do not list the finding in the Trophy Case.
 - A clean replay with no broken promise is not a bug, however odd it looks.
-- The 10 of 10 bar is about replay: one seed reaches the same state 10 times.
-  Whether a finding holds across different faults is a separate claim, made
+- Whether a finding holds across different faults is a separate claim, made
   by a separate run, such as a sweep of seeded offsets.
 
 ### Worked example: Dagu human-task completion
@@ -98,17 +108,17 @@ that teaches.
   interface. A queue control checks that Fuss can see a queue item before any
   seed runs. The check was not shown to catch a deliberately broken Dagu, so
   this example does not fully meet section 4.
-- **First trigger: unknown.** Killing `complete` at a fixed delay gave
+- **First trigger: rejected.** Killing `complete` at a fixed delay gave
   STRANDED in 3 of 10 replays for seed 1 and 1 of 10 for seed 2. The kill was
   sent at almost the same time every replay, but Dagu's own writes took a
-  different time each run. Under this rule that is "unknown", not a bug.
+  different time each run. Under this rule that is below the 5/10 Tier 2 bar.
 - **Better trigger: bug.** Killing `complete` the moment its status file shows
   Queued gave STRANDED 10 of 10 for seed 1 and 10 of 10 for seed 2. That meets
   the replay bar. With no offset the seed picks nothing, so the two seeds ran
   the same attack; that says nothing about other faults, which is what the
   sweep is for.
 - **Sweep.** With seeded offsets of 0 to 30ms, 5 of 20 seeds diverged, all
-  near the window's edges. Those seeds are "unknown" on their own. Every kill
+  near the window's edges. Those seeds are unconfirmed on their own. Every kill
   that landed before the queue item was STRANDED, 33 of 33.
 
 ## 8. Reporting

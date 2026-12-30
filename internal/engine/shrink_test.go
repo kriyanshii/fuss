@@ -1089,6 +1089,8 @@ workload:
 
 type shrinkScriptResult struct {
 	verdict string
+	reason  string
+	label   string
 	err     error
 }
 
@@ -1133,7 +1135,7 @@ func (s *shrinkScript) run(events []NemesisEvent, call shrinkCall) (string, shri
 	}
 	nem := append([]NemesisEvent(nil), events...)
 	return res.verdict, shrinkObservation{
-		facts: replayFacts{Verdict: res.verdict, HasNemesis: true, Nemesis: nem},
+		facts: replayFacts{Verdict: res.verdict, CheckReason: res.reason, Label: res.label, HasNemesis: true, Nemesis: nem},
 	}, nil
 }
 
@@ -1178,7 +1180,7 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 	const seed int64 = 42
 
 	t.Run("default flag is 3", func(t *testing.T) {
-		fs, _, attempts, _, _, _ := newShrinkCommandFlags()
+		fs, _, attempts, _, _, _, _ := newShrinkCommandFlags()
 		if err := fs.Parse([]string{}); err != nil {
 			t.Fatal(err)
 		}
@@ -1189,7 +1191,7 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 
 	t.Run("default repro keeps original schedule", func(t *testing.T) {
 		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
-		script := &shrinkScript{t: t, seed: seed, results: verdicts("PASS", "PASS", "NONLINEARIZABLE", "PASS", "PASS", "PASS")}
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "NONLINEARIZABLE", "NONLINEARIZABLE", "PASS", "PASS", "PASS")}
 		oldJSON := jsonOut
 		jsonOut = false
 		t.Cleanup(func() { jsonOut = oldJSON })
@@ -1202,16 +1204,16 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 			}
 			return shrinkResultCode(err)
 		})
-		if shrinkResultCode(err) != exitPass || len(script.calls) != 6 {
+		if shrinkResultCode(err) != exitPass || len(script.calls) != 4 {
 			t.Fatalf("exit %d calls %d err %v\nstdout:\n%s\nstderr:\n%s", shrinkResultCode(err), len(script.calls), err, stdout, stderr)
 		}
-		if rep.after != 1 || len(rep.kept) != 1 || rep.kept[0].Action != "isolate_node" || rep.attemptsLimit != 3 || rep.trials != 6 {
+		if rep.after != 1 || len(rep.kept) != 1 || rep.kept[0].Action != "isolate_node" || rep.attemptsLimit != 3 || rep.trials != 4 {
 			t.Fatalf("report %+v", rep)
 		}
 		if _, statErr := os.Stat(in.out); statErr != nil {
 			t.Fatalf("output bundle: %v", statErr)
 		}
-		if !strings.Contains(stderr, "reproduced on attempt 3/3") || !strings.Contains(stdout, "attempts_limit=3 trials_run=6") {
+		if !strings.Contains(stderr, "reproduced on attempt 3/3") || !strings.Contains(stdout, "attempts_limit=3 trials_run=4") {
 			t.Fatalf("stdout:\n%s\nstderr:\n%s", stdout, stderr)
 		}
 		for _, call := range script.calls {
@@ -1223,9 +1225,9 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 
 	t.Run("baseline short-circuit", func(t *testing.T) {
 		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", nil)
-		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "PASS")}
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "NONLINEARIZABLE", "NONLINEARIZABLE")}
 		_, err := executeShrink(in, 3, script.run)
-		if shrinkResultCode(err) != exitPass || len(script.calls) != 1 {
+		if shrinkResultCode(err) != exitPass || len(script.calls) != 3 {
 			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
 		}
 	})
@@ -1234,7 +1236,7 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
 		script := &shrinkScript{t: t, seed: seed, results: verdicts("PASS", "PASS", "PASS")}
 		_, err := executeShrink(in, 3, script.run)
-		if shrinkResultCode(err) != exitFail || len(script.calls) != 3 || !errors.Is(err, errShrinkNoRepro) {
+		if shrinkResultCode(err) != exitFail || len(script.calls) != 1 || !errors.Is(err, errShrinkNoRepro) {
 			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
 		}
 		if _, statErr := os.Stat(in.out); !os.IsNotExist(statErr) {
@@ -1256,9 +1258,9 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 
 	t.Run("candidate flake rescue", func(t *testing.T) {
 		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
-		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "PASS", "NONLINEARIZABLE")}
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "NONLINEARIZABLE", "NONLINEARIZABLE", "NONLINEARIZABLE", "NONLINEARIZABLE", "NONLINEARIZABLE")}
 		rep, err := executeShrink(in, 3, script.run)
-		if shrinkResultCode(err) != exitPass || len(script.calls) != 3 || rep.after != 0 {
+		if shrinkResultCode(err) != exitPass || len(script.calls) != 6 || rep.after != 0 {
 			t.Fatalf("exit %d calls %d after %d err %v", shrinkResultCode(err), len(script.calls), rep.after, err)
 		}
 		if len(script.calls[1].Dir) == 0 || script.calls[2].Dir == script.calls[1].Dir {
@@ -1268,7 +1270,7 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 
 	t.Run("candidate rejection", func(t *testing.T) {
 		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
-		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "PASS", "PASS", "PASS")}
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "NONLINEARIZABLE", "NONLINEARIZABLE", "PASS")}
 		rep, err := executeShrink(in, 3, script.run)
 		if shrinkResultCode(err) != exitPass || len(script.calls) != 4 || rep.after != 1 || len(rep.kept) != 1 {
 			t.Fatalf("exit %d calls %d report %+v err %v", shrinkResultCode(err), len(script.calls), rep, err)
@@ -1279,7 +1281,7 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
 		script := &shrinkScript{t: t, seed: seed, results: verdicts("UNKNOWN", "UNKNOWN", "UNKNOWN")}
 		_, err := executeShrink(in, 3, script.run)
-		if shrinkResultCode(err) != exitFail || len(script.calls) != 3 {
+		if shrinkResultCode(err) != exitFail || len(script.calls) != 1 {
 			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
 		}
 	})
@@ -1287,7 +1289,7 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 	t.Run("mid-retry harness error", func(t *testing.T) {
 		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
 		script := &shrinkScript{t: t, seed: seed, results: []shrinkScriptResult{
-			{verdict: "PASS"},
+			{verdict: "NONLINEARIZABLE"},
 			{err: errors.New("missing binary")},
 			{verdict: "NONLINEARIZABLE"},
 		}}
@@ -1325,7 +1327,7 @@ func TestShrinkAttemptsMatrix(t *testing.T) {
 
 	t.Run("seed and directory isolation", func(t *testing.T) {
 		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", nil)
-		script := &shrinkScript{t: t, seed: seed, checkCleaned: true, results: verdicts("PASS", "PASS", "NONLINEARIZABLE")}
+		script := &shrinkScript{t: t, seed: seed, results: verdicts("NONLINEARIZABLE", "NONLINEARIZABLE", "NONLINEARIZABLE")}
 		_, err := executeShrink(in, 3, script.run)
 		if err != nil || len(script.calls) != 3 {
 			t.Fatalf("calls %d err %v", len(script.calls), err)
@@ -1423,7 +1425,7 @@ func TestShrinkAttemptsCLIExitCodes(t *testing.T) {
 		if code != exitPass {
 			t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 		}
-		if !strings.Contains(stdout, "attempts_limit=3 trials_run=1") || !strings.Contains(stderr, "reproduced on attempt 1/3") {
+		if !strings.Contains(stdout, "attempts_limit=3 trials_run=3") || !strings.Contains(stderr, "reproduced on attempt 3/3") {
 			t.Fatalf("stdout:\n%s\nstderr:\n%s", stdout, stderr)
 		}
 		meta, err := openReplayBundle(out)
@@ -1443,6 +1445,111 @@ func TestShrinkAttemptsCLIExitCodes(t *testing.T) {
 		}
 		if !strings.Contains(stdout, "attempts_limit=1 trials_run=1") || !strings.Contains(stderr, "reproduced on attempt 1/1") {
 			t.Fatalf("stdout:\n%s\nstderr:\n%s", stdout, stderr)
+		}
+	})
+}
+
+func TestShrinkStableAcceptance(t *testing.T) {
+	fault := []NemesisEvent{{Action: "isolate_node", Targets: []string{"node_0"}}}
+	const seed int64 = 42
+
+	t.Run("flake after first match rejected", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+		script := &shrinkScript{t: t, seed: seed, results: []shrinkScriptResult{
+			{verdict: "NONLINEARIZABLE"},
+			{verdict: "PASS"},
+		}}
+		_, err := executeShrink(in, 3, script.run)
+		if shrinkResultCode(err) != exitFail || len(script.calls) != 2 || !errors.Is(err, errShrinkNoRepro) {
+			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
+		}
+	})
+
+	t.Run("three of three accepted", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", nil)
+		in.reason = "rules"
+		in.label = "pre-ack"
+		script := &shrinkScript{t: t, seed: seed, results: []shrinkScriptResult{
+			{verdict: "NONLINEARIZABLE", reason: "rules", label: "pre-ack"},
+			{verdict: "NONLINEARIZABLE", reason: "rules", label: "pre-ack"},
+			{verdict: "NONLINEARIZABLE", reason: "rules", label: "pre-ack"},
+		}}
+		rep, err := executeShrink(in, 3, script.run)
+		if err != nil || rep.reproMatches != 3 || rep.shrinkTries != 3 {
+			t.Fatalf("report %+v err %v", rep, err)
+		}
+		meta, err := openReplayBundle(in.out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if meta.ReproMatches != 3 || meta.ReproAttempts != 3 {
+			t.Fatalf("bundle %+v", meta)
+		}
+	})
+
+	t.Run("divergent label rejected immediately", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", fault)
+		in.label = "pre-ack"
+		script := &shrinkScript{t: t, seed: seed, results: []shrinkScriptResult{
+			{verdict: "NONLINEARIZABLE", label: "post-ack"},
+			{verdict: "NONLINEARIZABLE", label: "pre-ack"},
+			{verdict: "NONLINEARIZABLE", label: "pre-ack"},
+		}}
+		_, err := executeShrink(in, 3, script.run)
+		if shrinkResultCode(err) != exitFail || len(script.calls) != 1 {
+			t.Fatalf("exit %d calls %d err %v", shrinkResultCode(err), len(script.calls), err)
+		}
+	})
+
+	t.Run("min matches two", func(t *testing.T) {
+		in := shrinkAttemptFixture(t, seed, "NONLINEARIZABLE", nil)
+		in.minMatches = 2
+		in.label = "pre-ack"
+		accept := &shrinkScript{t: t, seed: seed, results: []shrinkScriptResult{
+			{verdict: "NONLINEARIZABLE", label: "pre-ack"},
+			{verdict: "PASS"},
+			{verdict: "NONLINEARIZABLE", label: "pre-ack"},
+		}}
+		rep, err := executeShrink(in, 3, accept.run)
+		if err != nil || rep.reproMatches != 2 || len(accept.calls) != 3 {
+			t.Fatalf("accept report %+v calls %d err %v", rep, len(accept.calls), err)
+		}
+
+		reject := &shrinkScript{t: t, seed: seed, results: []shrinkScriptResult{
+			{verdict: "NONLINEARIZABLE", label: "pre-ack"},
+			{verdict: "PASS"},
+			{verdict: "PASS"},
+		}}
+		_, err = executeShrink(in, 3, reject.run)
+		if shrinkResultCode(err) != exitFail || len(reject.calls) != 3 {
+			t.Fatalf("1/3 exit %d calls %d err %v", shrinkResultCode(err), len(reject.calls), err)
+		}
+
+		diverged := &shrinkScript{t: t, seed: seed, results: []shrinkScriptResult{
+			{verdict: "NONLINEARIZABLE", label: "pre-ack"},
+			{verdict: "NONLINEARIZABLE", label: "pre-ack"},
+			{verdict: "NONLINEARIZABLE", label: "post-ack"},
+		}}
+		_, err = executeShrink(in, 3, diverged.run)
+		if shrinkResultCode(err) != exitFail || len(diverged.calls) != 3 {
+			t.Fatalf("divergent label exit %d calls %d err %v", shrinkResultCode(err), len(diverged.calls), err)
+		}
+	})
+
+	t.Run("invalid min matches", func(t *testing.T) {
+		for _, flag := range []string{"-min-matches=-1", "-min-matches=4"} {
+			code, stdout, stderr := callCLI(t, "shrink", flag, t.TempDir())
+			if code != exitSetup || stdout != "" || !strings.Contains(stderr, "-min-matches") {
+				t.Fatalf("%s exit=%d stdout=%q stderr=%q", flag, code, stdout, stderr)
+			}
+		}
+		code, stdout, stderr := callCLI(t, "-shrink-bundle", t.TempDir(), "-shrink-min-matches=-1")
+		if code != exitSetup || !strings.Contains(stderr, "-shrink-min-matches") {
+			t.Fatalf("top-level exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		code, stdout, stderr = callCLI(t, "-shrink-bundle", t.TempDir(), "-shrink-attempts=3", "-shrink-min-matches=4")
+		if code != exitSetup || !strings.Contains(stderr, "-shrink-min-matches") {
+			t.Fatalf("too large exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 		}
 	})
 }

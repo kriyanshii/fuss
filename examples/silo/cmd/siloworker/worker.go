@@ -56,8 +56,7 @@ func (w *worker) endpoint(target string) string {
 }
 
 func (w *worker) client(target string, timeoutMS int64) *s3Client {
-	timeout := time.Duration(timeoutMS) * time.Millisecond
-	return newS3Client(w.endpoint(target), w.bucket, w.access, w.secret, timeout)
+	return newS3Client(w.endpoint(target), w.bucket, w.access, w.secret, opTimeout(timeoutMS))
 }
 
 func (w *worker) run(ctx context.Context, r io.Reader, out io.Writer) error {
@@ -96,6 +95,7 @@ func (w *worker) handle(ctx context.Context, req kvRequest) (kvResponse, bool) {
 	switch req.Op {
 	case "init":
 		if err := w.init(ctx, req); err != nil {
+			fmt.Fprintf(os.Stderr, "siloworker init: %v\n", err)
 			return kvResponse{ID: req.ID, Status: "fail", Error: err.Error()}, false
 		}
 		return kvResponse{ID: req.ID, Status: "ok", Protocol: pipeProtocolVersion}, false
@@ -116,19 +116,30 @@ func (w *worker) init(ctx context.Context, req kvRequest) error {
 	if len(req.Addrs) == 0 {
 		return fmt.Errorf("init missing addrs")
 	}
-	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
+	// Retry across isolate_client / pause_node windows. Each attempt is short
+	// so a blackhole or stopped bridge cannot pin init until Fuss kills us.
+	deadline := time.Now().Add(25 * time.Second)
 	target := req.Addrs[0]
 	var last error
-	for i := 0; i < 20; i++ {
-		last = w.client(target, 8000).createBucket(cctx)
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			if last != nil {
+				return last
+			}
+			return ctx.Err()
+		}
+		c := w.client(target, 2000)
+		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+		last = c.createBucket(attempt)
+		cancel()
+		c.closeIdle()
 		if last == nil {
 			return nil
 		}
-		if cctx.Err() != nil {
-			return last
-		}
 		time.Sleep(200 * time.Millisecond)
+	}
+	if last == nil {
+		return fmt.Errorf("init timed out")
 	}
 	return last
 }
@@ -140,7 +151,9 @@ func (w *worker) doPut(ctx context.Context, req kvRequest) kvResponse {
 	}
 	cctx, cancel := withTimeout(ctx, req.TimeoutMS)
 	defer cancel()
-	code, err := w.client(req.Target, req.TimeoutMS).putObject(cctx, req.Key, body)
+	c := w.client(req.Target, req.TimeoutMS)
+	defer c.closeIdle()
+	code, err := c.putObject(cctx, req.Key, body)
 	if err != nil {
 		return infoResp(req.ID, err)
 	}
@@ -150,7 +163,9 @@ func (w *worker) doPut(ctx context.Context, req kvRequest) kvResponse {
 func (w *worker) doGet(ctx context.Context, req kvRequest) kvResponse {
 	cctx, cancel := withTimeout(ctx, req.TimeoutMS)
 	defer cancel()
-	code, body, err := w.client(req.Target, req.TimeoutMS).getObject(cctx, req.Key)
+	c := w.client(req.Target, req.TimeoutMS)
+	defer c.closeIdle()
+	code, body, err := c.getObject(cctx, req.Key)
 	if err != nil {
 		return kvResponse{ID: req.ID, Status: "fail", Error: err.Error()}
 	}
@@ -205,12 +220,21 @@ func infoResp(id int64, err error) kvResponse {
 	return kvResponse{ID: id, Status: "info", Error: msg}
 }
 
-func withTimeout(ctx context.Context, timeoutMS int64) (context.Context, context.CancelFunc) {
-	timeout := time.Duration(timeoutMS) * time.Millisecond
-	if timeout <= 0 {
-		timeout = 2 * time.Second
+func opTimeout(timeoutMS int64) time.Duration {
+	if timeoutMS <= 0 {
+		return 2 * time.Second
 	}
-	return context.WithTimeout(ctx, timeout)
+	timeout := time.Duration(timeoutMS) * time.Millisecond
+	// Finish before the Fuss pipe deadline so a cut proxy returns info
+	// instead of a killed worker that must re-init through the same cut.
+	if timeout > 400*time.Millisecond {
+		timeout -= 250 * time.Millisecond
+	}
+	return timeout
+}
+
+func withTimeout(ctx context.Context, timeoutMS int64) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, opTimeout(timeoutMS))
 }
 
 func readNDJSONLine(r *bufio.Reader) ([]byte, error) {

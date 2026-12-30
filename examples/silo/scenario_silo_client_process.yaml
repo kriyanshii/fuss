@@ -1,0 +1,117 @@
+# 1-node 4-drive Silo RELEASE.2026-12-26 client and process faults.
+# siloworker talks S3 through the client proxy so isolate_client cuts live
+# writes and reads. The bridge reverse-proxies S3 and still serves GET /kv
+# for verify_acks. Not run in CI.
+name: silo-client-process
+binary:
+  default: silo
+  extra: ["./examples/silo/bin/silo"]
+env:
+  SILO_ACCESS_KEY: siloadmin
+  SILO_SECRET_KEY: siloadminsecret
+  SILO_BUCKET: fuss
+  MINIO_ROOT_USER: siloadmin
+  MINIO_ROOT_PASSWORD: siloadminsecret
+  MINIO_BROWSER: "off"
+topology:
+  nodes: 1
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+    names: [console]
+  start:
+    - /bin/sh
+    - examples/silo/scripts/start.sh
+    - "${data_dir}"
+    - "${port}"
+    - "${port_console}"
+    - "${client_port}"
+    - "${binary}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/silo/scripts/ready.sh
+      - "${port}"
+      - "${client_port}"
+    contains: READY
+    timeout: 90s
+  stop_grace: 2s
+nemesis:
+  warmup: 6s
+  duration: 48s
+  interval: 4s
+  quiet_period: 12s
+  actions:
+    - type: isolate_client
+      target: "0"
+      mode: blackhole
+      weight: 2
+    - type: isolate_client
+      target: "0"
+      mode: reset
+      weight: 2
+    - type: kill_node
+      target: "0"
+      restart_delay: 2s
+      weight: 4
+    - type: pause_node
+      target: "0"
+      pause_duration: 2s
+      weight: 3
+    - type: pause_node
+      target: "0"
+      pause_duration: 1500ms
+      weight: 2
+    - type: heal_all
+      weight: 1
+workload:
+  driver: pipe_kv
+  cmd:
+    - ./examples/silo/bin/siloworker
+  env:
+    SILO_ACCESS_KEY: siloadmin
+    SILO_SECRET_KEY: siloadminsecret
+    SILO_BUCKET: fuss
+  workers: 4
+  rate: 8
+  keyspace: 4
+  timeout: 15s
+  start_timeout: 30s
+  targets: "${client_addrs}"
+  get:
+    method: GET
+    url: "http://${target}/kv/${key}"
+check:
+  convergence:
+    cmd:
+      - /bin/sh
+      - examples/silo/scripts/verify-convergence.sh
+      - "${dir}"
+      - "${addr_node_0}"
+    timeout: 30s
+    poll_interval: 500ms
+    settle_reads: 2
+    normalize: sha256
+    on_timeout: fail
+  verify_acks: true
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+    - set: {}
+  eventually:
+    - eventually_available:
+        n: 5
+    - all_nodes_ready: true
+  sometimes:
+    - fault_action_fired:
+        action: isolate_client
+      min_hits: 1
+    - fault_action_fired:
+        action: kill_node
+      min_hits: 1
+    - fault_action_fired:
+        action: pause_node
+      min_hits: 1

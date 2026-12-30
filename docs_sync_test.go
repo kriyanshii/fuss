@@ -483,7 +483,6 @@ var trophyLegacyReproAllowlist = map[string]struct{}{
 	"https://github.com/versity/versitygw/issues/2797":        {},
 	"https://github.com/codenotary/immudb/issues/2186":        {},
 	"https://github.com/netsy-dev/netsy/issues/12":            {},
-	"https://github.com/dtprj/dongting/issues/15":             {},
 	"https://github.com/woodpecker-ci/woodpecker/issues/7760": {},
 	"https://github.com/woodpecker-ci/woodpecker/issues/7761": {},
 }

@@ -41,7 +41,7 @@ var BuildVersion = "dev"
 // RootSubcommands names the root words in the unexpected-argument error.
 // package main replaces this with cliSubcommands before Main runs. The
 // default keeps engine tests aligned when that init has not run.
-var RootSubcommands = []string{"init", "explain", "shrink"}
+var RootSubcommands = []string{"init", "explain", "shrink", "faults", "matrix"}
 
 // Main runs the fuss CLI. args are the arguments after the program name.
 func Main(args []string) int {

@@ -22,7 +22,7 @@ New rows must pass the [upstream filing gate](filing-gate.md).
 | VersityGW | [#2797](https://github.com/versity/versitygw/issues/2797) | Reported | — | [harness](../examples/versitygw/) | New buckets lose confirmed uploads |
 | immudb | [#2186](https://github.com/codenotary/immudb/issues/2186) | Reported | — | [harness](../examples/immudb/) | New databases lose confirmed writes |
 | netsy | [#12](https://github.com/netsy-dev/netsy/issues/12) | Fixed | — | [harness](../examples/netsy/) | Followers cannot contact the new leader |
-| Dongting | [#15](https://github.com/dtprj/dongting/issues/15) | Reported | — | [harness](../examples/dongting/) | All-node `power_cut` loses acknowledged writes |
+| Dongting | [#15](https://github.com/dtprj/dongting/issues/15) | Reported | 10/10 | [harness](../examples/dongting/) | All-node `power_cut` loses acknowledged writes |
 | Woodpecker | [#7760](https://github.com/woodpecker-ci/woodpecker/issues/7760) | Reported | — | [harness](../examples/woodpecker/) | Restart leaves pipelines stuck in `created` |
 | Woodpecker | [#7761](https://github.com/woodpecker-ci/woodpecker/issues/7761) | Reported | — | [harness](../examples/woodpecker/) | Agent restart splices step logs across attempts |
 | t4 v1.7.0 | [#484](https://github.com/t4db/t4/issues/484) | Fixed | 6/10 | [harness](../examples/t4/) | Confirmed writes disappear after leader disk replacement |
@@ -225,7 +225,7 @@ Commit `962b866` with default `syncForce=true` lost acknowledged DtKV writes on 
 <details>
 <summary>Evidence and technical notes</summary>
 
-Missing parent-directory `fsync` in `ensureDir` and `AllocatingFileQueue` drops newly created group, `log/`, and `idx/` directory entries on `power_cut` (`dropped_files=0`, `dropped_dir_ops=15`). All three nodes restart with `maxTerm=0, maxIndex=0`. A steady-state control that fsynced each node tree after bootstrap still dropped a newly allocated index segment on a later cut. Scenario: [`scenario_dongting_crashfs.yaml`](../examples/dongting/scenario_dongting_crashfs.yaml).
+Missing parent-directory `fsync` in `ensureDir` and `AllocatingFileQueue` drops newly created group, `log/`, and `idx/` directory entries on `power_cut` (`dropped_files=0`, `dropped_dir_ops=15`). All three nodes restart with `maxTerm=0, maxIndex=0`. A steady-state control that fsynced each node tree after bootstrap still dropped a newly allocated index segment on a later cut. Linux `/dev/fuse` seed 1 on OpenJDK 17 printed `NONLINEARIZABLE` with `acks=542`. `-replay-bundle -repeat 10` matched `(NONLINEARIZABLE, nonlinearizable)` **10/10**, `passed=0`, `diverged=false`, `outcome=REPRODUCED`. `-replay-min-matches 10` and `-replay-min-matches 5` both exited `0`. The 10-run 0-fault control printed `PASS` 10/10. `fuss shrink` kept one `power_cut` and printed `reproduced 3/3`. Scenario: [`scenario_dongting_crashfs.yaml`](../examples/dongting/scenario_dongting_crashfs.yaml).
 
 </details>
 

@@ -73,6 +73,7 @@ func mainCLI(args []string) int {
 	shrinkBundle := fs.String("shrink-bundle", "", "delta-debug a failure bundle down to the smallest nemesis schedule that still reproduces its verdict")
 	shrinkOut := fs.String("shrink-out", "", "directory for the shrunk bundle (default: <shrink-bundle>-shrunk)")
 	shrinkAttempts := fs.Int("shrink-attempts", 3, "replays of each candidate schedule before it is rejected")
+	shrinkMinMatches := fs.Int("shrink-min-matches", 0, "minimum matching candidate attempts; 0 requires every attempt")
 
 	seed := fs.Int64("seed", 1, "first seed; the same seed replays the same run")
 	n := fs.Int("n", 1, "number of seeds to run, starting at -seed")
@@ -147,6 +148,16 @@ func mainCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, "fuss: -shrink-attempts must be at least 1")
 		return exitSetup
 	}
+	if visitedFlag(fs, "shrink-min-matches") && *shrinkBundle == "" && !*autoShrink {
+		fmt.Fprintln(os.Stderr, "fuss: -shrink-min-matches is only supported with -shrink-bundle or -auto-shrink")
+		return exitSetup
+	}
+	if *shrinkBundle != "" || *autoShrink {
+		if _, err := requiredShrinkMatches(*shrinkMinMatches, *shrinkAttempts); err != nil {
+			fmt.Fprintf(os.Stderr, "fuss: -shrink-min-matches %s\n", err)
+			return exitSetup
+		}
+	}
 	if *junitXML != "" {
 		if *shrinkBundle != "" || *control != "" || (*replayBundlePath == "" && *targetConfig == "" && *adapterName == "") {
 			fmt.Fprintln(os.Stderr, "fuss: -junit-xml is only supported for live sweeps and -replay-bundle (not -shrink-bundle, -self-check, or -control)")
@@ -171,7 +182,7 @@ func mainCLI(args []string) int {
 		fmt.Fprintln(os.Stderr, noKnownBugsModeError)
 		return exitSetup
 	}
-	options := runOptions{jobs: *jobs, autoShrink: *autoShrink, shrinkAttempts: *shrinkAttempts, strictExit: *strictExit, noKnownBugs: *noKnownBugs}
+	options := runOptions{jobs: *jobs, autoShrink: *autoShrink, shrinkAttempts: *shrinkAttempts, shrinkMinMatches: *shrinkMinMatches, strictExit: *strictExit, noKnownBugs: *noKnownBugs}
 
 	if err := validateBundleFlags(*saveBundle, *saveFailedBundle, *replayBundlePath, *shrinkBundle, *n); err != nil {
 		fatal(err)
@@ -184,7 +195,7 @@ func mainCLI(args []string) int {
 		if visitedFlag(fs, "repeat") {
 			verify = *repeat
 		}
-		return shrinkSavedBundle(*shrinkBundle, *shrinkOut, *target, *shrinkAttempts, 0, *jsonFlag, verify)
+		return shrinkSavedBundle(*shrinkBundle, *shrinkOut, *target, *shrinkAttempts, 0, *jsonFlag, verify, *shrinkMinMatches)
 	}
 	if *replayBundlePath != "" {
 		if *targetConfig != "" || *adapterName != "" {
@@ -255,7 +266,7 @@ func firstNonEmpty(values ...string) string {
 // shrinkCommand runs `fuss shrink <bundle-dir>`. Each schedule is replayed
 // sequentially up to -attempts times, reusing the bundle seed.
 func shrinkCommand(args []string) int {
-	fs, out, attempts, maxSteps, repeat, jsonFlag := newShrinkCommandFlags()
+	fs, out, attempts, maxSteps, repeat, minMatches, jsonFlag := newShrinkCommandFlags()
 	if err := fs.Parse(reorderShrinkArgs(args)); err != nil {
 		return exitSetup
 	}
@@ -271,24 +282,29 @@ func shrinkCommand(args []string) int {
 		fmt.Fprintln(os.Stderr, "fuss: -attempts must be at least 1")
 		return exitSetup
 	}
-	if fs.NArg() != 1 {
-		fmt.Fprintln(os.Stderr, "fuss: usage: fuss shrink <bundle-dir> [-out dir] [-attempts N] [-max-steps N] [-repeat N]")
+	if _, err := requiredShrinkMatches(*minMatches, *attempts); err != nil {
+		fmt.Fprintf(os.Stderr, "fuss: -min-matches %s\n", err)
 		return exitSetup
 	}
-	return shrinkSavedBundle(fs.Arg(0), *out, "", *attempts, *maxSteps, *jsonFlag, repeatN)
+	if fs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "fuss: usage: fuss shrink <bundle-dir> [-out dir] [-attempts N] [-max-steps N] [-repeat N] [-min-matches N]")
+		return exitSetup
+	}
+	return shrinkSavedBundle(fs.Arg(0), *out, "", *attempts, *maxSteps, *jsonFlag, repeatN, *minMatches)
 }
 
 // newShrinkCommandFlags builds the fuss shrink flag set. -attempts defaults to 3.
 // -repeat defaults to 0, which means "use -attempts" for the final verification.
-func newShrinkCommandFlags() (fs *flag.FlagSet, out *string, attempts *int, maxSteps *int, repeat *int, jsonFlag *bool) {
+func newShrinkCommandFlags() (fs *flag.FlagSet, out *string, attempts *int, maxSteps *int, repeat *int, minMatches *int, jsonFlag *bool) {
 	fs = flag.NewFlagSet("fuss shrink", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	out = fs.String("out", "", "directory for the shrunk bundle (default: <bundle-dir>-shrunk)")
 	attempts = fs.Int("attempts", 3, "sequential replays of each schedule before it is rejected")
 	maxSteps = fs.Int("max-steps", 0, "maximum candidate replays; 0 means no cap")
 	repeat = fs.Int("repeat", 0, "final verification attempts on the minimal schedule; 0 uses -attempts")
+	minMatches = fs.Int("min-matches", 0, "minimum matching candidate attempts; 0 requires every attempt")
 	jsonFlag = fs.Bool("json", false, "print the shrink report as one JSON object")
-	return fs, out, attempts, maxSteps, repeat, jsonFlag
+	return fs, out, attempts, maxSteps, repeat, minMatches, jsonFlag
 }
 
 // reorderShrinkArgs lets flags follow the bundle directory. The standard
@@ -304,7 +320,7 @@ func reorderShrinkArgs(args []string) []string {
 		if len(a) > 1 && strings.HasPrefix(a, "-") {
 			flags = append(flags, a)
 			name, _, hasValue := strings.Cut(strings.TrimLeft(a, "-"), "=")
-			if (name == "out" || name == "max-steps" || name == "attempts" || name == "repeat") && !hasValue {
+			if (name == "out" || name == "max-steps" || name == "attempts" || name == "repeat" || name == "min-matches") && !hasValue {
 				i++
 				if i < len(args) {
 					flags = append(flags, args[i])
@@ -411,11 +427,12 @@ func runWithAdapter(adapterName, targetFlag string, seed int64, n int, doKill, j
 // runAdapter is the core adapter loop. Tests call it so exit codes can be checked
 // without os.Exit. A control that misses a staged broken state returns 3.
 type runOptions struct {
-	jobs           int
-	autoShrink     bool
-	shrinkAttempts int
-	strictExit     bool
-	noKnownBugs    bool
+	jobs             int
+	autoShrink       bool
+	shrinkAttempts   int
+	shrinkMinMatches int
+	strictExit       bool
+	noKnownBugs      bool
 }
 
 func runAdapter(adapter Adapter, targetFlag string, seed int64, n int, doKill bool, control string, opts ...runOptions) int {
@@ -554,6 +571,7 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 		var facts replayFacts
 		if bundleRun.saveDir != "" || bundleRun.want != nil || exportEDNPath != "" || failedDest != "" {
 			facts = collectReplayFacts(result, bin)
+			facts.NoKill = !doKill
 			if matched.Name != "" {
 				facts.KnownBug = matched.Name
 				facts.KnownBugIssue = matched.Issue
@@ -698,7 +716,7 @@ func reportTrials(ctx context.Context, adapter Adapter, bin, scenarioPath string
 	var minimized map[string]any
 	if shrinkResult != nil {
 		var err error
-		minimized, err = autoShrinkTrial(ctx, adapter.(*YAMLAdapter), bin, shrinkSeed, shrinkResult, options.shrinkAttempts, doKill)
+		minimized, err = autoShrinkTrial(ctx, adapter.(*YAMLAdapter), bin, shrinkSeed, shrinkResult, options.shrinkAttempts, options.shrinkMinMatches, doKill)
 		if err != nil && ctx.Err() == nil {
 			fmt.Fprintf(os.Stderr, "fuss: auto-shrink seed=%d: %v\n", shrinkSeed, err)
 			minimized = map[string]any{"seed": shrinkSeed, "error": err.Error()}

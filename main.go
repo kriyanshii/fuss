@@ -4,7 +4,7 @@
 //	go install github.com/kriyanshii/fuss@v1.2.0
 //	fuss init [--template kv|raft] [--binary path] [-o path]
 //	fuss explain [--format text|md|json] [--max-ops N] [--no-logs] <bundle-dir>
-//	fuss shrink <bundle-dir> [-out dir] [-attempts N] [-max-steps N] [-repeat N]
+//	fuss shrink <bundle-dir> [-out dir] [-attempts N] [-max-steps N] [-repeat N] [-min-matches N]
 //	fuss faults --config <yaml> [--json] [--md] [--only ready|guarded|na]
 //	fuss matrix [dir] [--json] [--md] [--missing-only] [--repo <name>]
 package main

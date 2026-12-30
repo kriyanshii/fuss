@@ -57,6 +57,9 @@ type replayBundle struct {
 	Minimized           bool              `json:"minimized,omitempty"`
 	NoKill              bool              `json:"no_kill,omitempty"`
 	CheckReason         string            `json:"check_reason,omitempty"`
+	Label               string            `json:"label,omitempty"`
+	ReproMatches        int               `json:"repro_matches,omitempty"`
+	ReproAttempts       int               `json:"repro_attempts,omitempty"`
 	KnownBug            string            `json:"known_bug,omitempty"`
 	KnownBugIssue       string            `json:"known_bug_issue,omitempty"`
 	Evidence            bundleEvidence    `json:"evidence,omitzero"`
@@ -137,6 +140,7 @@ type replayFacts struct {
 	Minimized           bool
 	NoKill              bool
 	CheckReason         string
+	Label               string
 	KnownBug            string
 	KnownBugIssue       string
 	Ack                 bundleAck
@@ -330,9 +334,14 @@ func collectReplayFacts(result *adapterTrialResult, binaryPath string) replayFac
 		summary = result.summary
 	}
 	sum, _ := fileSHA256(binaryPath)
+	label := ""
+	if result != nil {
+		label = result.phase
+	}
 	facts := replayFacts{
 		Verdict:        verdict,
 		CheckReason:    reason,
+		Label:          label,
 		Ack:            ack,
 		Cut:            cut,
 		Read:           read,
@@ -529,6 +538,7 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 		Minimized:           facts.Minimized,
 		NoKill:              facts.NoKill,
 		CheckReason:         facts.CheckReason,
+		Label:               facts.Label,
 		KnownBug:            facts.KnownBug,
 		KnownBugIssue:       facts.KnownBugIssue,
 		Evidence:            bundleEvidence{Topology: facts.Topology},
@@ -585,6 +595,25 @@ func writeReplayBundle(dir, scenarioPath, binaryPath, targetName string, seed in
 		}
 	}
 	return nil
+}
+
+// annotateBundleRepro records candidate-acceptance stability on bundle.json.
+func annotateBundleRepro(dir string, matches, attempts int) error {
+	if attempts <= 0 {
+		return nil
+	}
+	meta, err := loadReplayBundle(dir)
+	if err != nil {
+		return err
+	}
+	meta.ReproMatches = matches
+	meta.ReproAttempts = attempts
+	body, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return err
+	}
+	body = append(body, '\n')
+	return os.WriteFile(filepath.Join(dir, "bundle.json"), body, 0o644)
 }
 
 // copyTrialLog adds the trial's combined stdout/stderr and each node_<id>.log
@@ -738,6 +767,9 @@ func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
 		if got.Verdict != want.Verdict || got.CheckReason != want.CheckReason {
 			return fmt.Errorf("verdict %s (%s), bundle %s (%s)", got.Verdict, got.CheckReason, want.Verdict, want.CheckReason)
 		}
+		if labelChecked(want) && got.Label != want.Label {
+			return fmt.Errorf("label %s, bundle %s", got.Label, want.Label)
+		}
 		if want.Verdict == verdictReplicaDivergence && (!got.HasConvergence || got.Convergence.AgreeingGroups < 2) {
 			return fmt.Errorf("replica divergence agreeing_groups %d, want >= 2", got.Convergence.AgreeingGroups)
 		}
@@ -792,6 +824,9 @@ func replayMatches(want *replayBundle, got replayFacts, pinNode bool) error {
 		}
 	} else if want.Verdict != "PASS" && got.CheckReason != want.CheckReason {
 		problems = append(problems, fmt.Sprintf("reason %s, bundle %s", got.CheckReason, want.CheckReason))
+	}
+	if labelChecked(want) && got.Label != want.Label {
+		problems = append(problems, fmt.Sprintf("label %s, bundle %s", got.Label, want.Label))
 	}
 	if want.Verdict == verdictIsolationViolation && !overlappingAnomaly(want.ListAppendAnomalies, got.ListAppendAnomalies) {
 		problems = append(problems, fmt.Sprintf("isolation violation anomalies %v, bundle %v", got.ListAppendAnomalies, want.ListAppendAnomalies))
@@ -952,5 +987,14 @@ func replaySavedBundle(dir, targetFlag string, json bool, repeat int, strict boo
 	if repeat > 1 {
 		return replayBundleRepeated(adapter, b, targetFlag, repeat, strict)
 	}
-	return runAdapter(adapter, targetFlag, b.Seed, 1, !b.NoKill, "")
+	code := runAdapter(adapter, targetFlag, b.Seed, 1, !b.NoKill, "")
+	if bundleRun.got == nil {
+		return code
+	}
+	trust := classifyReplayTrust(b, []replayFacts{*bundleRun.got}, bundleRun.pinNode)
+	reportReplayTrust(trust)
+	if code == exitSetup || code == exitControlBroken {
+		return code
+	}
+	return replayTrustExit(trust)
 }

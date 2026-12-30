@@ -91,8 +91,11 @@ func TestReplayRepeatRates(t *testing.T) {
 	t.Run("inconclusive strict", func(t *testing.T) {
 		dir := saveRepeatBundle(t, "always-unavailable", "")
 		code, stdout, stderr := callCLI(t, "-replay-bundle", dir, "-repeat=3", "-strict-exit", "-json")
-		if code != exitInconclusive {
+		if code != exitFail {
 			t.Fatalf("exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+		}
+		if !strings.Contains(stderr, "REPLAY DIVERGED") {
+			t.Fatalf("stderr:\n%s", stderr)
 		}
 		sum := repeatSummary(t, stdout)
 		if sum["repro_rate"] != "0/3" {

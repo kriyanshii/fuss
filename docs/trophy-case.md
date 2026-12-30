@@ -4,7 +4,7 @@ This file is the source of truth for the Fuss bug scoreboard. The short list is 
 
 **16 bugs reported across 14 projects, 7 fixed.**
 
-The headline counts only the scoreboard rows below. A row is **Fixed** only when the reported bug itself is fixed upstream. A warning, an open pull request, or a documentation change does not count as Fixed. [Dolt#13063](https://github.com/dolthub/dolt/issues/13063) stays **Reported**: [PR #13068](https://github.com/dolthub/dolt/pull/13068) added a session warning and did not implement `SERIALIZABLE`. [Dagu#3246](https://github.com/dagucloud/dagu/issues/3246) is omitted because the repro was an October bash script. Oxia, NATS, and `hraftd` are known-behavior reproductions and are not in the new-bug count. The Repro column records only `-replay-bundle` counts; a 6/10 replay rate stays visible and does not drop a row from the tally.
+The headline counts only the scoreboard rows below. A row is **Fixed** only when the reported bug itself is fixed upstream. A warning, an open pull request, or a documentation change does not count as Fixed. [Dolt#13063](https://github.com/dolthub/dolt/issues/13063) stays **Reported**: [PR #13068](https://github.com/dolthub/dolt/pull/13068) added a session warning and did not implement `SERIALIZABLE`. [Dagu#3246](https://github.com/dagucloud/dagu/issues/3246) is omitted because the repro was an October bash script. Oxia, NATS, and `hraftd` are known-behavior reproductions and are not in the new-bug count. The Repro column records only `-replay-bundle` counts. New rows follow the two-tier replay policy in [`RULEBOOK.md`](../RULEBOOK.md): Tier 1 is 10/10, Tier 2 is 5/10 to 9/10 with every miss a clean `PASS` and 0 `REPLAY DIVERGED` trials. A finding under 5/10, or any `REPLAY DIVERGED` outcome, is not listed.
 
 New rows must pass the [upstream filing gate](filing-gate.md).
 
@@ -248,7 +248,7 @@ Missing parent-directory `fsync` in `ensureDir` and `AllocatingFileQueue` drops 
 ### t4 v1.7.0 — Confirmed writes disappear after disk replacement
 
 **A returning leader can make healthy followers discard writes they already confirmed.**
-After `kill_node` and leader disk replacement, seed 2 produced `NONLINEARIZABLE` on 6/10 `-replay-bundle` runs (`REPLAY DIVERGED`), and upstream fixed the lock check in both Go and the TLA+ election model.
+After `kill_node` and leader disk replacement, seed 2 replayed `NONLINEARIZABLE` on 6/10 trials, `PASS` on 1/10, and `UNKNOWN` (`nodes_not_ready`) on 3/10. This is a pre-rulebook finding: the 3 `UNKNOWN` trials are `REPLAY DIVERGED` under the current bar, so a new filing would need those `nodes_not_ready` flakes fixed to meet Tier 2. Upstream fixed the lock check in both Go and the TLA+ election model.
 
 - Upstream — [t4#484](https://github.com/t4db/t4/issues/484) · [PR #487](https://github.com/t4db/t4/pull/487) · [Go fix](https://github.com/t4db/t4/commit/29641364c2ebf0fe8d93b42ca2acba798bfb9150) · [TLA+ election model](https://github.com/t4db/t4/blob/29641364c2ebf0fe8d93b42ca2acba798bfb9150/specs/tla/election/Election.tla). Status: **Fixed**.
 - [Setup and reproduction](../examples/t4/README.md#s3-wal-recovery) · [Scenario](../examples/t4/t4-leader-wipe-mode-b.yaml) · [Replay evidence](../notes/t4-leader-wipe-findings.md)

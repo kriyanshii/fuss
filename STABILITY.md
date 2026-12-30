@@ -14,15 +14,15 @@ Accepted keys are the `yaml` struct tags in `internal/engine/yaml_config.go` at 
 
 | Code | When |
 | --- | --- |
-| 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` matched the saved verdict and check reason. With `-replay-bundle -repeat N` and N>1, exit `0` means at least one attempt satisfied `replayMatches`, the same predicate `-repeat=1` uses. A live sweep whose every non-`PASS` trial matched `known_bugs` also exits `0`. `-regressions` exits `0` when every lock matches and every entry matches its expected verdict. |
-| 1 | A trial is not `PASS` and did not match `known_bugs`, a `sometimes` check is unmet, or a replay does not match. With `-replay-bundle -repeat N` and N>1, exit `1` means no attempt matched and the miss was not an inconclusive-only `-strict-exit` result. With `-strict-exit`, code 1 is an unmatched correctness failure (or an unmet `sometimes` check, or a replay mismatch). `-regressions` exits `1` on a verdict or label mismatch, or on `UNMET_SOMETIMES` for a `PASS`-expected entry. |
+| 0 | Every trial is `PASS` and every `sometimes` check met its minimum, or `-replay-bundle` is `REPRODUCED` or `INTERMITTENT`. A live sweep whose every non-`PASS` trial matched `known_bugs` also exits `0`. `-regressions` exits `0` when every lock matches and every entry matches its expected verdict. |
+| 1 | A trial is not `PASS` and did not match `known_bugs`, a `sometimes` check is unmet, or a replay is `NOT_REPRODUCED` or `REPLAY DIVERGED`. With `-strict-exit`, code 1 is an unmatched correctness failure (or an unmet `sometimes` check, or a replay mismatch). `-regressions` exits `1` on a verdict or label mismatch, or on `UNMET_SOMETIMES` for a `PASS`-expected entry. |
 | 2 | The scenario, flags, bundle, manifest, or environment cannot be loaded. No verdict was produced. |
 | 3 | A control is broken, or `-regressions` found a `lock_files` SHA-256 mismatch. No seeds were run. |
-| 4 | `-strict-exit` only. At least one inconclusive trial and no correctness failure. Without the flag, that run exits `1`. `-regressions -strict-exit` uses the same split for pinned entries. `-replay-bundle -repeat N -strict-exit` with N>1 exits `4` when no attempt matched and every attempt was inconclusive. |
+| 4 | `-strict-exit` only. At least one inconclusive trial and no correctness failure. Without the flag, that run exits `1`. `-regressions -strict-exit` uses the same split for pinned entries. A `-replay-bundle` trial whose non-`PASS` signature differs from the bundle is `REPLAY DIVERGED` and exits `1`, including with `-strict-exit`. |
 | 130 | `SIGINT` (`128+2`) after topologies and FUSE mounts are torn down. |
 | 143 | `SIGTERM` (`128+15`) after the same cleanup. |
 
-Without `-strict-exit`, codes `0`, `1`, `2`, `3`, `130`, and `143` match v1.1.2. 130 and 143 replace the trial code. Shrink uses those six codes. Exit `4` is a live sweep or `-regressions` run with `-strict-exit`, or a `-replay-bundle -repeat N -strict-exit` run with N>1 whose attempts were inconclusive and none matched.
+Without `-strict-exit`, codes `0`, `1`, `2`, `3`, `130`, and `143` match v1.1.2. 130 and 143 replace the trial code. Shrink uses those six codes. Exit `4` is a live sweep or `-regressions` run with `-strict-exit`. A `-replay-bundle` miss that is `REPLAY DIVERGED` exits `1` even with `-strict-exit`.
 
 ## `-json`
 
@@ -34,7 +34,9 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 
 `summary`: `type`, `mode`, `seeds`, `pass`, `fail`, `acks`, `correctness_fail`, `inconclusive`. `properties` when any property ran. `failed_bundles` when any were saved. `auto_shrink` when auto-shrink ran. Each property object has `name`, `kind`, `hits`, `total_trials`, `passed`. `sometimes` also has `min_hits`. A calibration skip adds `skipped`. `correctness_fail` and `inconclusive` are integers on every summary line, including when `-strict-exit` is off. They count trials in those classes. `fail` is `correctness_fail` + `inconclusive`. With no `known_bugs` entries, or with `-no-known-bugs`, that is every trial whose verdict is not `PASS`. When known-bug matching is active, a matched trial is counted in `known_fail` instead, and `pass` + `fail` + `known_fail` = `seeds`.
 
-`shrink`: `type`, `before`, `after`, `trials`, `attempts_limit`, `trials_run`, `capped`, `out`, `events`. After a successful shrink, `repro_hits`, `repro_attempts`, and `repro_rate` record the final verification of the minimal schedule.
+`shrink`: `type`, `before`, `after`, `trials`, `attempts_limit`, `trials_run`, `capped`, `out`, `events`. After a successful shrink, `repro_matches` records candidate-acceptance matches, and `repro_hits`, `repro_attempts`, and `repro_rate` record the final verification of the minimal schedule.
+
+`replay`: emitted by `-replay-bundle -json` with `-repeat=1`. Keys: `type`, `expected` (`verdict`, `reason`, `label`), `matched`, `total`, `passed`, `diverged`, `outcome`, `label_checked`. `divergent_trials` is present when any trial diverged. With `-repeat N` and N>1, the same keys sit on the summary object.
 
 ## Failure bundle
 
@@ -42,7 +44,7 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 
 | File | When |
 | --- | --- |
-| `bundle.json` | Always. `format` is `1`. Keys: `format`, `fuss_revision`, `target` (`name`, `binary`, `checksum`, optional `version`), `seed`, `scenario`, `scenario_sha256`, `inputs` (`seed`, `n`, `scenario`), `ack`, `cut`, `read`, `verdict`, optional `minimized`, `no_kill`, `check_reason`, optional `known_bug`, optional `known_bug_issue`, `evidence.topology`. |
+| `bundle.json` | Always. `format` is `1`. Keys: `format`, `fuss_revision`, `target` (`name`, `binary`, `checksum`, optional `version`), `seed`, `scenario`, `scenario_sha256`, `inputs` (`seed`, `n`, `scenario`), `ack`, `cut`, `read`, `verdict`, optional `minimized`, `no_kill`, `check_reason`, optional `label`, optional `known_bug`, optional `known_bug_issue`, `evidence.topology`. A shrunk bundle also records `repro_matches` and `repro_attempts` from candidate acceptance. |
 | `scenario.yaml` | Always. The checksum in `bundle.json` is of this copy. |
 | `history.jsonl` | One operation per line: `process`, `op`, `key`, `value`, `call_ns`, `return_ns`, `status`. Optional: `old_value`, `expected_version`, `version`, `from`, `to`, `amount`, `balances`, `target`, `error`. `history.edn` is the same history. |
 | `nemesis_events.json` | A JSON array. Each event has `timestamp_ns` and `action`. Optional: `targets`, `mode`, `direction`, `flow`, `details`, and the `run_command` fields (`name`, `phase`, `target_node_id`, `target_index`, `cmd`, `heal_cmd`, `at_ms`, `duration_ms`, `timeout_ms`, `on_error`, `expect_exit`, `exit_code`, `timed_out`, `landed`, `stdout_tail`, `stderr_tail`, `pair`). |
@@ -55,7 +57,7 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 | `triage.json` | Non-PASS only. `format` is `1`, and the file is at most 64 KiB. Keys: `verdict`, `seed`, `target`, `config_path`, `replay_command`, `failed_checks`, `unobserved_sometimes`, `fault_window`, `fault_window_truncated`, `op_excerpt`, `op_excerpt_truncated`, `log_tails`. Optional `repro_hits`, `repro_attempts`, and `repro_rate` are written by `fuss shrink` after the final verification. Older bundles omit them. |
 | `target.log`, `node_<id>.log` | Combined trial output, and one file per node when the trial wrote node logs. |
 
-Additive optional fields in `bundle.json` are minor, backwards-compatible additions, not a breaking major change. Current examples are `nemesis_events_sha256`, `known_bug`, and `known_bug_issue`. Older readers ignore unknown keys. Omitting an empty `evidence` object is the same kind of compatible addition: a reader treats a missing `evidence` like an empty one.
+Additive optional fields in `bundle.json` are minor, backwards-compatible additions, not a breaking major change. Current examples are `nemesis_events_sha256`, `known_bug`, `known_bug_issue`, `label`, `repro_matches`, and `repro_attempts`. Older readers ignore unknown keys. A missing or empty `label` skips the label check on replay. Omitting an empty `evidence` object is the same kind of compatible addition: a reader treats a missing `evidence` like an empty one.
 
 `triage.json` `replay_command` is `fuss -replay-bundle .`, run from the bundle directory. A `PASS` bundle has no `triage.json`.
 
@@ -63,9 +65,9 @@ Additive optional fields in `bundle.json` are minor, backwards-compatible additi
 
 `-replay-bundle` replays the nemesis schedule recorded in `nemesis_events.json`. `actionForReplay` applies the saved node indices for `power_cut`, `pause_node`, and every other targeted action. It does not re-read `node_file` for `target: leader`. A target with non-deterministic leader election can diverge on replay unless the initial leader is stabilized before the schedule runs.
 
-Exit `0` means the replay matched the saved verdict. Replaying a saved failure after a fix that now returns `PASS` is a mismatch, so the process exits `1` and the replay line is `verdict PASS (), bundle NONLINEARIZABLE` (or whichever verdict the bundle saved). That exit is the check that the new run no longer reproduces the saved failure. There is no flag that turns a fixed replay into exit `0`.
+Exit `0` means the replay is `REPRODUCED` or `INTERMITTENT`. Replaying a saved failure after a fix that now returns `PASS` is `NOT_REPRODUCED`, so the process exits `1`. A non-`PASS` trial whose verdict, reason, or saved label differs is `REPLAY DIVERGED` and also exits `1`. There is no flag that turns a fixed replay into exit `0`.
 
-`-repeat N` (default `1`) runs the saved schedule N times. N below 1 exits `2` with empty stdout. Visited `-repeat` is accepted only with `-replay-bundle` or `-shrink-bundle`; a live sweep, `-regressions`, `-self-check`, `-version`, or any other mode exits `2` with empty stdout. `-repeat=1` keeps the single-replay stdout, `-json`, stderr report, and exit codes. For N>1, controls run once; a broken control exits `3` and skips the remaining attempts. An attempt counts as a hit when `replayMatches` succeeds, the same predicate `-repeat=1` uses. `repro_verdicts` still records the raw verdict of every attempt. `-json` then writes one summary object with the usual keys plus `repro_hits`, `repro_attempts`, `repro_rate` (`"k/N"`), and `repro_verdicts`. The human report adds `Reproduced: k/N (X%)`. Exit `0` means `k >= 1`. Exit `1` means `k == 0`, unless `-strict-exit` is set and every attempt was inconclusive, which exits `4`. `-strict-exit` with `-replay-bundle` and `-repeat=1` still exits `2`. Replay does not modify the input bundle.
+`-repeat N` (default `1`) runs the saved schedule N times. N below 1 exits `2` with empty stdout. Visited `-repeat` is accepted only with `-replay-bundle` or `-shrink-bundle`; a live sweep, `-regressions`, `-self-check`, `-version`, or any other mode exits `2` with empty stdout. `-repeat=1` and `-repeat=N` use the same `(verdict, reason, label)` match. An empty saved label skips the label check and sets `label_checked` to false. For N>1, controls run once; a broken control exits `3` and skips the remaining attempts. An attempt counts as a hit when `replayMatches` succeeds. `repro_verdicts` still records the raw verdict of every attempt. `-json` then writes one summary object with the usual keys plus `repro_hits`, `repro_attempts`, `repro_rate` (`"k/N"`), `repro_verdicts`, and the replay trust fields. The human report adds `Reproduced: k/N (X%)` and the outcome line. Exit `0` means `REPRODUCED` or `INTERMITTENT`. Exit `1` means `NOT_REPRODUCED` or `REPLAY DIVERGED`. `-strict-exit` with `-replay-bundle` and `-repeat=1` still exits `2`. Replay does not modify the input bundle.
 
 ## `exec_op` status exit codes (additive)
 

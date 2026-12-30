@@ -47,7 +47,7 @@ The scoreboard lives in [trophy-case.md](trophy-case.md). The headline counts on
 
 ## Other upstream reports
 
-[t4 v1.7.0](https://github.com/t4db/t4) leader disk loss is in the Trophy Case as Fixed. Seed 2 replayed 6/10. The write-up is [notes/t4-leader-wipe-findings.md](../notes/t4-leader-wipe-findings.md), filed as [t4#484](https://github.com/t4db/t4/issues/484) and fixed in [PR #487](https://github.com/t4db/t4/pull/487).
+[t4 v1.7.0](https://github.com/t4db/t4) leader disk loss is in the Trophy Case as Fixed. Seed 2 replayed `NONLINEARIZABLE` 6/10, `PASS` 1/10, and `UNKNOWN` (`nodes_not_ready`) 3/10. That is a pre-rulebook finding: the `UNKNOWN` trials are `REPLAY DIVERGED` under the current bar. The write-up is [notes/t4-leader-wipe-findings.md](../notes/t4-leader-wipe-findings.md), filed as [t4#484](https://github.com/t4db/t4/issues/484) and fixed in [PR #487](https://github.com/t4db/t4/pull/487).
 
 ## Found in the wild
 

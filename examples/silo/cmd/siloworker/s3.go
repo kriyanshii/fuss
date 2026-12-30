@@ -51,6 +51,13 @@ func newS3Client(target, bucket, access, secret string, timeout time.Duration) *
 	}
 }
 
+func (c *s3Client) closeIdle() {
+	if c == nil || c.http == nil {
+		return
+	}
+	c.http.CloseIdleConnections()
+}
+
 func (c *s3Client) createBucket(ctx context.Context) error {
 	code, body, err := c.do(ctx, http.MethodPut, "/"+c.bucket, "", nil)
 	if err != nil {

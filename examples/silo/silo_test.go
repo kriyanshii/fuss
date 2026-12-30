@@ -12,6 +12,8 @@ func TestScenariosLoad(t *testing.T) {
 	for _, name := range []string{
 		"scenario_silo.yaml",
 		"scenario_silo_crashfs.yaml",
+		"scenario_silo_storage_faults.yaml",
+		"scenario_silo_client_process.yaml",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := engine.LoadYAMLTarget(name); err != nil {

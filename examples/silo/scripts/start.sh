@@ -2,6 +2,7 @@
 # Start unmodified silo plus the unsigned read-back bridge.
 # Arguments: $1 data directory, $2 silo port, $3 console port, $4 client/bridge port, $5 binary.
 # Drive dirs d1-d4 live on the node data directory. HOME stays outside it.
+# The bridge reverse-proxies S3 and serves GET /kv for Fuss read-back.
 # The shell stays in the process group so power_cut kills silo and the bridge.
 set -eu
 data_dir=${1:?node data directory}

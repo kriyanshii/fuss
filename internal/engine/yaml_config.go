@@ -252,6 +252,7 @@ type yamlNemesisAction struct {
 	Weight        int              `yaml:"weight"`
 	RestartDelay  string           `yaml:"restart_delay"`
 	PauseDuration string           `yaml:"pause_duration"`
+	GraceTimeout  string           `yaml:"grace_timeout"`
 	TornWrites    bool             `yaml:"torn_writes"`
 	SectorSize    int              `yaml:"sector_size"`
 	Name          string           `yaml:"name"`
@@ -272,6 +273,7 @@ type yamlNemesisAction struct {
 	jitter             time.Duration
 	restartDelay       time.Duration
 	pauseFor           time.Duration
+	graceFor           time.Duration
 	holdFor            time.Duration
 	diskErrorFor       time.Duration
 	slowDiskFor        time.Duration
@@ -1301,7 +1303,7 @@ func validSectorSize(n int) bool {
 
 func knownNemesisAction(action string) bool {
 	switch action {
-	case "isolate_node", "isolate_client", "isolate_object_store", "partition_halves", "cut_link", "kill_node", "power_cut", "pause_node", "disk_error", "slow_disk", "corrupt_read", "heal_all", "run_command":
+	case "isolate_node", "isolate_client", "isolate_object_store", "partition_halves", "cut_link", "kill_node", "graceful_stop", "power_cut", "pause_node", "disk_error", "slow_disk", "corrupt_read", "heal_all", "run_command":
 		return true
 	default:
 		return false
@@ -1451,6 +1453,9 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.TornWrites && a.Type != "power_cut" {
 		return fmt.Errorf("target-config %s: torn_writes is only valid on power_cut", path)
 	}
+	if strings.TrimSpace(a.GraceTimeout) != "" && a.Type != "graceful_stop" {
+		return fmt.Errorf("target-config %s: grace_timeout is only valid on graceful_stop", path)
+	}
 	if a.ExpectExit != nil && a.Type != "run_command" {
 		return fmt.Errorf("target-config %s: expect_exit is only valid on run_command", path)
 	}
@@ -1529,9 +1534,19 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 	if a.jitter, err = optionalNemesisDuration(path, "jitter", a.Jitter); err != nil {
 		return err
 	}
-	if a.Type == "kill_node" || a.Type == "power_cut" {
+	if a.Type == "kill_node" || a.Type == "power_cut" || a.Type == "graceful_stop" {
 		if a.restartDelay, err = optionalNemesisDuration(path, "restart_delay", a.RestartDelay); err != nil {
 			return err
+		}
+	}
+	if a.Type == "graceful_stop" {
+		if strings.TrimSpace(a.GraceTimeout) == "" {
+			a.GraceTimeout = "2s"
+			a.graceFor = 2 * time.Second
+		} else {
+			if a.graceFor, err = optionalNemesisDuration(path, "grace_timeout", a.GraceTimeout); err != nil {
+				return err
+			}
 		}
 	}
 	if a.Type == "kill_node" && a.Corrupt != nil {
@@ -1568,7 +1583,7 @@ func validateNemesisAction(path string, cfg *yamlTarget, a *yamlNemesisAction) e
 		}
 	}
 	switch a.Type {
-	case "isolate_node", "isolate_client", "isolate_object_store", "kill_node", "disk_error", "slow_disk", "corrupt_read":
+	case "isolate_node", "isolate_client", "isolate_object_store", "kill_node", "graceful_stop", "disk_error", "slow_disk", "corrupt_read":
 		if err := validateNemesisTarget(path, cfg, a); err != nil {
 			return err
 		}

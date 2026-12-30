@@ -498,6 +498,27 @@ func (y *YAMLAdapter) actionForReplay(ev NemesisEvent) yamlNemesisAction {
 			match.Corrupt = nil
 		}
 	}
+	if ev.Action == "graceful_stop" {
+		if raw := nemesisDetail(ev.Details, "restart_delay"); raw != "" {
+			if delay, err := time.ParseDuration(raw); err == nil && delay >= 0 {
+				match.RestartDelay = raw
+				match.restartDelay = delay
+			}
+		} else if slices.Contains(strings.Fields(ev.Details), "restarted") {
+			match.RestartDelay = ""
+			match.restartDelay = 0
+		}
+		if raw := nemesisDetail(ev.Details, "grace_timeout"); raw != "" {
+			if dur, err := time.ParseDuration(raw); err == nil && dur >= 0 {
+				match.GraceTimeout = raw
+				match.graceFor = dur
+			}
+		}
+		if match.graceFor == 0 && strings.TrimSpace(match.GraceTimeout) == "" {
+			match.GraceTimeout = "2s"
+			match.graceFor = 2 * time.Second
+		}
+	}
 	if ev.Action == "power_cut" {
 		beforeErr, _, _ := strings.Cut(ev.Details, "error=")
 		if scope := nemesisDetail(beforeErr, "scope"); scope != "" {
@@ -735,6 +756,18 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 		}
 		ev.Targets = []string{rt.nodeID(idx)}
 		ev.Details = actionDetails(action, y.killNodeLater(t, rt, idx, action.restartDelay, action.Corrupt, rt.corruptAt()))
+	case "graceful_stop":
+		idx, err := y.nemesisTarget(t, action, len(rt.Nodes), rng)
+		if err != nil {
+			ev.Details = actionDetails(action, "error="+err.Error())
+			break
+		}
+		ev.Targets = []string{rt.nodeID(idx)}
+		grace := action.graceFor
+		if grace <= 0 && strings.TrimSpace(action.GraceTimeout) == "" {
+			grace = 2 * time.Second
+		}
+		ev.Details = actionDetails(action, y.gracefulStopLater(rt, idx, grace, action.restartDelay))
 	case "power_cut":
 		indices, err := y.powerCutTargetIndices(t, rt, action, rng)
 		if err != nil {
@@ -818,6 +851,19 @@ func actionDetails(a yamlNemesisAction, extra string) string {
 	}
 	if a.Type == "kill_node" && a.Corrupt != nil {
 		parts = append(parts, "corrupt_mode="+a.Corrupt.Mode, "corrupt_glob="+a.Corrupt.Glob)
+	}
+	if a.Type == "graceful_stop" {
+		if a.RestartDelay != "" {
+			parts = append(parts, "restart_delay="+a.RestartDelay)
+		}
+		grace := a.GraceTimeout
+		if grace == "" && a.graceFor > 0 {
+			grace = a.graceFor.String()
+		}
+		if grace == "" {
+			grace = "2s"
+		}
+		parts = append(parts, "grace_timeout="+grace)
 	}
 	if a.Type == "pause_node" {
 		if a.Scope != "" && a.Scope != "single" {
@@ -1633,6 +1679,21 @@ func (y *YAMLAdapter) killNodeLater(t *BaseTrial, rt *topologyRuntime, idx int, 
 	}
 	extra = append(extra, y.scheduleNodeRestart(rt, idx, gen, delay))
 	return strings.Join(extra, " ")
+}
+
+func (y *YAMLAdapter) gracefulStopLater(rt *topologyRuntime, idx int, grace, delay time.Duration) string {
+	gen, detail, err := y.gracefulStopNode(rt, idx, grace)
+	if err != nil {
+		if detail != "" {
+			return detail + " error=" + err.Error()
+		}
+		return "error=" + err.Error()
+	}
+	restart := y.scheduleNodeRestart(rt, idx, gen, delay)
+	if detail == "" {
+		return restart
+	}
+	return detail + " " + restart
 }
 
 func (y *YAMLAdapter) powerCutTargetIndices(t *BaseTrial, rt *topologyRuntime, action yamlNemesisAction, rng *rand.Rand) ([]int, error) {

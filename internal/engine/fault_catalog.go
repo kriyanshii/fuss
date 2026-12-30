@@ -72,6 +72,7 @@ var catalogFaults = []catalogFault{
 	{Action: "partition_halves", Category: faultCategoryNetwork},
 	{Action: "cut_link", Category: faultCategoryNetwork},
 	{Action: "kill_node", Category: faultCategoryProcess},
+	{Action: "graceful_stop", Category: faultCategoryProcess},
 	{Action: "pause_node", Category: faultCategoryProcess},
 }
 
@@ -87,6 +88,7 @@ func matrixFaultColumns() []string {
 		"partition_halves",
 		"cut_link",
 		"kill_node",
+		"graceful_stop",
 		"pause_node",
 	}
 }
@@ -152,7 +154,7 @@ func faultApplicability(cfg *yamlTarget, fault catalogFault) (FaultStatus, strin
 			return FaultReady, ""
 		}
 		return FaultNA, reasonObjectStore
-	case "kill_node", "pause_node":
+	case "kill_node", "graceful_stop", "pause_node":
 		return FaultReady, ""
 	default:
 		return FaultNA, fmt.Sprintf("unregistered action %q", fault.Action)

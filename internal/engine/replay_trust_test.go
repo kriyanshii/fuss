@@ -108,6 +108,22 @@ func TestReplayTrustOutcomes(t *testing.T) {
 	})
 }
 
+func TestShrinkSignatureEmptySavedReason(t *testing.T) {
+	got := replayFacts{Verdict: "UNKNOWN", CheckReason: "nodes_not_ready", Label: "post-ack"}
+	if !shrinkSignatureMatched("UNKNOWN", "", "", got) {
+		t.Fatal("empty saved check_reason should match a non-empty replay reason")
+	}
+	if shrinkSignatureDiverged("UNKNOWN", "", "", got) {
+		t.Fatal("empty saved check_reason should not diverge")
+	}
+	if shrinkSignatureMatched("UNKNOWN", "nodes_not_ready", "", replayFacts{Verdict: "UNKNOWN", CheckReason: "other"}) {
+		t.Fatal("non-empty saved check_reason must still match exactly")
+	}
+	if !shrinkSignatureDiverged("UNKNOWN", "nodes_not_ready", "", replayFacts{Verdict: "UNKNOWN", CheckReason: "other"}) {
+		t.Fatal("non-empty saved check_reason mismatch must diverge")
+	}
+}
+
 func TestReplayTrustJSONFields(t *testing.T) {
 	want := &replayBundle{Verdict: "FAIL", CheckReason: "rules", Label: "pre-ack", Minimized: true}
 	match := replayFacts{Verdict: "FAIL", CheckReason: "rules", Label: "pre-ack", HasNemesis: true}

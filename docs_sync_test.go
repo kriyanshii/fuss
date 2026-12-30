@@ -20,6 +20,21 @@ func TestREADMEToykvQuickstartCommand(t *testing.T) {
 	}
 }
 
+func TestConfigDocumentsCatalogFaults(t *testing.T) {
+	body := readDoc(t, "skills/fuss/CONFIG.md")
+	for _, action := range engine.CatalogFaultActions() {
+		if !strings.Contains(body, action) {
+			t.Errorf("skills/fuss/CONFIG.md does not document catalog fault %q", action)
+		}
+	}
+	if !strings.Contains(body, "graceful_stop") {
+		t.Fatal("skills/fuss/CONFIG.md does not document graceful_stop")
+	}
+	if !strings.Contains(body, "grace_timeout") {
+		t.Fatal("skills/fuss/CONFIG.md does not document grace_timeout")
+	}
+}
+
 func TestSubcommandsDocumented(t *testing.T) {
 	docs := []string{"README.md", "docs/cli.md", "docs/cli-and-faults.md", "skills/fuss/SKILL.md"}
 	bodies := make([]string, len(docs))

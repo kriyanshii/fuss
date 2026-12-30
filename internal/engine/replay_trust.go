@@ -238,7 +238,7 @@ func shrinkSignatureDiverged(wantVerdict, wantReason, wantLabel string, got repl
 	if got.Verdict != wantVerdict {
 		return true
 	}
-	if got.CheckReason != wantReason {
+	if wantReason != "" && got.CheckReason != wantReason {
 		return true
 	}
 	if wantLabel != "" && got.Label != wantLabel {
@@ -248,7 +248,10 @@ func shrinkSignatureDiverged(wantVerdict, wantReason, wantLabel string, got repl
 }
 
 func shrinkSignatureMatched(wantVerdict, wantReason, wantLabel string, got replayFacts) bool {
-	if got.Verdict != wantVerdict || got.CheckReason != wantReason {
+	if got.Verdict != wantVerdict {
+		return false
+	}
+	if wantReason != "" && got.CheckReason != wantReason {
 		return false
 	}
 	if wantLabel != "" && got.Label != wantLabel {

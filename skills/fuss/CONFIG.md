@@ -687,8 +687,9 @@ re-checks ready. `heal_all` restores every peer, client, and object-store
 proxy link to healthy, including sockets that discarded bytes under `blackhole`.
 
 Actions: `isolate_node`, `isolate_client`, `isolate_object_store`,
-`partition_halves`, `cut_link`, `kill_node`, `power_cut`, `pause_node`,
-`disk_error`, `slow_disk`, `corrupt_read`, `heal_all`. `weight` defaults to 1.
+`partition_halves`, `cut_link`, `kill_node`, `graceful_stop`, `power_cut`,
+`pause_node`, `disk_error`, `slow_disk`, `corrupt_read`, `heal_all`.
+`weight` defaults to 1.
 
 **`kill_node`** sends `SIGKILL` to one node and restarts it after
 `restart_delay`. `target` is `random`, `leader` (needs `node_file`), or a
@@ -712,6 +713,21 @@ use a storage-fault budget of `max(1, (N-1)/2)` distinct replicas, so a
 2-node schedule cannot fault both replicas. On clusters of 3 or more
 replicas, `disk_error`, `corrupt_read`, and `kill_node` `corrupt` share
 that budget.
+
+**`graceful_stop`** sends `SIGTERM` to one node's process group, waits up to
+`grace_timeout` (default `2s`) for the leader and remaining group members to
+exit, escalates to `SIGKILL` if either is still alive, then restarts after
+`restart_delay`. Crashfs state is kept. `target` matches `kill_node`:
+`random`, `leader` (needs `node_file`), or a node index. `grace_timeout`
+must be `>= 0`. The event records `signal=SIGTERM`, `exit_ms`,
+`exit_status`, and `escalated_to_sigkill`.
+
+```yaml
+- type: graceful_stop
+  target: "0"
+  grace_timeout: 2s
+  restart_delay: 1s
+```
 
 **`disk_error`** requires `topology.crash_fs: true`, Linux, and accessible
 `/dev/fuse`. A 1-node or 2-node cluster may use it. The budget is

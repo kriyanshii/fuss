@@ -76,6 +76,20 @@ var catalogFaults = []catalogFault{
 	{Action: "pause_node", Category: faultCategoryProcess},
 }
 
+// CatalogFaultActions returns the unique injectable fault names in catalog order.
+func CatalogFaultActions() []string {
+	seen := make(map[string]struct{}, len(catalogFaults))
+	out := make([]string, 0, len(catalogFaults))
+	for _, fault := range catalogFaults {
+		if _, ok := seen[fault.Action]; ok {
+			continue
+		}
+		seen[fault.Action] = struct{}{}
+		out = append(out, fault.Action)
+	}
+	return out
+}
+
 func matrixFaultColumns() []string {
 	return []string{
 		"power_cut",

@@ -821,7 +821,7 @@ func (y *YAMLAdapter) fireNemesis(t *BaseTrial, rt *topologyRuntime, action yaml
 	default:
 		ev.Details = actionDetails(action, "error=unknown action")
 	}
-	if action.Type == "power_cut" {
+	if action.Type == "power_cut" || action.Type == "graceful_stop" {
 		rt.recordNemesisAt(origin, when, ev)
 	} else {
 		rt.recordNemesis(origin, ev)

@@ -167,7 +167,7 @@ Network actions affect TCP traffic routed through Fuss proxies. Enable `topology
 | Action or trigger | Effect |
 | --- | --- |
 | `kill_node` | Sends `SIGKILL` to one node and restarts it after `restart_delay`. Omit the delay for an immediate restart. Optional `corrupt` mutates one regular file under that node's `data_dir` after the process exits and before restart. |
-| `graceful_stop` | Sends `SIGTERM` to one node's process group, waits up to `grace_timeout` (default `2s`) for a clean exit, escalates to `SIGKILL` if the process is still alive, then restarts after `restart_delay`. Crashfs state is kept. |
+| `graceful_stop` | Sends `SIGTERM` to one node's process group, waits up to `grace_timeout` (default `2s`) for the leader and remaining group members to exit, escalates to `SIGKILL` if either is still alive, then restarts after `restart_delay`. Crashfs state is kept. |
 | `pause_node` | Sends `SIGSTOP` to the targeted node process group(s) (`-pgid`, `scope: single`, `majority`, or `all`) to simulate GC pauses or VM stalls, and schedules `SIGCONT` after `pause_duration` (default `2s`). `heal_all`, end-of-schedule recovery, and teardown resume paused nodes immediately. |
 | `fault.after.file` | Waits until a file matches the configured glob and contains the marker, then applies the one-shot `fault.isolate` or `fault.pause`. |
 | `kill.at: file` | Uses the matching file and marker to time the trial's `SIGKILL`. For a topology, this ends the runner's hold process so the trial can enter its check. Use `kill.at: delay` for a seeded delay. |
@@ -208,7 +208,7 @@ nemesis:
       restart_delay: 1s
 ```
 
-`target` matches `kill_node`: `random`, `leader` (needs `node_file`), or a node index. `grace_timeout` defaults to `2s` and must be `>= 0`. Negative or unparseable values are rejected at load. The event records `signal=SIGTERM`, `exit_ms`, `exit_status`, and `escalated_to_sigkill`. A hang past `grace_timeout` records `escalated_to_sigkill=true` after `SIGKILL`. Crashfs mounts stay live, so unsynced writes remain.
+`target` matches `kill_node`: `random`, `leader` (needs `node_file`), or a node index. `grace_timeout` defaults to `2s` and must be `>= 0`. Negative or unparseable values are rejected at load. The wait covers the leader and any remaining process-group members. The event records `signal=SIGTERM`, `exit_ms`, `exit_status`, and `escalated_to_sigkill`. A hang past `grace_timeout` records `escalated_to_sigkill=true` after `SIGKILL`. Crashfs mounts stay live, so unsynced writes remain.
 
 Fuss does not inject clock skew or warp time. Go reads clocks via vDSO, so faking time on unmodified binaries would need VMs, `ptrace`, or root, which is a [roadmap non-goal](../ROADMAP.md). Target clocks stay non-deterministic. Histories and `nemesis_events.json` share one monotonic `scheduleStart` clock. Pick Workers IO or Antithesis when you need virtualized clock skew; see [architecture-and-comparison.md](architecture-and-comparison.md).
 

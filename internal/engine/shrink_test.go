@@ -895,6 +895,70 @@ check:
 	}
 }
 
+func TestFussShrinkAndReplayAcceptEmptySavedCheckReason(t *testing.T) {
+	const scenario = `
+name: shrink-reason
+binary:
+  default: sh
+topology:
+  nodes: 1
+  data_dir: "${dir}/node${i}"
+  ports: { base: 0 }
+  start: ["/bin/sh", "-c", "if [ ! -f \"${data_dir}/seen\" ]; then touch \"${data_dir}/seen\"; printf '%s\n' up > \"${data_dir}/ready\"; else rm -f \"${data_dir}/ready\"; fi; exec sleep 30"]
+  ready:
+    file: "${data_dir}/ready"
+    contains: up
+    timeout: 120ms
+  stop_grace: 50ms
+nemesis:
+  warmup: 1ms
+  duration: 40ms
+  interval: 10ms
+  quiet_period: 10ms
+  actions:
+    - { type: kill_node, target: "0", restart_delay: 0s }
+    - { type: heal_all }
+check:
+  rules:
+    - else: UNKNOWN
+`
+	root := t.TempDir()
+	t.Setenv("TMPDIR", root)
+	dir := filepath.Join(root, "legacy-empty-reason")
+	events := []NemesisEvent{
+		{TimestampNS: int64(2 * time.Millisecond), Action: "kill_node", Targets: []string{"node_0"}, Details: "restart_delay=0s"},
+		{TimestampNS: int64(8 * time.Millisecond), Action: "heal_all"},
+		{TimestampNS: int64(14 * time.Millisecond), Action: "heal_all"},
+	}
+	if err := writeReplayBundle(dir, writeYAML(t, scenario), "/bin/sh", "shrink-reason", 1, replayFacts{
+		Verdict:        "UNKNOWN",
+		CheckReason:    "",
+		HasNemesis:     true,
+		Nemesis:        events,
+		FailureSummary: "UNKNOWN\n",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var saved replayBundle
+	if err := json.Unmarshal(readTestFile(t, filepath.Join(dir, "bundle.json")), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if saved.CheckReason != "" {
+		t.Fatalf("legacy bundle recorded check_reason %q", saved.CheckReason)
+	}
+
+	code, stdout, stderr := callCLI(t, "-replay-bundle", dir, "-target", "/bin/sh")
+	if code != exitPass {
+		t.Fatalf("replay empty check_reason exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+
+	out := filepath.Join(root, "shrunk-empty-reason")
+	code, stdout, stderr = callCLI(t, "shrink", dir, "-out", out, "-attempts=1")
+	if code != exitPass {
+		t.Fatalf("shrink empty check_reason exit %d\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+}
+
 func TestActionForReplayKillNodeRestartDelay(t *testing.T) {
 	y := &YAMLAdapter{cfg: yamlTarget{Nemesis: yamlNemesis{Actions: []yamlNemesisAction{
 		{Type: "kill_node", Target: "random", RestartDelay: "3s", restartDelay: 3 * time.Second},

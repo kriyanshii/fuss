@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -381,10 +383,185 @@ func TestActionForReplayGracefulStop(t *testing.T) {
 	}
 }
 
+func TestGracefulStopRecordsEntryTimestamp(t *testing.T) {
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{StopGrace: "50ms"}}}
+	rt, _ := spawnDelayedGracefulNode(t, y, 250*time.Millisecond)
+	t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+	origin := time.Now()
+	action := yamlNemesisAction{
+		Type:         "graceful_stop",
+		Target:       "0",
+		GraceTimeout: "1s",
+		graceFor:     time.Second,
+		RestartDelay: "5s",
+		restartDelay: 5 * time.Second,
+	}
+	before := time.Now()
+	y.fireNemesis(nil, rt, action, rand.New(rand.NewSource(1)), origin)
+	after := time.Now()
+	if after.Sub(before) < 200*time.Millisecond {
+		t.Fatalf("graceful_stop returned too quickly: %v", after.Sub(before))
+	}
+
+	rt.mu.Lock()
+	events := append([]NemesisEvent(nil), rt.Nemesis.Events...)
+	rt.mu.Unlock()
+	ev := findNemesisAction(t, events, "graceful_stop")
+	startOff := before.Sub(origin)
+	endOff := after.Sub(origin)
+	ts := time.Duration(ev.TimestampNS)
+	if ts > startOff+80*time.Millisecond {
+		t.Fatalf("timestamp %v recorded after action entry %v; details %q", ts, startOff, ev.Details)
+	}
+	if endOff-ts < 150*time.Millisecond {
+		t.Fatalf("timestamp %v looks like post-wait stamp; action ended at %v; details %q", ts, endOff, ev.Details)
+	}
+	if !strings.Contains(ev.Details, "exit_ms=") {
+		t.Fatalf("missing exit_ms: %q", ev.Details)
+	}
+}
+
+func TestGracefulStopWrapperChildFlushesWithinGrace(t *testing.T) {
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{StopGrace: "50ms"}}}
+	rt, leader, child, flushed := spawnWrapperGracefulNode(t, y, true)
+	t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+	_, detail, err := y.gracefulStopNode(rt, 0, 500*time.Millisecond)
+	if err != nil {
+		t.Fatalf("gracefulStopNode: %v (%s)", err, detail)
+	}
+	if !strings.Contains(detail, "escalated_to_sigkill=false") {
+		t.Fatalf("child flush escalated: %q", detail)
+	}
+	if _, err := os.Stat(flushed); err != nil {
+		t.Fatalf("child was killed before flush completed: %v", err)
+	}
+	assertProcessGone(t, leader)
+	assertProcessGone(t, child)
+}
+
+func TestGracefulStopWrapperChildEscalatesAtGrace(t *testing.T) {
+	y := &YAMLAdapter{cfg: yamlTarget{Topology: yamlTopology{StopGrace: "50ms"}}}
+	rt, leader, child, _ := spawnWrapperGracefulNode(t, y, false)
+	t.Cleanup(func() { _ = y.stopTopology(rt) })
+
+	started := time.Now()
+	_, detail, err := y.gracefulStopNode(rt, 0, 500*time.Millisecond)
+	elapsed := time.Since(started)
+	if err != nil {
+		t.Fatalf("gracefulStopNode: %v (%s)", err, detail)
+	}
+	if !strings.Contains(detail, "escalated_to_sigkill=true") {
+		t.Fatalf("expected SIGKILL escalation, got %q", detail)
+	}
+	if elapsed < 400*time.Millisecond {
+		t.Fatalf("escalated too early after %v: %q", elapsed, detail)
+	}
+	assertProcessGone(t, leader)
+	assertProcessGone(t, child)
+	if err := procAudit(); err != nil {
+		t.Fatalf("proc audit after escalation: %v", err)
+	}
+}
+
 func TestGracefulStopFailedActionDoesNotFire(t *testing.T) {
 	ev := NemesisEvent{Action: "graceful_stop", Targets: []string{"node_0"}, Details: "grace_timeout=2s error=node 0 has no stoppable process"}
 	if nemesisActionExecuted(ev) || nemesisActionFired(ev) || faultActionFired([]NemesisEvent{ev}, "graceful_stop") {
 		t.Fatalf("failed graceful_stop counted as fired: %+v", ev)
+	}
+}
+
+func spawnDelayedGracefulNode(t *testing.T, y *YAMLAdapter, delay time.Duration) (*topologyRuntime, int) {
+	t.Helper()
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	wrapped := fmt.Sprintf(`trap 'sleep %.3f; exit 0' TERM; printf ready > %q; while :; do sleep 0.05; done`, delay.Seconds(), ready)
+	return spawnWatchedShell(t, y, dir, wrapped, ready)
+}
+
+func spawnWrapperGracefulNode(t *testing.T, y *YAMLAdapter, childFlushes bool) (*topologyRuntime, int, int, string) {
+	t.Helper()
+	dir := t.TempDir()
+	ready := filepath.Join(dir, "ready")
+	childReady := filepath.Join(dir, "childready")
+	childPIDPath := filepath.Join(dir, "child.pid")
+	flushed := filepath.Join(dir, "flushed")
+	childTrap := `trap "" TERM`
+	if childFlushes {
+		childTrap = fmt.Sprintf(`trap 'sleep 0.1; printf flushed > %q; exit 0' TERM`, flushed)
+	}
+	child := fmt.Sprintf(`trap "" HUP; %s; printf ready > %q; while :; do sleep 0.05; done`, childTrap, childReady)
+	wrapped := fmt.Sprintf(`trap 'exit 0' TERM
+/bin/sh -c %q &
+echo $! > %q
+while [ ! -f %q ]; do sleep 0.01; done
+printf ready > %q
+wait
+`, child, childPIDPath, childReady, ready)
+	rt, leader := spawnWatchedShell(t, y, dir, wrapped, ready)
+	raw, err := os.ReadFile(childPIDPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	childPID, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || childPID <= 0 {
+		t.Fatalf("child pid %q: %v", raw, err)
+	}
+	return rt, leader, childPID, flushed
+}
+
+func spawnWatchedShell(t *testing.T, y *YAMLAdapter, dir, wrapped, ready string) (*topologyRuntime, int) {
+	t.Helper()
+	cmd := exec.Command("/bin/sh", "-c", wrapped)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			t.Fatal("node did not become ready")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	done := make(chan struct{})
+	n := &topologyNode{
+		Index:    0,
+		PID:      cmd.Process.Pid,
+		DataDir:  dir,
+		cmd:      cmd,
+		waitDone: done,
+		args:     []string{"/bin/sh", "-c", wrapped},
+	}
+	rt := &topologyRuntime{Nodes: []*topologyNode{n}, procs: newProcTracker()}
+	rt.trackProc(cmd)
+	go y.watchCmd(rt, n, cmd, done, n.PID)
+	return rt, n.PID
+}
+
+func assertProcessGone(t *testing.T, pid int) {
+	t.Helper()
+	if pid <= 0 {
+		t.Fatalf("invalid pid %d", pid)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err := syscall.Kill(pid, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			return
+		}
+		if gone, inspected := processGroupOnlyZombies(pid); inspected && gone {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d still alive: %v", pid, err)
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
 }
 

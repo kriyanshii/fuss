@@ -22,29 +22,30 @@ import (
 
 // topologyNode is one peer process in a topology trial.
 type topologyNode struct {
-	Index        int
-	ID           string
-	Role         string
-	Sidecar      bool
-	PID          int
-	Port         int
-	DataDir      string
-	StartTime    time.Time
-	ExitStatus   *int
-	Ready        bool
-	StopHow      string // "SIGTERM", "SIGKILL", or empty if not stopped by us
-	cmd          *exec.Cmd
-	waitDone     chan struct{}
-	args         []string
-	env          []string
-	gen          int
-	pauseGen     int
-	pauseTimer   *time.Timer
-	dead         bool
-	paused       bool
-	restarting   bool
-	powerCutDone chan struct{}
-	cutFailed    bool
+	Index            int
+	ID               string
+	Role             string
+	Sidecar          bool
+	PID              int
+	Port             int
+	DataDir          string
+	StartTime        time.Time
+	ExitStatus       *int
+	Ready            bool
+	StopHow          string // "SIGTERM", "SIGKILL", or empty if not stopped by us
+	cmd              *exec.Cmd
+	waitDone         chan struct{}
+	args             []string
+	env              []string
+	gen              int
+	pauseGen         int
+	pauseTimer       *time.Timer
+	dead             bool
+	paused           bool
+	restarting       bool
+	powerCutDone     chan struct{}
+	cutFailed        bool
+	gracefulStopping bool // watchCmd leaves the process group alive until grace_timeout
 }
 
 // topologyLink is one directed proxy.Link from node From to node To's peer port.
@@ -1730,8 +1731,15 @@ func signalTopologyCmd(cmd *exec.Cmd, signal syscall.Signal) error {
 func (y *YAMLAdapter) watchCmd(rt *topologyRuntime, n *topologyNode, cmd *exec.Cmd, done chan struct{}, pid int) {
 	_ = cmd.Wait()
 	// A launcher can exit before its children. The mount belongs to the
-	// whole process group and must outlive it.
-	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
+	// whole process group and must outlive it. graceful_stop keeps that
+	// group alive until grace_timeout so children can finish flushing.
+	holdGroup := false
+	if rt != nil {
+		rt.mu.Lock()
+		holdGroup = n != nil && n.cmd == cmd && n.gracefulStopping
+		rt.mu.Unlock()
+	}
+	if !holdGroup && cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid {
 		_ = signalTopologyCmd(cmd, syscall.SIGKILL)
 	}
 	noteProcWaited(pid)
@@ -1834,8 +1842,9 @@ func (y *YAMLAdapter) killNode(rt *topologyRuntime, idx int, powerCut bool) (int
 }
 
 // gracefulStopNode sends SIGTERM to the node process group, waits up to grace
-// for a clean exit, and escalates to SIGKILL if the process is still alive.
-// crashfs mounts are left intact so unsynced writes stay on disk.
+// for the leader and remaining group members to exit, and escalates to SIGKILL
+// if either is still alive. crashfs mounts are left intact so unsynced writes
+// stay on disk.
 func (y *YAMLAdapter) gracefulStopNode(rt *topologyRuntime, idx int, grace time.Duration) (int, string, error) {
 	rt.mu.Lock()
 	if rt.Stopped || idx < 0 || idx >= len(rt.Nodes) || rt.Nodes[idx] == nil {
@@ -1858,7 +1867,11 @@ func (y *YAMLAdapter) gracefulStopNode(rt *topologyRuntime, idx int, grace time.
 		_ = signalTopologyCmd(cmd, syscall.SIGCONT)
 	}
 	started := time.Now()
+	// Hold the process group before SIGTERM so watchCmd cannot reap the
+	// leader and immediately SIGKILL children that are still flushing.
+	n.gracefulStopping = true
 	if err := signalTopologyCmd(cmd, syscall.SIGTERM); err != nil && !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+		n.gracefulStopping = false
 		rt.mu.Unlock()
 		return 0, "", fmt.Errorf("graceful_stop node %d: %w", idx, err)
 	}
@@ -1866,21 +1879,38 @@ func (y *YAMLAdapter) gracefulStopNode(rt *topologyRuntime, idx int, grace time.
 	gen := n.gen
 	n.dead = true
 	n.StopHow = "SIGTERM"
+	pgid := 0
+	if cmd.Process != nil {
+		pgid = cmd.Process.Pid
+	}
 	rt.mu.Unlock()
+	defer func() {
+		rt.mu.Lock()
+		if n.cmd == cmd {
+			n.gracefulStopping = false
+		}
+		rt.mu.Unlock()
+	}()
 
 	escalated := false
-	timer := time.NewTimer(grace)
-	select {
-	case <-done:
-		timer.Stop()
-	case <-timer.C:
-		exited := false
-		select {
-		case <-done:
-			exited = true
-		default:
+	deadline := started.Add(grace)
+	leaderDone := false
+	for {
+		if !leaderDone {
+			select {
+			case <-done:
+				leaderDone = true
+			default:
+			}
 		}
-		if !exited {
+		groupAlive := false
+		if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid && pgid > 0 {
+			groupAlive = processGroupAlive(pgid)
+		}
+		if leaderDone && !groupAlive {
+			break
+		}
+		if !time.Now().Before(deadline) {
 			escalated = true
 			_ = signalTopologyCmd(cmd, syscall.SIGKILL)
 			select {
@@ -1893,7 +1923,9 @@ func (y *YAMLAdapter) gracefulStopNode(rt *topologyRuntime, idx int, grace time.
 				n.StopHow = "SIGKILL"
 			}
 			rt.mu.Unlock()
+			break
 		}
+		time.Sleep(5 * time.Millisecond)
 	}
 	if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setpgid && cmd.Process != nil {
 		if err := waitProcessGroupGoneFn(cmd.Process.Pid, 2*time.Second); err != nil {
@@ -1916,6 +1948,20 @@ func (y *YAMLAdapter) gracefulStopNode(rt *topologyRuntime, idx int, grace time.
 }
 
 var waitProcessGroupGoneFn = waitProcessGroupGone
+
+func processGroupAlive(pid int) bool {
+	if pid <= 0 {
+		return false
+	}
+	err := syscall.Kill(-pid, 0)
+	if errors.Is(err, syscall.ESRCH) {
+		return false
+	}
+	if gone, inspected := processGroupOnlyZombies(pid); inspected && gone {
+		return false
+	}
+	return true
+}
 
 func waitProcessGroupGone(pid int, timeout time.Duration) error {
 	if pid <= 0 {
@@ -2041,6 +2087,7 @@ func (y *YAMLAdapter) spawnClaimed(rt *topologyRuntime, idx int, args, env []str
 	n.pauseGen++
 	n.Ready = false
 	n.StopHow = ""
+	n.gracefulStopping = false
 	n.waitDone = done
 	n.args = args
 	n.env = env

@@ -28,6 +28,7 @@ PROJECT_CONTEXT.md
 /examples/dongting/bin/
 /examples/silo/bin/
 /examples/garage/bin/
+/examples/rustfs/bin/
 /examples/oxia/oxia
 /examples/dgraph/dgraph
 /examples/uhaha/uhaha-kvdb

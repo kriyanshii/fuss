@@ -130,7 +130,7 @@ A non-PASS trial exits `1`. `-strict-exit` exits `4` when every failure is incon
 | `-save-failed-bundle` | | Each non-PASS seed under `<dir>/seed-<seed>/`. |
 | `-replay-bundle` | | Replay a saved bundle. Exit 0 means the replay matched the saved verdict. |
 
-`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle. `fuss shrink <bundle-dir>` reduces that bundle's nemesis schedule while keeping the verdict. `fuss explore scenario.yaml` runs the automated sweep → shrink → replay discovery loop. Every flag is in [`docs/cli-and-faults.md`](docs/cli-and-faults.md) and [`docs/cli.md`](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [`STABILITY.md`](STABILITY.md).
+`fuss explain <bundle-dir>` prints a plain-English breakdown of a saved bundle. `fuss shrink <bundle-dir>` reduces that bundle's nemesis schedule while keeping the verdict. `fuss explore scenario.yaml` runs the automated sweep → shrink → replay discovery loop. `fuss faults --config scenario.yaml` lists which registered faults that scenario can run. `fuss matrix examples` shows per-repo fault coverage. Every flag is in [`docs/cli-and-faults.md`](docs/cli-and-faults.md) and [`docs/cli.md`](docs/cli.md). `fuss -h` prints the same list. Exit codes are in [`STABILITY.md`](STABILITY.md).
 
 Do not write into the target's data dir. Fuss does not.
 

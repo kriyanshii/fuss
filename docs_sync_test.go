@@ -332,7 +332,7 @@ func referencedCLIFlags(body string) []string {
 func definedCLIFlags(t *testing.T) map[string]struct{} {
 	t.Helper()
 	out := map[string]struct{}{}
-	for _, path := range []string{"internal/engine/main.go", "explain.go", "init.go"} {
+	for _, path := range []string{"internal/engine/main.go", "internal/engine/fault_cli.go", "explain.go", "init.go"} {
 		for _, m := range flagDefRE.FindAllStringSubmatch(readDoc(t, path), -1) {
 			out[m[1]] = struct{}{}
 		}

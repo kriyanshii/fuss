@@ -312,6 +312,7 @@ workload: {driver: exec_op, exec: {get: [/bin/true]}}
 					trial.Data()["history"] = log
 					trial.Data()["quiet_start_ns"] = int64(100)
 					trial.Data()["quiet_end_ns"] = int64(200)
+					log.Append(history.OpRecord{Op: history.OpPut, Key: "k", Value: "v", CallNS: 1, ReturnNS: 2, Status: history.StatusOK})
 					for i := range tc.okCount {
 						call := 100 + 2*int64(i)
 						log.Append(history.OpRecord{Op: history.OpGet, Target: "leader", CallNS: call, Status: history.StatusOK})

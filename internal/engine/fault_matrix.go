@@ -25,7 +25,8 @@ type FaultMatrixRepo struct {
 	Cells map[string]string `json:"cells"`
 }
 
-// BuildFaultMatrix scans dir for <repo>/scenario_*.yaml and aggregates coverage.
+// BuildFaultMatrix scans dir for top-level scenario YAML files in each
+// <repo>/ folder and aggregates coverage. Nested directories are skipped.
 func BuildFaultMatrix(dir string) (FaultMatrix, error) {
 	dir = filepath.Clean(dir)
 	info, err := os.Stat(dir)
@@ -82,10 +83,15 @@ func listScenarioYAMLs(repoDir string) ([]string, error) {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasPrefix(name, "scenario_") || !strings.HasSuffix(name, ".yaml") {
+		if !strings.HasSuffix(name, ".yaml") && !strings.HasSuffix(name, ".yml") {
 			continue
 		}
-		out = append(out, filepath.Join(repoDir, name))
+		path := filepath.Join(repoDir, name)
+		if _, err := LoadYAMLTarget(path); err != nil {
+			// Non-scenario YAML in an example folder is ignored.
+			continue
+		}
+		out = append(out, path)
 	}
 	sort.Strings(out)
 	return out, nil

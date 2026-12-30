@@ -29,13 +29,16 @@ const (
 
 // OpRecord is one client operation. OldValue is set for cas and
 // ExpectedVersion for vcas. Version is the revision returned by the store.
-// A get with status ok and an empty value is a completed read of a missing key.
+// Found is true when a successful get observed a key, including an empty
+// value. Older history.jsonl files omit Found: a get with status ok and an
+// empty value is then a completed read of a missing key.
 // Target is the address or node the call used. Older history.jsonl files omit it.
 type OpRecord struct {
 	Process         int              `json:"process"`
 	Op              string           `json:"op"`
 	Key             string           `json:"key"`
 	Value           string           `json:"value"`
+	Found           bool             `json:"found,omitempty"`
 	OldValue        string           `json:"old_value,omitempty"`
 	ExpectedVersion *int64           `json:"expected_version,omitempty"`
 	Version         *int64           `json:"version,omitempty"`
@@ -48,6 +51,13 @@ type OpRecord struct {
 	ReturnNS        int64            `json:"return_ns"`
 	Status          string           `json:"status"`
 	Error           string           `json:"error,omitempty"`
+}
+
+// IsAbsent reports whether this record is a missing key under the legacy
+// empty-value convention. A recorded Found value of true keeps an empty
+// string distinct from absence.
+func (r OpRecord) IsAbsent() bool {
+	return !r.Found && r.Value == ""
 }
 
 func (op OpRecord) clone() OpRecord {

@@ -205,6 +205,101 @@ nemesis:
 	}
 }
 
+func TestBuildFaultMatrixDiscoversArbitraryNames(t *testing.T) {
+	root := t.TempDir()
+	writeRepoScenario(t, root, "rqlite", "rqlite-snapshot-kill.yaml", `
+name: rqlite-snapshot-kill
+topology:
+  nodes: 3
+  peers:
+    via_proxy: true
+`)
+	writeRepoScenario(t, root, "etcd", "etcd-partition.yml", `
+name: etcd-partition
+topology:
+  nodes: 3
+  peers:
+    via_proxy: true
+`)
+	writeRepoScenario(t, root, "repkv", "scenario_foo.yaml", `
+name: scenario-foo
+topology:
+  nodes: 1
+`)
+	nested := filepath.Join(root, "rqlite", "bundles", "pass")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "scenario.yaml"), []byte("name: nested\ntopology:\n  nodes: 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	matrix, err := BuildFaultMatrix(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matrix.Repos) != 3 || matrix.Repos[0].Name != "etcd" || matrix.Repos[1].Name != "repkv" || matrix.Repos[2].Name != "rqlite" {
+		t.Fatalf("repos = %+v, want etcd, repkv, rqlite", matrix.Repos)
+	}
+}
+
+func TestBuildFaultMatrixSkipsNonScenarioYAML(t *testing.T) {
+	root := t.TempDir()
+	writeRepoScenario(t, root, "alpha", "alpha.yaml", `
+name: alpha
+topology:
+  nodes: 1
+`)
+	dir := filepath.Join(root, "alpha")
+	if err := os.WriteFile(filepath.Join(dir, "docker-compose.yml"), []byte("services:\n  db:\n    image: postgres\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "target-config.yaml"), []byte("upstream: 127.0.0.1:2379\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	matrix, err := BuildFaultMatrix(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(matrix.Repos) != 1 || matrix.Repos[0].Name != "alpha" {
+		t.Fatalf("repos = %+v, want alpha only", matrix.Repos)
+	}
+}
+
+func TestBuildFaultMatrixExamplesRepoCount(t *testing.T) {
+	examples := "examples"
+	entries, err := os.ReadDir(examples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			want = append(want, entry.Name())
+		}
+	}
+	matrix, err := BuildFaultMatrix(examples)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(want) != 36 {
+		t.Fatalf("examples/ has %d folders, want 36", len(want))
+	}
+	if len(matrix.Repos) != len(want) {
+		got := make([]string, 0, len(matrix.Repos))
+		for _, row := range matrix.Repos {
+			got = append(got, row.Name)
+		}
+		t.Fatalf("matrix repos %d %v, example folders %d %v", len(matrix.Repos), got, len(want), want)
+	}
+	for i, name := range want {
+		if matrix.Repos[i].Name != name {
+			t.Fatalf("repo[%d] = %q, want %q", i, matrix.Repos[i].Name, name)
+		}
+	}
+}
+
 func TestFaultMatrixFormatters(t *testing.T) {
 	report := loadFaultFixture(t, `
 name: format-fixture

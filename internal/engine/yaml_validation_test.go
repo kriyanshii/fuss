@@ -64,6 +64,8 @@ nemesis: {duration: 1s, interval: 1s, actions: [{type: heal_all}]}
 		{"unsupported encoding", "workload: {driver: http_kv, targets: loopback, get: {url: /k, value_encoding: hex}}", "want base64"},
 		{"encoding needs path", "workload: {driver: http_kv, targets: loopback, get: {url: /k, value_encoding: base64}}", "value_encoding requires value_from"},
 		{"error paths shape", "workload: {driver: http_kv, targets: loopback, put: {url: /k, error_from: {path: error}}}", "want a string or a sequence"},
+		{"s3 missing credentials", "workload: {driver: s3_kv, targets: loopback, s3: {bucket: fuss}}", "s3_kv requires workload.s3.bucket, access_key, and secret_key"},
+		{"s3 verify_acks", "workload: {driver: s3_kv, targets: loopback, s3: {bucket: fuss, access_key: a, secret_key: b}}\ncheck: {porcupine: true, verify_acks: true}", "check.verify_acks is not supported for s3_kv"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := LoadYAMLTarget(writeYAML(t, scenario+tc.body)); err == nil || !strings.Contains(err.Error(), tc.want) {

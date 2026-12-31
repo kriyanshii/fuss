@@ -15,12 +15,16 @@ import (
 )
 
 const (
-	OpPut      = "put"
-	OpGet      = "get"
-	OpCas      = "cas"
-	OpVCas     = "vcas"
-	OpTransfer = "transfer"
-	OpReadAll  = "read_all"
+	OpPut         = "put"
+	OpGet         = "get"
+	OpCas         = "cas"
+	OpVCas        = "vcas"
+	OpTransfer    = "transfer"
+	OpReadAll     = "read_all"
+	OpPutIfAbsent = "put_if_absent"
+	OpPutIfMatch  = "put_if_match"
+	OpDelete      = "delete"
+	OpListV2      = "list_v2"
 
 	StatusOK   = "ok"
 	StatusFail = "fail"
@@ -51,6 +55,21 @@ type OpRecord struct {
 	ReturnNS        int64            `json:"return_ns"`
 	Status          string           `json:"status"`
 	Error           string           `json:"error,omitempty"`
+	S3              *S3OpMeta        `json:"s3,omitempty"`
+}
+
+// S3OpMeta carries S3-specific metadata on a single-line history.jsonl OpRecord.
+// Nil for all non-S3 drivers so existing history.jsonl output is unchanged.
+type S3OpMeta struct {
+	OutcomeClass      string   `json:"outcome_class"`
+	ExpectedMatchETag string   `json:"expected_match_etag,omitempty"`
+	ExpectedWriteETag string   `json:"expected_write_etag,omitempty"`
+	ReturnedETag      string   `json:"returned_etag,omitempty"`
+	Prefix            string   `json:"prefix,omitempty"`
+	ListedKeys        []string `json:"listed_keys,omitempty"`
+	HTTPStatus        int      `json:"http_status,omitempty"`
+	S3Code            string   `json:"s3_code,omitempty"`
+	Endpoint          string   `json:"endpoint,omitempty"`
 }
 
 // IsAbsent reports whether this record is a missing key under the legacy
@@ -67,6 +86,11 @@ func (op OpRecord) clone() OpRecord {
 	}
 	if op.Version != nil {
 		op.Version = new(*op.Version)
+	}
+	if op.S3 != nil {
+		meta := *op.S3
+		meta.ListedKeys = append([]string(nil), op.S3.ListedKeys...)
+		op.S3 = &meta
 	}
 	return op
 }

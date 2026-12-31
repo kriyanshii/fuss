@@ -323,6 +323,55 @@ workload:
 
 `start_timeout`, `stop_grace`, `max_line_bytes`, `cmd`, and `env` are rejected on non-pipe drivers. `check.list_append.endpoint` is optional when `workload.driver` is `pipe_op`. Combining `pipe_op` with `check.list_append` rejects `check.porcupine` and `check.set`. An explicit `check.list_append.concurrency` that differs from `workload.workers` is rejected; set `workload.workers` instead. When `txn_timeout` is omitted, `pipe_op` uses `workload.timeout`.
 
+### `driver: s3_kv`
+
+Native single-part S3 driver. Fuss signs path-style requests with SigV4 and
+does not retry. Used with `nemesis` and `check.porcupine`. `check.set` and
+`check.verify_acks` are rejected: durability is a post-heal GET and
+ListObjectsV2 sweep recorded in the same history. Default `workload.timeout`
+is `3s`.
+
+```yaml
+workload:
+  driver: s3_kv
+  workers: 4
+  rate: 8
+  timeout: 3s
+  targets: "${client_addrs}"
+  s3:
+    bucket: fuss
+    region: us-east-1          # default us-east-1
+    access_key: fuss
+    secret_key: fuss-secret
+    key_prefix: k
+    key_count: 6               # default 6 unless workload.keyspace is set
+    payload_bytes: 256
+    enable_conditional: true   # PutIfAbsent / PutIfMatch
+    enable_list_check: true    # ListObjectsV2
+    strict_etag_match: true    # default true
+    stale_etag_percent: 15
+    weights:
+      get: 30
+      put: 25
+      put_if_absent: 15
+      put_if_match: 15
+      delete: 10
+      list_v2: 5
+```
+
+`workload.s3.bucket`, `access_key`, and `secret_key` are required.
+`workload.targets` is the endpoint list. Each completed call writes one
+`history.jsonl` line with optional `s3` metadata. GET misses set `found: false`
+and `value: ""`. Outcomes map onto `ok` / `fail` / `info`. A `412` is `fail`.
+A timeout, reset, or `5xx` is `info`.
+
+The checker is per-key S3 linearizability plus ListObjectsV2 consistency.
+`s3_linearizability_violation` is `NONLINEARIZABLE`. List, corrupt-body, and
+protocol failures are `FAIL` with the matching `s3_*` reason. Indeterminate
+overflow and Porcupine timeout are `UNKNOWN`. Safety still outranks
+`UNAVAILABLE`. Replay and shrink re-run the live trial and enforce the saved
+`(verdict, check_reason, label)` triple.
+
 ## `kill`
 
 `LoadYAMLTarget` accepts `kill.at` of empty, `delay`, or `file`. Anything
@@ -945,6 +994,7 @@ Requires a KV driver with get read-back: `http_kv` needs `workload.get`;
 `exec_op` needs `workload.exec.get` or `workload.exec.command` and rejects
 bank mode; `resp_kv` and `pipe_kv` are accepted. `pipe_op` is rejected
 (`check.verify_acks is not supported for pipe_op; verify acks via FUSS_HISTORY_PATH in check.convergence`).
+`s3_kv` is rejected (`check.verify_acks is not supported for s3_kv; durability is checked by the S3 sweep`).
 `list_append` is rejected. Example: `verify_acks: true`
 
 ### Invariants check (`check.kind: invariants`)
@@ -1205,7 +1255,10 @@ verdict declared by the scenario's check or `properties.always` rules. `PASS`,
 **`property`** (string, optional). Exact built-in check reason or property name
 (`nonlinearizable`, `lost_write`, `eventually_available`, `all_nodes_ready`,
 `bank_conservation`, `bank_negative`, `bank_agreement`, `porcupine`, `set`,
-`bank`, `rules`), or a `properties.always`/`properties.eventually` name
+`bank`, `rules`, `s3_linearizability_violation`, `s3_corrupt_body`,
+`s3_protocol_error`, `s3_indeterminate_branch_limit`, `s3_list_missing_key`,
+`s3_list_ghost_deleted_key`, `s3_list_phantom_key`, `s3_list_duplicate_key`,
+`s3_list_prefix_mismatch`, `s3_durability_sweep`), or a `properties.always`/`properties.eventually` name
 declared in the scenario. Undeclared values fail at load with exit `2`.
 Example: `property: all_nodes_ready`
 

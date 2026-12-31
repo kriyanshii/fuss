@@ -393,6 +393,7 @@ type yamlWorkload struct {
 	Exec                yamlExecWorkload  `yaml:"exec"`
 	Cmd                 []string          `yaml:"cmd"`
 	Env                 map[string]string `yaml:"env"`
+	S3                  yamlS3Workload    `yaml:"s3"`
 	StartTimeout        string            `yaml:"start_timeout"`
 	StopGrace           string            `yaml:"stop_grace"`
 	MaxLineBytes        int               `yaml:"max_line_bytes"`
@@ -401,6 +402,39 @@ type yamlWorkload struct {
 	stopGrace           time.Duration
 	maxLineBytes        int
 	bankAccounts        int
+}
+
+// yamlS3Workload is the optional s3_kv client and mix configuration.
+type yamlS3Workload struct {
+	Bucket            string        `yaml:"bucket"`
+	Region            string        `yaml:"region"`
+	AccessKey         string        `yaml:"access_key"`
+	SecretKey         string        `yaml:"secret_key"`
+	KeyPrefix         string        `yaml:"key_prefix"`
+	KeyCount          int           `yaml:"key_count"`
+	PayloadBytes      int           `yaml:"payload_bytes"`
+	NodeFile          string        `yaml:"node_file"`
+	EnableConditional bool          `yaml:"enable_conditional"`
+	EnableListCheck   bool          `yaml:"enable_list_check"`
+	StrictETagMatch   *bool         `yaml:"strict_etag_match"`
+	StaleETagPercent  int           `yaml:"stale_etag_percent"`
+	Weights           yamlS3Weights `yaml:"weights"`
+}
+
+type yamlS3Weights struct {
+	Get         int `yaml:"get"`
+	Put         int `yaml:"put"`
+	PutIfAbsent int `yaml:"put_if_absent"`
+	PutIfMatch  int `yaml:"put_if_match"`
+	Delete      int `yaml:"delete"`
+	ListV2      int `yaml:"list_v2"`
+}
+
+func (s yamlS3Workload) strictETag() bool {
+	if s.StrictETagMatch == nil {
+		return true
+	}
+	return *s.StrictETagMatch
 }
 
 type yamlKVCall struct {
@@ -897,6 +931,8 @@ func verifyAcksKVReady(cfg *yamlTarget) error {
 			return fmt.Errorf("check.verify_acks needs workload.get")
 		}
 	case "resp_kv", "pipe_kv":
+	case "s3_kv":
+		return fmt.Errorf("check.verify_acks is not supported for s3_kv; durability is checked by the S3 sweep")
 	case "exec_op":
 		if w.isBank() {
 			return fmt.Errorf("check.verify_acks does not apply to exec_op bank mode")
@@ -1041,17 +1077,27 @@ func knownBugAllowedVerdicts(cfg *yamlTarget) map[string]struct{} {
 
 func knownBugAllowedProperties(cfg *yamlTarget) map[string]struct{} {
 	allowed := map[string]struct{}{
-		"nonlinearizable":      {},
-		"lost_write":           {},
-		"eventually_available": {},
-		"all_nodes_ready":      {},
-		"bank_conservation":    {},
-		"bank_negative":        {},
-		"bank_agreement":       {},
-		"porcupine":            {},
-		"set":                  {},
-		"bank":                 {},
-		"rules":                {},
+		"nonlinearizable":               {},
+		"lost_write":                    {},
+		"eventually_available":          {},
+		"all_nodes_ready":               {},
+		"bank_conservation":             {},
+		"bank_negative":                 {},
+		"bank_agreement":                {},
+		"porcupine":                     {},
+		"set":                           {},
+		"bank":                          {},
+		"rules":                         {},
+		"s3_linearizability_violation":  {},
+		"s3_corrupt_body":               {},
+		"s3_protocol_error":             {},
+		"s3_indeterminate_branch_limit": {},
+		"s3_list_missing_key":           {},
+		"s3_list_ghost_deleted_key":     {},
+		"s3_list_phantom_key":           {},
+		"s3_list_duplicate_key":         {},
+		"s3_list_prefix_mismatch":       {},
+		"s3_durability_sweep":           {},
 	}
 	if cfg != nil {
 		for _, p := range cfg.Properties.Always {
@@ -1287,6 +1333,13 @@ func validateProperties(path string, cfg *yamlTarget) error {
 	}
 	if needsRead && cfg.Workload.Driver == "http_kv" && cfg.Workload.Get.URL == "" {
 		return fmt.Errorf("target-config %s: properties porcupine and set need workload.get", path)
+	}
+	if cfg.Workload.Driver == "s3_kv" {
+		for _, prop := range append(append([]yamlProperty{}, p.Always...), p.Eventually...) {
+			if prop.Set != nil {
+				return fmt.Errorf("target-config %s: check.set is not supported for s3_kv", path)
+			}
+		}
 	}
 	if needsRead && cfg.Workload.Driver == "exec_op" && len(cfg.Workload.Exec.Get) == 0 && len(cfg.Workload.Exec.Command) == 0 {
 		return fmt.Errorf("target-config %s: properties porcupine and set need workload.exec.get", path)

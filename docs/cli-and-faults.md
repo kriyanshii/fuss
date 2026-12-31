@@ -129,7 +129,7 @@ check:
 
 `CheckFinalValues` uses the causal-frontier rule. A `StatusOK` write is a legal final value when it returned at or after the latest `StatusOK` call on that key, so overlapping acknowledged writes may each linearize last. A `StatusOK` write that returned before that call is superseded. Every mutating `StatusInfo` write stays legal, because it can still commit at the end of the history, and it does not advance the `StatusOK` frontier. `StatusFail` writes, including a rejected CAS, are excluded. Absence is legal only when the key has no mutating `StatusOK` write, so unanimous amnesia fails. An acknowledged empty-string write (`""`) is a present value: a read-back of `""` is legal, and a missing key is still a lost write.
 
-YAML load and the runtime check both require a KV driver with get read-back. `http_kv` needs `workload.get`. `exec_op` needs `workload.exec.get` or `workload.exec.command`, and rejects bank mode. `resp_kv` and `pipe_kv` are accepted. `pipe_op` is rejected (`check.verify_acks is not supported for pipe_op; verify acks via FUSS_HISTORY_PATH in check.convergence`). `list_append` is rejected. A missing `workload.driver` is rejected.
+YAML load and the runtime check both require a KV driver with get read-back. `http_kv` needs `workload.get`. `exec_op` needs `workload.exec.get` or `workload.exec.command`, and rejects bank mode. `resp_kv` and `pipe_kv` are accepted. `pipe_op` is rejected (`check.verify_acks is not supported for pipe_op; verify acks via FUSS_HISTORY_PATH in check.convergence`). `s3_kv` is rejected (`check.verify_acks is not supported for s3_kv; durability is checked by the S3 sweep`). `list_append` is rejected. A missing `workload.driver` is rejected.
 
 `check.convergence` probes receive `FUSS_HISTORY_PATH` in template variables and `cmd.Env`. The path is a temporary NDJSON file of every `StatusOK` and `StatusInfo` op from the trial history. Fuss removes that file on every convergence exit path. Use it for an external durability probe when `verify_acks` cannot run, including `pipe_op`. See [architecture-and-comparison.md](architecture-and-comparison.md#yaml-target-contract-boundary).
 
@@ -331,13 +331,32 @@ Same binary with fsync on, so a 200 means the write is on disk (`examples/toykv/
 
 Each trial prints `"verdict":"PASS"` (exit 0). Do not write into the target's data dir. Fuss does not. The demo server is [`examples/toykv/README.md`](../examples/toykv/README.md).
 
+## Native S3 driver (`s3_kv`)
+
+`s3_kv` is the in-process single-part S3 workload. It issues Put, Get,
+PutIfAbsent, PutIfMatch, Delete, and ListObjectsV2 against
+`workload.targets`, records one `history.jsonl` `OpRecord` per call, and
+checks the history with the S3 linearizability and list checkers. YAML
+fields are in [skills/fuss/CONFIG.md](../skills/fuss/CONFIG.md).
+
+A linearizable S3 history is `PASS`. A split-brain or stale GET is
+`NONLINEARIZABLE` with `check_reason` `s3_linearizability_violation`. A
+corrupt body, protocol error, or ListObjectsV2 invariant break is `FAIL`
+with the matching `s3_*` reason (`s3_corrupt_body`, `s3_protocol_error`,
+`s3_list_missing_key`, `s3_list_ghost_deleted_key`, `s3_list_phantom_key`,
+`s3_list_duplicate_key`, `s3_list_prefix_mismatch`). Too many unresolved
+indeterminate writes is `UNKNOWN` / `s3_indeterminate_branch_limit`. A
+failed post-restart durability sweep is `FAIL` / `s3_durability_sweep`.
+`fault_during_inflight` still uses `call_ns`/`return_ns` overlap with the
+nemesis timestamp.
+
 ## Persistent NDJSON workers (`pipe_kv` and `pipe_op`)
 
 `exec_op` starts one process per operation. `pipe_kv` and `pipe_op` keep one synchronous worker per `workload.workers` slot and talk NDJSON on stdin/stdout. YAML fields are in [skills/fuss/CONFIG.md](../skills/fuss/CONFIG.md).
 
 ### Why and benchmark
 
-`BenchmarkExecOpVsPipeKV` drives the production `exec_op` and `pipe_kv` call paths against one loopback `toykv` (`-data-dir`, `-addr 127.0.0.1:<port>`). Both helpers are the same compiled Go test binary. The mix is deterministic 50% `put` / 50% `get` over `k0`–`k7` with values `v0`–`v7`. Both drivers use a 1s per-op timeout. Setup starts `toykv` and, for `pipe_kv`, completes the `init` handshake before the timer. Command: `go test -bench='BenchmarkExecOpVsPipeKV' -benchmem -benchtime=2s -count=3 -run='^$' ./internal/engine`. Host: `go version go1.27.4 darwin/arm64`, `darwin arm64`, Apple M4.
+`BenchmarkExecOpVsPipeKV` drives the production `exec_op` and `pipe_kv` call paths against one loopback `toykv` (`-data-dir`, `-addr 127.0.0.1:<port>`). Both helpers are the same compiled Go test binary. The mix is deterministic 50% `put` / 50% `get` over `k0`-`k7` with values `v0`-`v7`. Both drivers use a 1s per-op timeout. Setup starts `toykv` and, for `pipe_kv`, completes the `init` handshake before the timer. Command: `go test -bench='BenchmarkExecOpVsPipeKV' -benchmem -benchtime=2s -count=3 -run='^$' ./internal/engine`. Host: `go version go1.27.4 darwin/arm64`, `darwin arm64`, Apple M4.
 
 | Driver | Workers | Median ops/s | Median ns/op | Speedup vs `exec_op` |
 | --- | ---: | ---: | ---: | ---: |

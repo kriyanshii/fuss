@@ -12,7 +12,16 @@ import (
 	"time"
 
 	"github.com/kriyanshii/fuss/history"
+	"github.com/kriyanshii/fuss/internal/s3check"
+	"github.com/kriyanshii/fuss/internal/s3client"
 )
+
+func s3CheckConfig(spec coreSpec) s3check.CheckConfig {
+	return s3check.CheckConfig{
+		StrictETagMatch: spec.s3StrictETag,
+		Timeout:         spec.porcupineTimeout,
+	}
+}
 
 // coreSpec is one trial's history, the quiet window, and which checkers are on.
 // htmlPath is the -save-bundle directory; an empty path skips the file write.
@@ -23,6 +32,8 @@ type coreSpec struct {
 	quietEnd         int64
 	porcupine        bool
 	porcupineTimeout time.Duration
+	s3               bool
+	s3StrictETag     bool
 	set              bool
 	verifyAcks       bool
 	bank             *yamlBankCheck
@@ -41,7 +52,29 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	var html []byte
 	var summary string
 	porcupineKind := ""
-	if spec.porcupine {
+	s3Reason := ""
+	s3Detail := ""
+	if spec.s3 {
+		res := history.CheckS3(spec.ops, s3CheckConfig(spec))
+		switch {
+		case res.Timeout || res.Reason == "porcupine_timeout":
+			porcupineKind = history.PorcupineTimeout
+		case res.Reason == "empty_history":
+			porcupineKind = history.PorcupineEmpty
+		case !res.Pass:
+			porcupineKind = history.PorcupineIllegal
+			s3Reason = res.Reason
+			s3Detail = res.Detail
+			if s3Detail == "" {
+				s3Detail = res.Reason
+			}
+		default:
+			porcupineKind = history.PorcupinePass
+		}
+		if !res.Pass {
+			problems = append(problems, fmt.Errorf("s3check: %s", s3Detail))
+		}
+	} else if spec.porcupine {
 		report := history.CheckPorcupine(spec.ops, spec.porcupineTimeout)
 		porcupineKind = report.Kind
 		html = report.HTML
@@ -71,6 +104,11 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 	bank := checkBankHistory(spec)
 	verdict, reason := "PASS", ""
 	switch {
+	case spec.s3 && porcupineKind == history.PorcupineIllegal:
+		verdict, reason = s3Verdict(s3Reason)
+		if s3Detail != "" {
+			summary = s3Detail + "\n"
+		}
 	case porcupineKind == history.PorcupineIllegal:
 		verdict, reason = "NONLINEARIZABLE", "nonlinearizable"
 		problems = append(problems, fmt.Errorf("porcupine: history is not linearizable"))
@@ -103,7 +141,11 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 		verdict, reason = "UNKNOWN", "eventually_available"
 		problems = append(problems, fmt.Errorf("eventually_available: %s", evReason))
 	}
-	if verdict == "PASS" && !spec.set && !spec.verifyAcks && spec.bank == nil && kvHistoryWithoutAck(spec.ops) {
+	if verdict == "PASS" && spec.s3 && !s3HistoryHasAckedMutation(spec.ops) {
+		verdict, reason = "UNKNOWN", "no_acknowledged_writes"
+		problems = append(problems, fmt.Errorf("no acknowledged writes"))
+	}
+	if verdict == "PASS" && !spec.s3 && !spec.set && !spec.verifyAcks && spec.bank == nil && kvHistoryWithoutAck(spec.ops) {
 		verdict, reason = "UNKNOWN", "no_acknowledged_writes"
 		problems = append(problems, fmt.Errorf("no acknowledged writes"))
 	}
@@ -120,6 +162,33 @@ func runCoreChecks(spec coreSpec) (CheckResult, []byte) {
 		}
 	}
 	return CheckResult{Verdict: verdict, Reason: reason, Problems: problems, Evidence: evidence, Summary: summary}, html
+}
+
+func s3Verdict(reason string) (string, string) {
+	switch reason {
+	case s3check.ReasonLinearizability:
+		return "NONLINEARIZABLE", reason
+	case s3check.ReasonIndeterminateOverflow, s3check.ReasonTimeout, s3check.ReasonEmptyHistory:
+		return "UNKNOWN", reason
+	default:
+		return "FAIL", reason
+	}
+}
+
+// s3HistoryHasAckedMutation reports whether the S3 history contains at least
+// one acknowledged mutation. GET-only and all-writes-failed histories are
+// vacuous even when the per-key model would otherwise accept them.
+func s3HistoryHasAckedMutation(ops []history.OpRecord) bool {
+	for _, op := range ops {
+		if op.S3 == nil || op.S3.OutcomeClass != string(s3client.OutcomeOK) {
+			continue
+		}
+		switch op.Op {
+		case history.OpPut, history.OpPutIfAbsent, history.OpPutIfMatch, history.OpDelete:
+			return true
+		}
+	}
+	return false
 }
 
 // kvHistoryWithoutAck reports a KV history that completed at least one
@@ -664,6 +733,10 @@ func (y *YAMLAdapter) propertiesNeedReadBack() bool {
 }
 
 func (y *YAMLAdapter) maybeReadBack(t *BaseTrial) {
+	if y.cfg.Workload.Driver == "s3_kv" {
+		t.Data()["read_back_done"] = true
+		return
+	}
 	if !y.propertiesNeedReadBack() {
 		return
 	}
@@ -863,6 +936,27 @@ func (y *YAMLAdapter) applyCheckAllNodesReady(t *BaseTrial, base CheckResult) Ch
 	return base
 }
 
+func (y *YAMLAdapter) applyS3SweepError(t *BaseTrial, cr CheckResult) CheckResult {
+	if y.cfg.Workload.Driver != "s3_kv" {
+		return cr
+	}
+	errText, _ := t.Data()["s3_sweep_error"].(string)
+	if errText == "" {
+		return cr
+	}
+	switch cr.Verdict {
+	case "NONLINEARIZABLE", "FAIL", "LOST WRITE":
+		return cr
+	}
+	return CheckResult{
+		Verdict:  "FAIL",
+		Reason:   "s3_durability_sweep",
+		Evidence: 1,
+		Problems: []error{fmt.Errorf("s3 durability sweep: %s", errText)},
+		Summary:  errText + "\n",
+	}
+}
+
 func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.OpRecord) (bool, string, CheckResult) {
 	if p.hasRuleCheck() {
 		cr := y.evalRules(t, p.yamlCheck, false)
@@ -914,6 +1008,8 @@ func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.O
 		quietEnd:         qe,
 		porcupine:        p.Porcupine != nil,
 		porcupineTimeout: timeout,
+		s3:               y.cfg.Workload.Driver == "s3_kv",
+		s3StrictETag:     y.cfg.Workload.S3.strictETag(),
 		set:              p.Set != nil,
 		verifyAcks:       p.VerifyAcks.enabled(),
 		bank:             bank,
@@ -926,6 +1022,7 @@ func (y *YAMLAdapter) evalDeclared(t *BaseTrial, p yamlProperty, ops []history.O
 	if len(html) > 0 {
 		t.Data()["porcupine_html"] = html
 	}
+	cr = y.applyS3SweepError(t, cr)
 	if cr.Verdict == "PASS" {
 		return true, "", cr
 	}

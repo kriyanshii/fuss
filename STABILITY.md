@@ -6,7 +6,7 @@ This is the v1.0.0 contract. A change to the exit codes, the `-json` keys below,
 
 `unmarshalStrictYAML` decodes with `KnownFields(true)`. An unknown mapping key, at any depth, is a setup error (exit 2). An empty document is an error. Nested keys that `yaml.Node` would otherwise ignore are rejected the same way.
 
-Accepted keys are the `yaml` struct tags in `internal/engine/yaml_config.go` at this tag. Top-level keys:
+Accepted keys are the `yaml` struct tags in `internal/engine/yaml_config.go` at this tag. `workload.driver: s3_kv` adds the optional nested `workload.s3` block (`bucket`, `region`, `access_key`, `secret_key`, `key_prefix`, `key_count`, `payload_bytes`, `node_file`, `enable_conditional`, `enable_list_check`, `strict_etag_match`, `stale_etag_percent`, `weights`). Existing scenarios that omit `s3` still parse. Top-level keys:
 
 `name`, `binary`, `args`, `env`, `data_dir`, `port_base`, `port_mod`, `start`, `health`, `workload`, `kill`, `restart`, `steps`, `topology`, `fault`, `nemesis`, `check`, `properties`, `controls`, `known_bugs`.
 
@@ -46,7 +46,7 @@ Stdout is one JSON object per line. Human text, including a non-PASS `summary.tx
 | --- | --- |
 | `bundle.json` | Always. `format` is `1`. Keys: `format`, `fuss_revision`, `target` (`name`, `binary`, `checksum`, optional `version`), `seed`, `scenario`, `scenario_sha256`, `inputs` (`seed`, `n`, `scenario`), `ack`, `cut`, `read`, `verdict`, optional `minimized`, `no_kill`, `check_reason`, optional `label`, optional `known_bug`, optional `known_bug_issue`, `evidence.topology`. A shrunk bundle also records `repro_matches` and `repro_attempts` from candidate acceptance. |
 | `scenario.yaml` | Always. The checksum in `bundle.json` is of this copy. |
-| `history.jsonl` | One operation per line: `process`, `op`, `key`, `value`, `call_ns`, `return_ns`, `status`. Optional: `old_value`, `expected_version`, `version`, `from`, `to`, `amount`, `balances`, `target`, `error`. `history.edn` is the same history. |
+| `history.jsonl` | One operation per line: `process`, `op`, `key`, `value`, `call_ns`, `return_ns`, `status`. Optional: `found`, `old_value`, `expected_version`, `version`, `from`, `to`, `amount`, `balances`, `target`, `error`, `s3`. `history.edn` is the same history. Non-S3 records omit `s3`. An `s3_kv` record sets `s3.outcome_class` and may set `s3.expected_match_etag`, `s3.expected_write_etag`, `s3.returned_etag`, `s3.prefix`, `s3.listed_keys`, `s3.http_status`, `s3.s3_code`, and `s3.endpoint`. |
 | `nemesis_events.json` | A JSON array. Each event has `timestamp_ns` and `action`. Optional: `targets`, `mode`, `direction`, `flow`, `details`, and the `run_command` fields (`name`, `phase`, `target_node_id`, `target_index`, `cmd`, `heal_cmd`, `at_ms`, `duration_ms`, `timeout_ms`, `on_error`, `expect_exit`, `exit_code`, `timed_out`, `landed`, `stdout_tail`, `stderr_tail`, `pair`). |
 | `summary.txt` | The non-PASS checker text, when there is any. |
 | `invariants.json` | When `check.kind: invariants` produced valid JSONL invariant records. |
@@ -80,14 +80,14 @@ Exit classification precedence for `exec_op`:
 | Exit `0` | `ok` | `ok` (empty stdout on `get` is absent) |
 | Parent `workload.timeout` / context cancellation | `info` | `fail` |
 | Exit `120` (`FUSS_INFO_EXIT_CODE`) | `info` | `fail` |
-| Any other non-zero exit (`1–119`, `121–255`), signal death without timeout, or spawn error | `fail` | `fail` |
+| Any other non-zero exit (`1-119`, `121-255`), signal death without timeout, or spawn error | `fail` | `fail` |
 
 - Trimmed, whitespace-collapsed `stderr` (bounded to 512 bytes) from non-`ok` `exec_op` calls is recorded in the optional `error` field of `history.jsonl` (and carried into `triage.json` `op_excerpt`). Exit `120` is a normal workload `info` outcome, never a harness error.
-- **Backwards compatibility:** Adapters that do not opt in to exit `120` continue to work identically—exiting `0` for `ok`, any other non-zero exit for `fail`, or blocking until `workload.timeout` to record `info` on mutating ops.
+- **Backwards compatibility:** Adapters that do not opt in to exit `120` continue to work identically, exiting `0` for `ok`, any other non-zero exit for `fail`, or blocking until `workload.timeout` to record `info` on mutating ops.
 
 ## `-step-summary` (additive)
 
-`-step-summary <path>` appends a GitHub-flavored Markdown run summary to `<path>`. An empty path (`""`) leaves the flag off, so `-step-summary="$GITHUB_STEP_SUMMARY"` is a no-op in a local shell. `"-"` writes the Markdown to stderr. A file path appends with mode `0644`. The summary is never written to stdout, so `-json` stays one JSON object per line and exit codes `0`–`4` stay unchanged. The summary is written for exits `0`, `1`, `3`, and `4`. A write error prints one warning on stderr and leaves the trial exit code unchanged.
+`-step-summary <path>` appends a GitHub-flavored Markdown run summary to `<path>`. An empty path (`""`) leaves the flag off, so `-step-summary="$GITHUB_STEP_SUMMARY"` is a no-op in a local shell. `"-"` writes the Markdown to stderr. A file path appends with mode `0644`. The summary is never written to stdout, so `-json` stays one JSON object per line and exit codes `0`-`4` stay unchanged. The summary is written for exits `0`, `1`, `3`, and `4`. A write error prints one warning on stderr and leaves the trial exit code unchanged.
 
 ## `-regressions` (additive)
 
@@ -142,7 +142,7 @@ Load rejects the file (stderr, empty stdout, exit `2`) before any node starts wh
 
 - `name` is missing, blank, or duplicated, or is not a token of letters, digits, `_`, `.`, and `-`.
 - `issue` is missing, blank, or contains whitespace. A URL or an issue reference such as `#569` is accepted.
-- `verdict` or `property`, when set, is blank after trimming or is not a known value for the scenario. `verdict` accepts `NONLINEARIZABLE`, `LOST WRITE`, `FAIL`, `UNAVAILABLE`, `REPLICA DIVERGENCE`, `CONVERGENCE TIMEOUT`, or a custom non-`PASS`/non-`UNKNOWN` verdict declared in the scenario's check or `properties.always` rules (`PASS`, `UNKNOWN`, `porcupine_timeout`, and undeclared values fail at load with exit `2`). `property` accepts built-in check reasons and property names (`nonlinearizable`, `lost_write`, `eventually_available`, `all_nodes_ready`, `bank_conservation`, `bank_negative`, `bank_agreement`, `porcupine`, `set`, `bank`, `rules`) or a `properties.always`/`properties.eventually` name declared in the scenario; undeclared values fail at load with exit `2`.
+- `verdict` or `property`, when set, is blank after trimming or is not a known value for the scenario. `verdict` accepts `NONLINEARIZABLE`, `LOST WRITE`, `FAIL`, `UNAVAILABLE`, `REPLICA DIVERGENCE`, `CONVERGENCE TIMEOUT`, or a custom non-`PASS`/non-`UNKNOWN` verdict declared in the scenario's check or `properties.always` rules (`PASS`, `UNKNOWN`, `porcupine_timeout`, and undeclared values fail at load with exit `2`). `property` accepts built-in check reasons and property names (`nonlinearizable`, `lost_write`, `eventually_available`, `all_nodes_ready`, `bank_conservation`, `bank_negative`, `bank_agreement`, `porcupine`, `set`, `bank`, `rules`, `s3_linearizability_violation`, `s3_corrupt_body`, `s3_protocol_error`, `s3_indeterminate_branch_limit`, `s3_list_missing_key`, `s3_list_ghost_deleted_key`, `s3_list_phantom_key`, `s3_list_duplicate_key`, `s3_list_prefix_mismatch`, `s3_durability_sweep`) or a `properties.always`/`properties.eventually` name declared in the scenario; undeclared values fail at load with exit `2`.
 - Both `reason_regex` and `log_regex` are empty. An entry cannot match on `verdict` or `property` alone.
 - `reason_regex` or `log_regex` does not compile. An unknown key is the same strict-YAML setup error as any other unknown field.
 
@@ -167,7 +167,7 @@ Exit precedence for a live sweep is `130`/`143`, then `2`, then `3`, then `1`, t
 
 ## `topology.crash_fs_io_mode` (additive, v1.1.0)
 
-`topology.crash_fs_io_mode` selects the FUSE I/O mode for `crash_fs` mounts: `"write_through"` (default when omitted; cached reads and `MAP_SHARED` `mmap` with synchronous write-through `FUSE_WRITE` and `CAP_WRITEBACK_CACHE` disabled) or `"direct"` (opt-in v1.0.0 `FOPEN_DIRECT_IO` mode). Any other value—including whitespace-padded values—or setting `crash_fs_io_mode` when `topology.crash_fs` is `false` is a setup error (exit `2`). Existing v1.0.0 scenarios that omit `crash_fs_io_mode` default to `"write_through"` and remain valid unchanged.
+`topology.crash_fs_io_mode` selects the FUSE I/O mode for `crash_fs` mounts: `"write_through"` (default when omitted; cached reads and `MAP_SHARED` `mmap` with synchronous write-through `FUSE_WRITE` and `CAP_WRITEBACK_CACHE` disabled) or `"direct"` (opt-in v1.0.0 `FOPEN_DIRECT_IO` mode). Any other value, including whitespace-padded values, or setting `crash_fs_io_mode` when `topology.crash_fs` is `false` is a setup error (exit `2`). Existing v1.0.0 scenarios that omit `crash_fs_io_mode` default to `"write_through"` and remain valid unchanged.
 
 ## `check.kind: invariants` (additive)
 
@@ -185,7 +185,7 @@ check:
 - **Validation (exit `2`):** `check.kind` accepts `""` or `"invariants"`. `kind: invariants` requires a non-empty `command` (argv list or `{command: [...]}` without `as`/`contains`), optional positive `timeout` (default `60s`), and optional `env` map. It cannot be combined with `for_each`, `http`, `miss_verdict`, `file_count`, `record_count`, `rules`, `porcupine`, `set`, or `eventually_available`.
 - **Read-only environment variables:** Before running the command, Fuss writes `nemesis_events.json` into the trial directory and exports `FUSS_TRIAL_DIR`, `FUSS_DATA_DIR`, `FUSS_FAULT_EVENTS_PATH`, `FUSS_NODE_URLS`, `FUSS_SEED`, and `FUSS_IS_CONTROL` (`"1"` for control trials, `"0"` otherwise).
 - **Strict JSONL stdout protocol:** Blank lines are ignored; each non-blank line must be a JSON object with non-empty `name`, `kind` (`"always"` or `"sometimes"`), required boolean `passed`, and optional `detail` (unknown keys and duplicate `name`s are rejected). Non-zero exit, timeout, zero lines, or invalid JSONL classifies as `UNKNOWN` (`ClassInconclusive`, exit `4` under `-strict-exit`).
-- **Classification & sweep aggregation:** All `always` passing with exit `0` is `PASS` (subject to workload ack evidence when a workload driver ran). Any `always` with `passed: false` is `FAIL` (`ClassCorrectnessFail`) with `check_reason` set to the first failed invariant's `name` so `known_bugs` (`property` / `reason_regex` / `log_regex`), `-replay-bundle`, and `-auto-shrink` target it cleanly. When multiple `always` invariants fail in the same trial, `known_bugs` classifies the trial as `ClassKnownFail` only when every failed invariant is matched by a rule—an unmatched novel invariant keeps the trial as `ClassCorrectnessFail`. `sometimes` records aggregate across live trials (`min_hits: 1`), surfacing in `-json` `summary.properties`, `UNMET_SOMETIMES`, and `-junit-xml`. Saved bundles include `invariants.json` and `fuss explain` renders failed `always` invariants and unobserved `sometimes` entries.
+- **Classification & sweep aggregation:** All `always` passing with exit `0` is `PASS` (subject to workload ack evidence when a workload driver ran). Any `always` with `passed: false` is `FAIL` (`ClassCorrectnessFail`) with `check_reason` set to the first failed invariant's `name` so `known_bugs` (`property` / `reason_regex` / `log_regex`), `-replay-bundle`, and `-auto-shrink` target it cleanly. When multiple `always` invariants fail in the same trial, `known_bugs` classifies the trial as `ClassKnownFail` only when every failed invariant is matched by a rule. An unmatched novel invariant keeps the trial as `ClassCorrectnessFail`. `sometimes` records aggregate across live trials (`min_hits: 1`), surfacing in `-json` `summary.properties`, `UNMET_SOMETIMES`, and `-junit-xml`. Saved bundles include `invariants.json` and `fuss explain` renders failed `always` invariants and unobserved `sometimes` entries.
 
 ## `topology.roles` (additive)
 

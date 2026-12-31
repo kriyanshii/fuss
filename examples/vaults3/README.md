@@ -65,3 +65,27 @@ The static admin pair in the scenario is `vaults3-admin` / `fuss-vaults3-secret-
 ## Client
 
 `examples/vaults3/s3op` maps fuss key `k<n>` to bucket `b-<n>` and object `dir1/dir2/dir3/k-<n>`. Exit 0 is an HTTP 200 (CreateBucket may be 409 `BucketAlreadyExists`). A get that exits 0 with empty stdout is a definitive absence. Exit 120, or `FUSS_INFO_EXIT_CODE`, is an uncertain mutating call and is not a failed write.
+
+## Native `s3_kv`
+
+[`vaults3-s3kv.yaml`](vaults3-s3kv.yaml) is the crashfs `graceful_stop` scenario. [`vaults3-s3kv-0fault.yaml`](vaults3-s3kv-0fault.yaml) is the 0-fault control: `crash_fs: false`, `heal_all` only, `rate: 20`, `key_count: 32`. Both use the in-process `s3_kv` driver. Verdicts below are the Fuss `-json` `verdict` field. Not run in CI.
+
+`docs/HARDENING.md` at tag `v5.0.23` says:
+
+> **Atomic file writes**: PutObject writes to temp file then renames, preventing corruption from concurrent writes
+
+> **Conditional request handling**: `If-Match`/`If-None-Match` ETag checks prevent lost updates (412 Precondition Failed)
+
+macOS arm64, unmodified release binary `vaults3 v5.0.23` (`06b14cb06e71961ad596f33c341e5041a1481a06`), checksum `sha256:ed4c34a31e6e0067e986290b16638e4fa2089b167d765c2c9a631f1d4e61b9ef`, fuss `8d7b96440c634bd000daae4086e99629ce963826`:
+
+```sh
+./fuss -target-config examples/vaults3/vaults3-s3kv-0fault.yaml \
+  -n=1 -seed=101 -json -target /path/to/vaults3 \
+  -save-bundle /tmp/vaults3-s3kv-0fault-seed-101
+```
+
+Saved 0-fault seed 101 printed `NONLINEARIZABLE` with `check_reason` `s3_linearizability_violation`. `summary.txt` names key `kk0` (29 definite ops). A later live re-run of the same seed printed `NONLINEARIZABLE` with `acks=1243`. `-replay-bundle ... -repeat 10 -json` printed `outcome=REPRODUCED`, `matched=10`, `diverged=false`, `repro_rate=10/10`, `repro_verdicts={"NONLINEARIZABLE":10}`, `acks=12121`. `fuss shrink` reduced the schedule to the recovery `heal_all` and reproduced 3/3.
+
+On that saved history, `history.jsonl` op 876 is an acknowledged PUT of `kk0` token `c5-s114` with ETag `d6df1343f63cd95ea1a9a93172caf5a4`. Op 948 is an `If-Match` PUT of token `c1-s115` against that ETag and is indeterminate. Sweep GET op 950 returned body token `c1-s115` with ETag `d6df1343f63cd95ea1a9a93172caf5a4`. The encoded 256-byte payload for `c1-s115` has MD5 `992916112536276c2e1ac8a5c9b56b04`.
+
+The same 0-fault YAML on pin `1794fa5c` printed `NONLINEARIZABLE` / `s3_linearizability_violation` on seeds 101, 202, and 303. Faulted [`vaults3-s3kv.yaml`](vaults3-s3kv.yaml) on that pin also printed `NONLINEARIZABLE` on those three seeds.

@@ -98,7 +98,7 @@ A later `-n=10 -seed=1` 0-fault control did not stay clean. `scenario_rustfs_2no
 
 ### Power cut
 
-Existing mixed [`scenario_rustfs_2node_strict.yaml`](scenario_rustfs_2node_strict.yaml) seeds 1–3 all printed `verdict: PASS` with `acks=155`. The random two-slot schedule did not fire every listed fault on every seed:
+Existing mixed [`scenario_rustfs_2node_strict.yaml`](scenario_rustfs_2node_strict.yaml) seeds 1-3 all printed `verdict: PASS` with `acks=155`. The random two-slot schedule did not fire every listed fault on every seed:
 
 | Seed | Verdict | acks | `power_cut` | `disk_error` fired / I/O hits | `sometimes` |
 | --- | --- | --- | --- | --- | --- |
@@ -116,7 +116,7 @@ Those `UNMET_SOMETIMES` seeds are unverified for the missing fault. Dedicated [`
 
 ### Storage faults
 
-[`scenario_rustfs_storage_faults.yaml`](scenario_rustfs_storage_faults.yaml) seeds 1–3:
+[`scenario_rustfs_storage_faults.yaml`](scenario_rustfs_storage_faults.yaml) seeds 1-3:
 
 | Seed | Verdict | `check_reason` | acks | `disk_error` fired / I/O hits | `slow_disk` fired / I/O hits | `power_cut` |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -147,6 +147,22 @@ Direct I/O is compatible with this RustFS binary: every existing scenario alread
 | `corrupt_part` | 3 | `PASS` | 179 | 2 / 224, 199 |
 
 GET checks the SHA-256 of the recorded value, so a `PASS` means the client did not observe a corrupted payload. Node stdout logs captured by the harness did not contain `bitrot` or `hash mismatch` lines; those files only recorded process start. Detection versus silent reconstruction is therefore not decided from those logs.
+
+## Native `s3_kv`
+
+[`rustfs-s3kv.yaml`](rustfs-s3kv.yaml) is the 2-node 0-fault control: `crash_fs: false`, `heal_all` only, `rate: 20`, `key_count: 32`. Targets are the RustFS S3 listen ports. Verdicts below are the Fuss `-json` `verdict` field. Not run in CI.
+
+Linux arm64 container, unmodified RustFS `1.1.0`, checksum `sha256:2ecfd96c0b1e5394f9f0843342277ef4b7b4997260660055c0366ed6c8c0065f`, fuss `8d7b96440c634bd000daae4086e99629ce963826`:
+
+| Seed | Verdict | `check_reason` | acks |
+| --- | --- | --- | --- |
+| 101 | `FAIL` | `s3_list_phantom_key` | 1336 |
+| 202 | `PASS` | | 2227 |
+| 303 | `PASS` | | 2211 |
+
+Seed 101 `summary.txt` says ListObjectsV2 op 630 returned key `kk30/` with no write invoked before return. `-replay-bundle ... -repeat 10 -json` printed `outcome=NOT_REPRODUCED`, `matched=0`, `passed=10`, `diverged=false`, `repro_rate=0/10`, `repro_verdicts={"PASS":10}`, `acks=21647`. The finding is below the `RULEBOOK.md` filing bar.
+
+An earlier 0-fault sweep on a dirty pre-commit tree printed `PASS` on seeds 101, 202, and 303. A crashfs `graceful_stop` sweep on that same dirty tree printed `PASS` on seeds 101 and 303 and `FAIL` / `s3_list_phantom_key` on seed 202 (`kk0/`); that seed 202 replay was also `NOT_REPRODUCED`.
 
 ## Limits
 

@@ -1,0 +1,73 @@
+# 2-node RustFS s3_kv control. crash_fs is off so this can run as a clean
+# comparison. heal_all is the no-op nemesis stand-in. Targets are the RustFS
+# S3 listen ports, not the pipe_kv bridge ports. Not run in CI.
+name: rustfs-s3kv
+binary:
+  default: rustfs
+  extra: ["./examples/rustfs/bin/rustfs"]
+env:
+  RUSTFS_ACCESS_KEY: RUSTFSFUSSACCESS
+  RUSTFS_SECRET_KEY: fuss-rustfs-secret-key
+  RUSTFS_RPC_SECRET: fuss-rustfs-rpc-secret
+  RUSTFS_BUCKET: fuss
+topology:
+  nodes: 2
+  crash_fs: false
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/sh
+    - examples/rustfs/scripts/start-node.sh
+    - "${i}"
+    - "${dir}"
+    - "${data_dir}"
+    - "${port}"
+    - "${client_port}"
+    - "${binary}"
+    - "2"
+    - "${addr_node_0}"
+    - "${addr_node_1}"
+  ready:
+    command:
+      - /bin/sh
+      - examples/rustfs/scripts/ready.sh
+      - "${port}"
+    contains: READY
+    timeout: 90s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 12s
+  interval: 12s
+  quiet_period: 6s
+  actions:
+    - type: heal_all
+      weight: 1
+workload:
+  driver: s3_kv
+  workers: 8
+  rate: 20
+  timeout: 3s
+  targets: "${addr_node_0},${addr_node_1}"
+  s3:
+    bucket: fuss
+    region: us-east-1
+    access_key: RUSTFSFUSSACCESS
+    secret_key: fuss-rustfs-secret-key
+    key_prefix: k
+    key_count: 32
+    payload_bytes: 256
+    enable_conditional: true
+    enable_list_check: true
+    strict_etag_match: true
+check:
+  porcupine:
+    timeout: 10s
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+  eventually:
+    - all_nodes_ready: true

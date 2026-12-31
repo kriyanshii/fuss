@@ -84,7 +84,17 @@ The same configs with `mode: reset` (the copies in `notes/runs/etcd-serializable
 
 ## Network scenarios
 
-`scenario_etcd_network_asymmetric.yaml` and `scenario_etcd_client.yaml` cover the peer- and client-plane columns that were still `ready` on this tree: `cut_link`, `partition_halves`, and `isolate_client`. Both files keep etcd **v3.7.4**, `proxy_mode: per_node_owned`, `peers.via_proxy: true`, and `client_via_proxy: true`. Clients talk to `${client_addrs}`. Each member advertises its client proxy. Reads are linearizable gateway ranges (`serializable` omitted). `graceful_stop` is not a registered action on this tree, so these scenarios do not schedule it.
+`scenario_etcd_network_asymmetric.yaml` and `scenario_etcd_client.yaml` cover the peer- and client-plane columns that were still `ready` on this tree: `cut_link`, `partition_halves`, and `isolate_client`. Both files keep etcd **v3.7.4**, `proxy_mode: per_node_owned`, `peers.via_proxy: true`, and `client_via_proxy: true`. Clients talk to `${client_addrs}`. Each member advertises its client proxy. Reads are linearizable gateway ranges (`serializable` omitted). `graceful_stop` is supported (landed in PR #95, commits `8318590` and `6fd425e`; see `docs/cli-and-faults.md` lines 170 and 200). Run `examples/etcd/graceful-stop.yaml` to exercise `SIGTERM` leadership handoff (`grace_timeout: 5s`) followed by `SIGKILL` escalation (`grace_timeout: 250ms`) and restart over preserved `crashfs` state.
+
+Linux arm64 `/dev/fuse` seeds 101, 202, and 303, etcd v3.7.4, judged from Fuss `-json`:
+
+| Seed | Verdict | acks | Firings (`timestamp_ns`, `grace_timeout`, `exit_ms`, `escalated_to_sigkill`) |
+| --- | --- | --- | --- |
+| 101 | `PASS` | 429 | `5001422919` 5s 1113 false; `15002728507` 250ms 255 true |
+| 202 | `PASS` | 435 | `5001853460` 250ms 252 true; `15001879798` 5s 1109 false |
+| 303 | `PASS` | 421 | `5001400461` 5s 1113 false; `15002256090` 5s 1114 false |
+
+Seed 101 printed trial `PASS` and summary `UNMET_SOMETIMES fault_during_inflight`. Seeds 202 and 303 passed every property, including `fault_during_inflight`.
 
 Keep trial directories and `-save-bundle` output outside the git worktree:
 

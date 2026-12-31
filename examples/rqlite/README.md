@@ -296,7 +296,15 @@ An explicit `-seed=4 -n=1 -save-bundle` run of `rqlite-powercut-all-torn.yaml` a
 
 ## Network scenarios
 
-`scenario_rqlite_cut_link.yaml` and `scenario_rqlite_client.yaml` cover the columns that were still `ready` on this tree: `cut_link` and `isolate_client`. `partition_halves` was already covered by `rqlite-stress.yaml`. Both new files reuse the v10.8.1 three-node harness (`start-node.sh`, `ready.sh`, `kv-op.sh` / `kv_op.py`) with acknowledged writes. There is no separate `rqliteworker` binary. Topology is `proxy_mode: per_node_owned`, `peers.via_proxy: true`, and `client_via_proxy: true`. Gets set `RQLITE_READ_LEVEL=linearizable`, so `kv_op.py` queries `/db/query?level=linearizable`. Snapshot docs still pin **v10.10.0**; these network runs used **v10.8.1** (`bd9f40e0`). `graceful_stop` is not a registered action on this tree, so these scenarios do not schedule it.
+`scenario_rqlite_cut_link.yaml` and `scenario_rqlite_client.yaml` cover the columns that were still `ready` on this tree: `cut_link` and `isolate_client`. `partition_halves` was already covered by `rqlite-stress.yaml`. Both new files reuse the v10.8.1 three-node harness (`start-node.sh`, `ready.sh`, `kv-op.sh` / `kv_op.py`) with acknowledged writes. There is no separate `rqliteworker` binary. Topology is `proxy_mode: per_node_owned`, `peers.via_proxy: true`, and `client_via_proxy: true`. Gets set `RQLITE_READ_LEVEL=linearizable`, so `kv_op.py` queries `/db/query?level=linearizable`. Snapshot docs still pin **v10.10.0**; these network runs used **v10.8.1** (`bd9f40e0`). `graceful_stop` is supported (landed in PR #95, commits `8318590` and `6fd425e`; see `docs/cli-and-faults.md` lines 170 and 200). Run `examples/rqlite/graceful-stop.yaml` to exercise HashiCorp Raft `SIGTERM` leadership handoff and SQLite WAL flush (`grace_timeout: 5s`), followed by `SIGKILL` escalation (`grace_timeout: 10ms`) and restart over preserved `crashfs` state. A 250ms grace window let rqlited v10.8.1 exit in 34–93ms without escalating.
+
+Linux arm64 `/dev/fuse` seeds 101, 202, and 303 with `grace_timeout: 10ms` on the short action, rqlited v10.8.1, judged from Fuss `-json`. Every trial `PASS`:
+
+| Seed | Verdict | acks | Firings (`timestamp_ns`, `grace_timeout`, `exit_ms`, `escalated_to_sigkill`) |
+| --- | --- | --- | --- |
+| 101 | `PASS` | 423 | `5000304168` 5s 89 false; `15001408798` 10ms 13 true |
+| 202 | `PASS` | 440 | `5001121919` 10ms 15 true; `15001580591` 5s 46 false |
+| 303 | `PASS` | 423 | `5000919210` 5s 52 false; `15001067423` 5s 231 false |
 
 Keep the `rqlited` binary out of git tracking (`examples/rqlite/rqlited` is gitignored). Keep trial directories and `-save-bundle` output outside the git worktree:
 

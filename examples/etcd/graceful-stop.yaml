@@ -1,0 +1,78 @@
+# etcd graceful_stop of the tracked leader. Fuss has no per-action `at:`
+# clock, so warmup 5s, duration 11s, and interval 10s fire twice: near 5s
+# and near 15s. Each fire draws one of the two graceful_stop actions.
+# crash_fs requires Linux and /dev/fuse. Not run in CI.
+name: etcd-graceful-stop-handoff
+binary:
+  default: etcd
+  extra: ["./examples/etcd/etcd"]
+topology:
+  nodes: 3
+  crash_fs: true
+  crash_fs_io_mode: write_through
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+  proxy_mode: per_node_owned
+  peers:
+    port_name: peer
+    via_proxy: true
+  start:
+    - /bin/sh
+    - examples/etcd/start-node.sh
+    - "${i}"
+    - "${data_dir}"
+    - "${binary}"
+    - "${port}"
+    - "${client_port}"
+    - "${node_proxy_addr_${i}}"
+    - "${client_proxy}"
+    - "node_0=http://${node_proxy_addr_0},node_1=http://${node_proxy_addr_1},node_2=http://${node_proxy_addr_2}"
+    - "${dir}"
+    - "${seed}"
+  ready:
+    command:
+      - /bin/sh
+      - -c
+      - curl -sf "http://127.0.0.1:${client_port}/livez"
+    contains: ok
+    timeout: 20s
+  stop_grace: 2s
+nemesis:
+  warmup: 5s
+  duration: 11s
+  interval: 10s
+  quiet_period: 8s
+  node_file: "${dir}/leader_node"
+  actions:
+    - type: graceful_stop
+      target: leader
+      node_file: "${dir}/leader_node"
+      grace_timeout: 5s
+      restart_delay: 2s
+    - type: graceful_stop
+      target: leader
+      node_file: "${dir}/leader_node"
+      grace_timeout: 250ms
+      restart_delay: 2s
+workload:
+  driver: exec_op
+  workers: 4
+  rate: 24
+  keyspace: 8
+  timeout: 3s
+  targets: "${client_addrs}"
+  exec:
+    command: ["/bin/sh", "examples/etcd/kv-op.sh", "${op}", "${target}", "${key}", "${value}", "${old}"]
+    cas: ["/bin/sh", "examples/etcd/kv-op.sh", "cas", "${target}", "${key}", "${value}", "${old}"]
+properties:
+  always:
+    - porcupine: {timeout: 20s}
+    - set: {}
+  eventually:
+    - eventually_available: {min_ok: 5}
+  sometimes:
+    - fault_action_fired: {action: graceful_stop}
+      min_hits: 1
+    - fault_during_inflight: {}

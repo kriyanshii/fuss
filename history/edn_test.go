@@ -65,3 +65,33 @@ func TestWriteEDNSameTimestampAndEscapes(t *testing.T) {
 		t.Fatalf("EDN output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 }
+
+func TestWriteEDNS3Meta(t *testing.T) {
+	plain := []OpRecord{
+		{Process: 1, Op: OpPut, Key: "k1", Value: "v42", CallNS: 100, ReturnNS: 200, Status: StatusOK},
+	}
+	gotPlain := string(WriteEDN(plain, nil))
+	if strings.Contains(gotPlain, ":s3") {
+		t.Fatalf("non-S3 EDN gained :s3:\n%s", gotPlain)
+	}
+
+	ops := []OpRecord{
+		{
+			Process: 1, Op: OpPut, Key: "k0", Value: "c1-s1", CallNS: 10, ReturnNS: 20, Status: StatusOK,
+			S3: &S3OpMeta{OutcomeClass: "ok", ExpectedWriteETag: "etag1", ReturnedETag: "etag1", HTTPStatus: 200, Endpoint: "http://127.0.0.1:9"},
+		},
+		{
+			Process: 1, Op: OpListV2, CallNS: 30, ReturnNS: 40, Status: StatusOK,
+			S3: &S3OpMeta{OutcomeClass: "ok", Prefix: "k", ListedKeys: []string{"k0"}, HTTPStatus: 200},
+		},
+	}
+	got := string(WriteEDN(ops, nil))
+	for _, want := range []string{
+		`:s3 {:outcome_class "ok", :expected_write_etag "etag1", :returned_etag "etag1", :http_status 200, :endpoint "http://127.0.0.1:9"}`,
+		`:s3 {:outcome_class "ok", :prefix "k", :listed_keys ["k0"], :http_status 200}`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("missing %s\n%s", want, got)
+		}
+	}
+}

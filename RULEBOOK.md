@@ -44,6 +44,12 @@ read it before you test it. That reading will be part of the report.
 - The check gives pass or fail. Nothing in between.
 - It reads only from outside: the target's own output, its documented
   commands or API, and a record Fuss writes outside the target.
+- An `s3_kv` history is judged from `history.jsonl` only. Per-key
+  linearizability failures are `NONLINEARIZABLE` /
+  `s3_linearizability_violation`. ListObjectsV2, corrupt-body, and protocol
+  failures are `FAIL` with the matching `s3_*` reason. An empty S3 history
+  is `UNKNOWN` / `empty_history`. A post-restart durability sweep that
+  cannot run is `FAIL` / `s3_durability_sweep`.
 - Before trusting it, show that it catches a broken state, staged outside the
   target's real state, or a real past bug. If the check never fails on a run
   that is known to be bad, it proves nothing. A control may stage a broken
@@ -86,9 +92,9 @@ that teaches.
 A finding is judged from 10 `-replay-bundle -repeat 10` trials of one seed,
 plus 0-fault controls that pass 10/10.
 
-- **Tier 1 — Deterministic (`10/10`).** All 10 trials match the original
+- **Tier 1: Deterministic (`10/10`).** All 10 trials match the original
   `(verdict, reason, label)`, with 0 `REPLAY DIVERGED` trials.
-- **Tier 2 — Timing-sensitive (`5/10` to `9/10`).** At least 5 trials match
+- **Tier 2: Timing-sensitive (`5/10` to `9/10`).** At least 5 trials match
   the original tuple, every miss is a clean `PASS`, and there are 0
   `REPLAY DIVERGED` trials. Label the finding timing-sensitive and quote the
   exact `M/10` ratio. Example: 7/10 matching, 3/10 `PASS`, 0 diverged.

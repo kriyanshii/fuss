@@ -57,6 +57,18 @@ func (w yamlWorkload) isBank() bool {
 	return w.Driver == "exec_op" && w.Exec.Mode == "bank"
 }
 
+func s3KVHasChecker(cfg *yamlTarget) bool {
+	if cfg.Check.Porcupine != nil {
+		return true
+	}
+	for _, p := range cfg.Properties.Always {
+		if p.Porcupine != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func validateWorkload(path string, cfg *yamlTarget) error {
 	checkers := cfg.Check.Porcupine != nil || cfg.Check.Set != nil || cfg.Check.Eventually != nil || cfg.Check.VerifyAcks.enabled()
 	w := &cfg.Workload
@@ -76,9 +88,9 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 		return nil
 	}
 	switch w.Driver {
-	case "http_kv", "exec_op", "resp_kv", "pipe_kv", "pipe_op":
+	case "http_kv", "exec_op", "resp_kv", "pipe_kv", "pipe_op", "s3_kv":
 	default:
-		return fmt.Errorf("target-config %s: workload.driver %q not supported (http_kv, exec_op, resp_kv, pipe_kv, or pipe_op)", path, w.Driver)
+		return fmt.Errorf("target-config %s: workload.driver %q not supported (http_kv, exec_op, resp_kv, pipe_kv, pipe_op, or s3_kv)", path, w.Driver)
 	}
 	if !cfg.Nemesis.active() {
 		return fmt.Errorf("target-config %s: workload.driver requires nemesis", path)
@@ -89,6 +101,7 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 	if w.Workers > 1024 {
 		return fmt.Errorf("target-config %s: workload.workers %d is too large", path, w.Workers)
 	}
+	keyspaceExplicit := w.Keyspace > 0
 	if w.Keyspace <= 0 {
 		w.Keyspace = 1
 	}
@@ -101,6 +114,8 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 	if strings.TrimSpace(w.Timeout) == "" {
 		if isPipeDriver(w.Driver) {
 			w.timeout = pipeDefaultOpTimeout
+		} else if w.Driver == "s3_kv" {
+			w.timeout = 3 * time.Second
 		} else {
 			w.timeout = 200 * time.Millisecond
 		}
@@ -128,6 +143,23 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 		if strings.TrimSpace(w.Targets) == "" {
 			return fmt.Errorf("target-config %s: workload.targets is required", path)
 		}
+	case "s3_kv":
+		if strings.TrimSpace(w.Targets) == "" {
+			return fmt.Errorf("target-config %s: workload.targets is required", path)
+		}
+		if strings.TrimSpace(w.S3.Bucket) == "" || strings.TrimSpace(w.S3.AccessKey) == "" || strings.TrimSpace(w.S3.SecretKey) == "" {
+			return fmt.Errorf("target-config %s: s3_kv requires workload.s3.bucket, access_key, and secret_key", path)
+		}
+		if !s3KVHasChecker(cfg) {
+			return fmt.Errorf("target-config %s: s3_kv requires check.porcupine or properties.always porcupine", path)
+		}
+		if w.S3.KeyCount <= 0 {
+			if keyspaceExplicit {
+				w.S3.KeyCount = w.Keyspace
+			} else {
+				w.S3.KeyCount = 6
+			}
+		}
 	case "exec_op":
 		hasKVCommands := len(w.Exec.Command)+len(w.Exec.Put)+len(w.Exec.Get)+len(w.Exec.Cas) > 0
 		if w.isBank() {
@@ -154,6 +186,9 @@ func validateWorkload(path string, cfg *yamlTarget) error {
 	}
 	if needsRead && w.Driver == "exec_op" && len(w.Exec.Get) == 0 && len(w.Exec.Command) == 0 {
 		return fmt.Errorf("target-config %s: porcupine and set need workload.exec.get", path)
+	}
+	if cfg.Check.Set != nil && w.Driver == "s3_kv" {
+		return fmt.Errorf("target-config %s: check.set is not supported for s3_kv", path)
 	}
 	for _, call := range []yamlKVCall{w.Put, w.Get, w.Cas, w.VCas} {
 		switch strings.TrimSpace(call.ValueEncoding) {
@@ -212,6 +247,8 @@ func (w yamlWorkload) opNames() []string {
 		}
 	case "pipe_kv", "pipe_op":
 		ops = append(ops, history.OpPut, history.OpGet, history.OpCas)
+	case "s3_kv":
+		ops = append(ops, history.OpPut, history.OpGet, history.OpPutIfAbsent, history.OpPutIfMatch, history.OpDelete, history.OpListV2)
 	}
 	return ops
 }
@@ -407,6 +444,9 @@ func (y *YAMLAdapter) startWorkload(t *BaseTrial, rt *topologyRuntime, rng *rand
 	}
 	base := y.workloadVars(t, rt)
 	targets := splitTargets(expandWorkload(spec.Targets, base))
+	if spec.Driver == "s3_kv" {
+		return y.startS3Workload(t, rt, rng, origin, targets)
+	}
 	if (spec.Driver == "http_kv" || spec.Driver == "resp_kv") && len(targets) == 0 {
 		return nil, fmt.Errorf("workload: no targets from %q", spec.Targets)
 	}
@@ -1461,7 +1501,7 @@ func (y *YAMLAdapter) checkHistory(t *BaseTrial) CheckResult {
 		}
 	}
 	var obs []history.Observation
-	if y.cfg.Check.Porcupine != nil || y.cfg.Check.Set != nil {
+	if y.cfg.Workload.Driver != "s3_kv" && (y.cfg.Check.Porcupine != nil || y.cfg.Check.Set != nil) {
 		targets, _ := t.Data()["workload_targets"].([]string)
 		obs = y.readBack(t, log, targets)
 		t.Data()["read_back_obs"] = obs
@@ -1480,6 +1520,8 @@ func (y *YAMLAdapter) checkHistory(t *BaseTrial) CheckResult {
 		quietEnd:         qe,
 		porcupine:        y.cfg.Check.Porcupine != nil,
 		porcupineTimeout: timeout,
+		s3:               y.cfg.Workload.Driver == "s3_kv",
+		s3StrictETag:     y.cfg.Workload.S3.strictETag(),
 		set:              y.cfg.Check.Set != nil,
 		verifyAcks:       y.cfg.Check.VerifyAcks.enabled(),
 		eventually:       y.cfg.Check.Eventually,
@@ -1491,7 +1533,7 @@ func (y *YAMLAdapter) checkHistory(t *BaseTrial) CheckResult {
 	if len(html) > 0 {
 		t.Data()["porcupine_html"] = html
 	}
-	return cr
+	return y.applyS3SweepError(t, cr)
 }
 
 func (y *YAMLAdapter) readBack(t *BaseTrial, log *history.Log, targets []string) []history.Observation {

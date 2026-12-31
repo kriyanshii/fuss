@@ -69,6 +69,45 @@ func ednOp(op OpRecord, invoke bool) string {
 	if !invoke && op.Version != nil {
 		fmt.Fprintf(&b, ", :version %d", *op.Version)
 	}
+	if op.S3 != nil {
+		fmt.Fprintf(&b, ", :s3 %s", ednS3(op.S3))
+	}
+	b.WriteByte('}')
+	return b.String()
+}
+
+func ednS3(m *S3OpMeta) string {
+	var b strings.Builder
+	b.WriteString("{:outcome_class ")
+	b.WriteString(ednString(m.OutcomeClass))
+	writeKV := func(k, v string) {
+		if v == "" {
+			return
+		}
+		b.WriteString(", :")
+		b.WriteString(k)
+		b.WriteByte(' ')
+		b.WriteString(ednString(v))
+	}
+	writeKV("expected_match_etag", m.ExpectedMatchETag)
+	writeKV("expected_write_etag", m.ExpectedWriteETag)
+	writeKV("returned_etag", m.ReturnedETag)
+	writeKV("prefix", m.Prefix)
+	if len(m.ListedKeys) > 0 {
+		b.WriteString(", :listed_keys [")
+		for i, key := range m.ListedKeys {
+			if i > 0 {
+				b.WriteByte(' ')
+			}
+			b.WriteString(ednString(key))
+		}
+		b.WriteByte(']')
+	}
+	if m.HTTPStatus != 0 {
+		fmt.Fprintf(&b, ", :http_status %d", m.HTTPStatus)
+	}
+	writeKV("s3_code", m.S3Code)
+	writeKV("endpoint", m.Endpoint)
 	b.WriteByte('}')
 	return b.String()
 }

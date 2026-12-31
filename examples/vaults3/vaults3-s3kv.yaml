@@ -1,0 +1,81 @@
+# Single-node crashfs graceful_stop for VaultS3 1794fa5c using the native
+# s3_kv driver. Not run in CI. Leave the VaultS3 binary unmodified.
+# Conditionals: If-None-Match:* on this pin returns 412 on the second PUT.
+name: vaults3-s3kv
+binary:
+  default: vaults3
+env:
+  VAULTS3_ADDRESS: 127.0.0.1
+  VAULTS3_PORT: "${client_port}"
+  VAULTS3_DATA_DIR: "${data_dir}/data"
+  VAULTS3_METADATA_DIR: "${data_dir}/metadata"
+  VAULTS3_ACCESS_KEY: vaults3-admin
+  VAULTS3_SECRET_KEY: fuss-vaults3-secret-key
+  VAULTS3_MIN_FREE_MB: "0"
+topology:
+  nodes: 1
+  crash_fs: true
+  crash_fs_io_mode: write_through
+  client_via_proxy: true
+  data_dir: "${dir}/node${i}"
+  ports:
+    base: 0
+    client_base: 0
+  start:
+    - /bin/sh
+    - examples/vaults3/start.sh
+    - "${data_dir}"
+    - "${binary}"
+  ready:
+    command:
+      - curl
+      - -fsS
+      - --connect-timeout
+      - "1"
+      - --max-time
+      - "2"
+      - "http://127.0.0.1:${client_port}/ready"
+    contains: '"status":"ready"'
+    timeout: 90s
+  stop_grace: 2s
+nemesis:
+  warmup: 4s
+  duration: 12s
+  interval: 12s
+  quiet_period: 6s
+  actions:
+    - type: graceful_stop
+      target: "0"
+      restart_delay: 500ms
+workload:
+  driver: s3_kv
+  workers: 8
+  rate: 20
+  timeout: 3s
+  targets: "${client_addrs}"
+  s3:
+    bucket: fuss
+    region: us-east-1
+    access_key: vaults3-admin
+    secret_key: fuss-vaults3-secret-key
+    key_prefix: k
+    key_count: 32
+    payload_bytes: 256
+    enable_conditional: true
+    enable_list_check: true
+    strict_etag_match: true
+check:
+  porcupine:
+    timeout: 10s
+properties:
+  always:
+    - porcupine:
+        timeout: 10s
+  eventually:
+    - all_nodes_ready: true
+  sometimes:
+    - fault_during_inflight: {}
+      min_hits: 1
+    - fault_action_fired:
+        action: graceful_stop
+      min_hits: 1
